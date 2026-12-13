@@ -62,6 +62,8 @@ class Settings(BaseSettings):
     unidirectional_benchmark_enabled: bool = True
     unidirectional_replay_speed: float = 1.0
     max_pcap_size_bytes: int = 250 * 1024 * 1024
+    pcap_metadata_packet_limit: int = 100000
+    pcap_capture_retention_count: int = 20
     unidirectional_allowed_interfaces: str = ""
     unidirectional_live_emit_interval_seconds: float = 1.0
     unidirectional_protected_cidrs: str = ""

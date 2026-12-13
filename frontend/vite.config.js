@@ -9,7 +9,7 @@ export default defineConfig({
     strictPort: true,
     proxy: {
       '/api/v1': {
-        target: 'http://127.0.0.1:8000',
+        target: `http://127.0.0.1:${process.env.SENTINEL_BACKEND_PORT || '8000'}`,
         changeOrigin: true,
         ws: true,
       },
