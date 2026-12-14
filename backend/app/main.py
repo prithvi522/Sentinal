@@ -15,12 +15,14 @@ from fastapi.responses import FileResponse
 
 from app.api.v1.router import api_router
 from app.core.config import settings
-from app.db.migrations import ensure_capture_directional_statistics_column
+from app.db.migrations import ensure_capture_directional_statistics_column, ensure_vulnerability_scan_owner_nullable
 from app.db.session import Base, engine
 from app.middleware.security import SecurityMiddleware
 from app.services.websocket_manager import ws_manager
 from app.services.unidirectional.engine import traffic_engine
 from app.services.unidirectional.replay import pcap_replay
+from app.services.unidirectional.ddos_detection import ddos_detection_engine
+from app.services.unidirectional.protected_networks import load_database_protected_networks
 from app.services.realtime.manager import live_capture
 from app.services.unidirectional import ingestion
 
@@ -100,11 +102,13 @@ def health():
     if provider_status.get("available") and not provider_status.get("approved_interfaces") and not live_sensor_reason:
         live_sensor_reason = "No approved passive interface is available."
     replay_available = pcap_status["status"] == "healthy"
+    ddos_status = ddos_detection_engine.status()
     worker_counts = {
         "sih_analysis_tasks": sum(not task.done() for task in traffic_engine.worker_tasks),
         **{f"live_{name}": count for name, count in live_capture.active_worker_counts().items()},
         "feature_1_pcap_ingestion": int(ingestion.processing_active()),
         "pcap_replay_task": int(bool(pcap_replay.task and not pcap_replay.task.done())),
+        "sih_ddos_detection": ddos_status["active_worker_count"],
     }
     successful_ingestions = [
         (traffic_engine.last_successful_ingestion_at, "sih_flow_pipeline"),
@@ -148,6 +152,7 @@ def health():
         },
         "pcap_parser": pcap_status["parser"],
         "pcap_parser_reason": pcap_status.get("parser_reason"),
+        "ddos_detection": ddos_status,
         "metadata_storage": pcap_status["metadata_storage"],
         "metadata_storage_reason": pcap_status.get("metadata_storage_reason"),
         "reason": "; ".join(reason for reason in reasons if reason) or None,
@@ -168,16 +173,21 @@ def health():
 async def on_startup():
     Base.metadata.create_all(bind=engine)
     ensure_capture_directional_statistics_column(engine)
+    ensure_vulnerability_scan_owner_nullable(engine)
+    load_database_protected_networks()
     # The existing passive capture manager forwards only aggregate metadata into
     # the SIH engine. It never gives the engine a transmit/control capability.
     # Worker tasks are acquired only by an authorized explicit capture, replay, or ingest action.
     live_capture.set_flow_sink(traffic_engine.submit)
+    live_capture.set_packet_sink(ddos_detection_engine.submit_packet_threadsafe)
+    ddos_detection_engine.set_broadcaster(traffic_engine.ws.broadcast_json)
 
 
 @app.on_event("shutdown")
 async def on_shutdown():
     await pcap_replay.shutdown()
     await live_capture.stop()
+    await ddos_detection_engine.shutdown()
     await traffic_engine.shutdown()
 
 

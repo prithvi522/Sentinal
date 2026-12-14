@@ -20,6 +20,7 @@ const navItems = [
   { to: '/unidirectional-defense', label: 'Unidirectional Defense · SIH26145', icon: Waypoints },
   { to: '/unidirectional-defense/traffic-ingestion', label: 'Traffic Ingestion', icon: FileUp },
   { to: '/unidirectional-defense/network-features', label: 'Network Features', icon: Activity },
+  { to: '/unidirectional-defense/ddos-detection', label: 'DDoS Detection', icon: ShieldAlert },
   { to: '/phishing-detector', label: 'Phishing', icon: ShieldAlert },
   { to: '/log-analyzer', label: 'Log Analyzer', icon: ScrollText },
   { to: '/malware-analyzer', label: 'Malware', icon: Biohazard },
@@ -50,6 +51,7 @@ export default function AppShell({ children }) {
   const [statusLoading, setStatusLoading] = useState(false);
   const [statusError, setStatusError] = useState('');
   const [toasts, setToasts] = useState([]);
+  const [alertsSocketStatus, setAlertsSocketStatus] = useState('DISCONNECTED');
   const [securityMode, setSecurityMode] = useState('MONITORING');
   const [clock, setClock] = useState(new Date());
   const moduleRefreshHandle = useRef(0);
@@ -184,7 +186,7 @@ export default function AppShell({ children }) {
       if (evt?.channel === 'threat_feed_update' && evt.payload) {
         // Feed entries stay in demo views; only demo_notification raises a demo toast.
       }
-    });
+    }, setAlertsSocketStatus);
 
     return () => {
       alive = false;
@@ -364,9 +366,9 @@ export default function AppShell({ children }) {
                 <Bell size={12} className="text-cyan" />
                 {activeAlertCount} active alerts
               </div>
-              <div className="inline-flex items-center gap-2 rounded-full border border-white/10 bg-black/25 px-3 py-1 text-xs uppercase tracking-[0.24em] text-white/70">
-                <span className="h-2 w-2 rounded-full bg-emerald-400 animate-pulse" />
-                Connected
+              <div className="inline-flex items-center gap-2 rounded-full border border-white/10 bg-black/25 px-3 py-1 text-xs uppercase tracking-[0.24em] text-white/70" aria-live="polite" aria-label={`Alert WebSocket ${alertsSocketStatus}`}>
+                <span className={`h-2 w-2 rounded-full ${alertsSocketStatus === 'CONNECTED' ? 'bg-emerald-400 animate-pulse' : alertsSocketStatus === 'CONNECTING' || alertsSocketStatus === 'RECONNECTING' ? 'bg-amber-300 animate-pulse' : alertsSocketStatus === 'AUTHENTICATION_REQUIRED' || alertsSocketStatus === 'ERROR' ? 'bg-rose-400' : 'bg-white/35'}`} />
+                Alerts {alertsSocketStatus}
               </div>
             </div>
             <div className="flex flex-wrap items-center gap-3 justify-end">

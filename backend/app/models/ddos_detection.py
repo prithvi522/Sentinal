@@ -1,7 +1,7 @@
 """Additive persistence for Feature 3 configuration and alerts."""
 from datetime import datetime, timezone
 
-from sqlalchemy import DateTime, Integer, JSON, String, Text
+from sqlalchemy import DateTime, Integer, JSON, String
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db.session import Base

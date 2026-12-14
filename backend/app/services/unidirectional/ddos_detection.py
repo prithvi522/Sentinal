@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import json
+import heapq
 import math
 import queue
 import time
@@ -31,6 +31,7 @@ from app.services.unidirectional.protected_networks import (
 
 DETECTOR_VERSION = "sih26145-ddos-1.0.0"
 SOURCE_TYPES = ("LIVE_SENSOR", "PCAP_REPLAY", "HISTORICAL_CAPTURE")
+SIMULATED_ORIGINS = frozenset({"attack_simulator", "demo_feed", "demo_simulation", "sih_demo", "sih_benchmark"})
 _MAX_QUEUE_SIZE = 10000
 _MAX_TRACKED_TARGETS = 4096
 _MAX_EVENTS_PER_WINDOW = 100000
@@ -52,13 +53,6 @@ def _epoch(value: Any) -> tuple[float, str] | None:
         return normalized.timestamp(), normalized.isoformat()
     except (TypeError, ValueError, OverflowError, OSError):
         return None
-
-
-def _entropy(counts: Counter[str]) -> float | None:
-    total = sum(counts.values())
-    if total <= 0:
-        return None
-    return -sum((count / total) * math.log2(count / total) for count in counts.values() if count)
 
 
 @dataclass(frozen=True)
@@ -101,6 +95,10 @@ class _WindowCounters:
         self.destination_ports: Counter[int] = Counter()
         self.flows: Counter[str] = Counter()
         self.destinations: Counter[str] = Counter()
+        self._source_heap: list[tuple[int, str]] = []
+        self._port_heap: list[tuple[int, int]] = []
+        self._source_total = 0
+        self._source_weighted_log_counts = 0.0
         self.first_timestamp: float | None = None
         self.last_timestamp: float | None = None
         self.saturated = False
@@ -117,6 +115,10 @@ class _WindowCounters:
         self.destination_ports.clear()
         self.flows.clear()
         self.destinations.clear()
+        self._source_heap.clear()
+        self._port_heap.clear()
+        self._source_total = 0
+        self._source_weighted_log_counts = 0.0
         self.first_timestamp = self.last_timestamp = None
         self.saturated = False
         self.saturated_until = None
@@ -127,6 +129,50 @@ class _WindowCounters:
         if counter[key] <= 0:
             del counter[key]
 
+    @staticmethod
+    def _weighted_log(value: int) -> float:
+        return value * math.log2(value) if value > 0 else 0.0
+
+    def _change_source_count(self, source: str, delta: int) -> None:
+        previous = self.sources.get(source, 0)
+        updated = previous + delta
+        self._source_total += delta
+        self._source_weighted_log_counts += self._weighted_log(updated) - self._weighted_log(previous)
+        if updated > 0:
+            self.sources[source] = updated
+            heapq.heappush(self._source_heap, (-updated, source))
+        else:
+            self.sources.pop(source, None)
+        self._bound_heap(self._source_heap, self.sources)
+
+    def _change_port_count(self, port: int, delta: int) -> None:
+        updated = self.destination_ports.get(port, 0) + delta
+        if updated > 0:
+            self.destination_ports[port] = updated
+            heapq.heappush(self._port_heap, (-updated, port))
+        else:
+            self.destination_ports.pop(port, None)
+        self._bound_heap(self._port_heap, self.destination_ports)
+
+    @staticmethod
+    def _bound_heap(heap: list, counter: Counter) -> None:
+        if len(heap) > max(32, len(counter) * 4):
+            heap[:] = [(-count, key) for key, count in counter.items()]
+            heapq.heapify(heap)
+
+    @staticmethod
+    def _top_items(heap: list, counter: Counter, limit: int) -> dict[str, int]:
+        selected = []
+        held = []
+        while heap and len(selected) < limit:
+            negative_count, key = heapq.heappop(heap)
+            if counter.get(key, 0) == -negative_count:
+                selected.append((key, -negative_count))
+                held.append((negative_count, key))
+        for item in held:
+            heapq.heappush(heap, item)
+        return {str(key): count for key, count in selected}
+
     def _remove(self, event: _Observation) -> None:
         self.packets -= 1
         self.byte_count -= event.packet_size_bytes
@@ -134,8 +180,8 @@ class _WindowCounters:
         self.syn_only_count -= int(event.syn_only)
         self.udp_packets -= int(event.protocol == "UDP")
         self.udp_bytes -= event.packet_size_bytes if event.protocol == "UDP" else 0
-        self._decrement(self.sources, event.source_ip)
-        self._decrement(self.destination_ports, event.destination_port)
+        self._change_source_count(event.source_ip, -1)
+        self._change_port_count(event.destination_port, -1)
         self._decrement(self.flows, event.flow_id)
         self._decrement(self.destinations, event.destination_ip)
 
@@ -167,8 +213,8 @@ class _WindowCounters:
         self.syn_only_count += int(event.syn_only)
         self.udp_packets += int(event.protocol == "UDP")
         self.udp_bytes += event.packet_size_bytes if event.protocol == "UDP" else 0
-        self.sources[event.source_ip] += 1
-        self.destination_ports[event.destination_port] += 1
+        self._change_source_count(event.source_ip, 1)
+        self._change_port_count(event.destination_port, 1)
         self.flows[event.flow_id] += 1
         self.destinations[event.destination_ip] += 1
         self.first_timestamp = self.events[0].timestamp if self.events else event.timestamp
@@ -187,9 +233,12 @@ class _WindowCounters:
         return count / span if span is not None else None
 
     def snapshot(self) -> dict[str, Any]:
-        total = sum(self.sources.values())
-        entropy = _entropy(self.sources)
-        top_source_count = max(self.sources.values(), default=0)
+        entropy = (
+            math.log2(self._source_total) - self._source_weighted_log_counts / self._source_total
+            if self._source_total else None
+        )
+        top_source = self._top_items(self._source_heap, self.sources, 1)
+        top_source_ip, top_source_count = next(iter(top_source.items()), (None, 0))
         return {
             "window_seconds": self.seconds,
             "window_start": datetime.fromtimestamp(self.first_timestamp, timezone.utc).isoformat() if self.first_timestamp is not None else None,
@@ -209,11 +258,11 @@ class _WindowCounters:
             "udp_bytes_per_second": self.rate(self.udp_bytes),
             "unique_source_ip_count": len(self.sources),
             "source_ip_entropy_bits": entropy,
-            "top_source_ip": max(self.sources, key=self.sources.get) if self.sources else None,
-            "top_source_contribution": top_source_count / total if total else None,
+            "top_source_ip": top_source_ip,
+            "top_source_contribution": top_source_count / self._source_total if self._source_total else None,
             "unique_flow_count": len(self.flows),
-            "destination_port_distribution": {str(port): count for port, count in self.destination_ports.most_common(20)},
-            "destination_count_distribution": dict(self.destinations),
+            "unique_destination_count": len(self.destinations),
+            "destination_port_distribution": self._top_items(self._port_heap, self.destination_ports, 20),
             "available": not self.saturated,
             "unavailable_reason": "The bounded time-window state capacity was reached." if self.saturated else None,
             "baseline_sample_count": len(self.baseline_samples),
@@ -264,26 +313,32 @@ class DdosDetectionEngine:
         self._configuration_version: int | None = None
         self._protected_networks: ProtectedNetworkConfiguration | None = None
         self._broadcaster = None
-        self._metrics = {
-            source: {
+        self._metrics = {source: self._new_source_metrics() for source in SOURCE_TYPES}
+        self._cooldowns: dict[str, float] = {}
+        self._retained_alerts: deque[dict[str, Any]] = deque(maxlen=500)
+
+    @staticmethod
+    def _new_source_metrics() -> dict[str, Any]:
+        return {
                 "packets_received": 0,
                 "packets_processed": 0,
+                "bytes_processed": 0,
                 "feature_updates_consumed": 0,
+                "simulated_events_excluded": 0,
                 "queue_drops": 0,
+                "queue_depth_peak_sampled": 0,
                 "out_of_order_packets": 0,
                 "unknown_direction_packets": 0,
                 "target_state_capacity_drops": 0,
                 "processing_errors": 0,
+                "last_processing_error": None,
                 "alerts_generated": 0,
                 "alerts_suppressed": 0,
+                "alert_broadcast_errors": 0,
                 "last_packet_timestamp": None,
                 "last_alert_timestamp": None,
                 "alert_generation_latency_ms_total": 0.0,
             }
-            for source in SOURCE_TYPES
-        }
-        self._cooldowns: dict[str, float] = {}
-        self._retained_alerts: deque[dict[str, Any]] = deque(maxlen=500)
 
     def set_broadcaster(self, broadcaster) -> None:
         self._broadcaster = broadcaster
@@ -298,7 +353,20 @@ class DdosDetectionEngine:
             try:
                 parsed = DdosConfigurationPayload.model_validate(row.payload)
             except ValidationError as exc:
-                return None, row.version, [item["msg"] for item in exc.errors()]
+                errors = []
+                for item in exc.errors():
+                    location = ".".join(str(part) for part in item.get("loc", ())) or "configuration"
+                    errors.append(f"{location}: {item['msg']}")
+                if (
+                    isinstance(row.payload, dict)
+                    and "metrics_publishing_interval_seconds" in row.payload
+                    and "metrics_publish_interval_packets" not in row.payload
+                ):
+                    errors.append(
+                        "metrics_publish_interval_packets: administrator configuration required; "
+                        "the stored seconds value was not converted to packets."
+                    )
+                return None, row.version, errors
             return parsed, row.version, []
         except Exception as exc:
             return None, None, [f"DDoS configuration storage is unavailable: {type(exc).__name__}: {exc}"]
@@ -344,6 +412,9 @@ class DdosDetectionEngine:
         configuration, version, protected, errors = self._check_readiness()
         if configuration is None or errors:
             return {"started": False, "source_type": source_type, "reason": "; ".join(errors)}
+        if source_type in self._active_sources:
+            return {"started": True, "source_type": source_type, "configuration_version": self._configuration_version,
+                    "queue_capacity": self.queue_capacity, "already_active": True}
         if self._active_sources and (
             self._configuration_version != version
             or self._configuration is None
@@ -353,6 +424,7 @@ class DdosDetectionEngine:
         self._configuration = configuration
         self._configuration_version = version
         self._protected_networks = protected
+        self._metrics[source_type] = self._new_source_metrics()
         self._active_sources.add(source_type)
         self._source_states[source_type] = _SourceState(
             source_type=source_type,
@@ -394,7 +466,10 @@ class DdosDetectionEngine:
 
     def _queue_item(self, packet: dict[str, Any], source_type: str, feature_record: dict[str, Any] | None, capture_id: str | None) -> dict[str, Any] | None:
         source_type = str(source_type).upper()
-        if source_type not in self._active_sources or self._worker_task is None:
+        if source_type not in SOURCE_TYPES or source_type not in self._active_sources or self._worker_task is None:
+            return None
+        if packet.get("simulated") is True or packet.get("origin") in SIMULATED_ORIGINS:
+            self._metrics[source_type]["simulated_events_excluded"] += 1
             return None
         return {"packet": dict(packet), "source_type": source_type, "feature_record": feature_record,
                 "capture_id": capture_id or packet.get("capture_id") or self._source_states[source_type].capture_id}
@@ -415,6 +490,7 @@ class DdosDetectionEngine:
             return False
         if self._loop and self._wake_event:
             self._loop.call_soon(self._wake_event.set)
+        metrics["queue_depth_peak_sampled"] = max(metrics["queue_depth_peak_sampled"], self.queue.qsize())
         return True
 
     def submit_packet_threadsafe(self, packet: dict[str, Any]) -> bool:
@@ -435,6 +511,7 @@ class DdosDetectionEngine:
             except RuntimeError:
                 metrics["queue_drops"] += 1
                 return False
+        metrics["queue_depth_peak_sampled"] = max(metrics["queue_depth_peak_sampled"], self.queue.qsize())
         return True
 
     async def _worker(self) -> None:
@@ -453,8 +530,10 @@ class DdosDetectionEngine:
                 await self._process_queued_item(item)
             except asyncio.CancelledError:
                 raise
-            except Exception:
-                self._metrics[item["source_type"]]["processing_errors"] += 1
+            except Exception as exc:
+                metric = self._metrics[item["source_type"]]
+                metric["processing_errors"] += 1
+                metric["last_processing_error"] = f"{type(exc).__name__}: {exc}"[:300]
             finally:
                 self.queue.task_done()
 
@@ -471,14 +550,16 @@ class DdosDetectionEngine:
         if feature_record is not None:
             metrics["feature_updates_consumed"] += 1
         if observation is None:
-            return
-        metrics["last_packet_timestamp"] = observation.timestamp_iso
-        alerts = self._evaluate_observation(state, observation, direction, feature_record)
-        for alert in alerts:
-            await self._emit_alert(alert, source_type)
+            state.unknown_direction_packets += 1
+            metrics["unknown_direction_packets"] += 1
+        else:
+            metrics["last_packet_timestamp"] = observation.timestamp_iso
+            metrics["bytes_processed"] += observation.packet_size_bytes
+            alerts = self._evaluate_observation(state, observation, direction, feature_record)
+            for alert in alerts:
+                await self._emit_alert(alert, source_type)
         cfg = self._configuration
-        interval = cfg.metrics_publish_interval_packets if cfg else 100
-        if metrics["packets_processed"] % interval == 0:
+        if cfg is not None and metrics["packets_processed"] % cfg.metrics_publish_interval_packets == 0:
             await self._publish_metrics(source_type)
 
     def _normalize_observation(
@@ -595,7 +676,7 @@ class DdosDetectionEngine:
                 "direction": direction,
                 "destination_ip": observation.destination_ip,
                 "windows": observed_windows,
-                "state": "OBSERVED" if any(item[1] for item in observed_windows.values()) else "INSUFFICIENT_DATA",
+                "state": "OBSERVED" if any(item["destination"]["available"] for item in observed_windows.values()) else "INSUFFICIENT_DATA",
             }
         elif direction == "OUTBOUND" and observation.protocol == "UDP":
             reflection = config.udp_reflection_indicator
@@ -624,6 +705,22 @@ class DdosDetectionEngine:
                             detections.append(("UDP_REFLECTION_AMPLIFICATION_INDICATOR", observation.source_ip,
                                                observation.destination_ip, window_seconds, snapshot, values + extra,
                                                reflection.severity or "MEDIUM"))
+                    last_snapshot = reflector.windows[config.observation_windows_seconds[0]].snapshot()
+                    observed_windows = {
+                        f"{window_seconds}s": {
+                            "network": reflector.windows[window_seconds].snapshot(),
+                            "destination": reflector.windows[window_seconds].snapshot(),
+                        }
+                        for window_seconds in config.observation_windows_seconds
+                    }
+                    state.latest_observation = {
+                        "source_type": state.source_type,
+                        "timestamp": observation.timestamp_iso,
+                        "direction": direction,
+                        "destination_ip": observation.destination_ip,
+                        "windows": observed_windows,
+                        "state": "OBSERVED" if last_snapshot["available"] else "INSUFFICIENT_DATA",
+                    }
         alerts = []
         for category, destination, affected_ip, window_seconds, snapshot, evidence, severity in detections:
             alert = self._build_alert(
@@ -718,7 +815,6 @@ class DdosDetectionEngine:
                     matches.append(self._evidence("udp_bytes_per_second", value, udp.minimum_udp_bytes_per_second, window_seconds))
             if destination_snapshot["udp_packet_count"] >= (udp.minimum_packets or math.inf) and matches:
                 port_distribution = destination_snapshot["destination_port_distribution"]
-                most_common_port = max(port_distribution, key=lambda port: port_distribution[port]) if port_distribution else None
                 matches.append(self._evidence("udp_destination_port_distribution", port_distribution, "observed distribution", window_seconds))
                 detections.append(("UDP_FLOOD_INDICATOR", observation.destination_ip, observation.source_ip, window_seconds,
                                    destination_snapshot, matches + feature_evidence, udp.severity or "MEDIUM"))
@@ -767,7 +863,8 @@ class DdosDetectionEngine:
                 destination_snapshot["packet_count"] >= (flow_surge.minimum_packets or math.inf)
                 and flow_rate is not None and flow_rate >= (flow_surge.minimum_flows_per_second or math.inf)
             ):
-                values = [self._evidence("destination_unique_flow_count", destination_snapshot["unique_flow_count"], flow_surge.minimum_packets, window_seconds),
+                values = [self._evidence("destination_packet_count", destination_snapshot["packet_count"], flow_surge.minimum_packets, window_seconds),
+                          self._evidence("destination_unique_flow_count", destination_snapshot["unique_flow_count"], "observed flow count", window_seconds),
                           self._evidence("destination_flows_per_second", flow_rate, flow_surge.minimum_flows_per_second, window_seconds)]
                 detections.append(("FLOW_SURGE", observation.destination_ip, observation.source_ip, window_seconds,
                                    destination_snapshot, values + feature_evidence, flow_surge.severity or "MEDIUM"))
@@ -796,8 +893,8 @@ class DdosDetectionEngine:
             if rate is not None and len(mean) >= (baseline.baseline_minimum_samples or math.inf):
                 baseline_mean = sum(mean) / len(mean)
                 if baseline_mean > 0 and rate >= baseline_mean * (baseline.minimum_rate_multiplier or math.inf):
-                    values = [self._evidence("packets_per_second", rate, baseline.minimum_rate_multiplier, window_seconds),
-                              self._evidence("baseline_mean_packets_per_second", baseline_mean, baseline.baseline_minimum_samples, window_seconds),
+                    values = [self._evidence("rate_to_baseline_multiplier", rate / baseline_mean, baseline.minimum_rate_multiplier, window_seconds),
+                              self._evidence("baseline_mean_packets_per_second", baseline_mean, "measured baseline", window_seconds),
                               self._evidence("baseline_sample_count", len(mean), baseline.baseline_minimum_samples, window_seconds)]
                     detections.append(("BASELINE_TRAFFIC_BURST", observation.destination_ip, observation.source_ip, window_seconds,
                                        destination_snapshot, values + feature_evidence, baseline.severity or "MEDIUM"))
@@ -863,8 +960,15 @@ class DdosDetectionEngine:
             "first_observation": snapshot.get("window_start"),
             "last_observation": snapshot.get("window_end"),
             "flow_id": observation.flow_id or aggregate_id,
+            "directional_flow_reference": {
+                "flow_id": observation.flow_id or aggregate_id,
+                "direction": "INBOUND" if category != "UDP_REFLECTION_AMPLIFICATION_INDICATOR" else "OUTBOUND",
+                "source_ip": observation.source_ip,
+                "destination_ip": observation.destination_ip,
+            },
             "aggregate_flow_id": aggregate_id,
             "capture_id": state.capture_id or observation.capture_id,
+            "configuration_version": self._configuration_version,
             "threat_class": "DDOS",
             "detection_category": category,
             "confidence": confidence,
@@ -873,10 +977,13 @@ class DdosDetectionEngine:
             "risk_score": round(confidence * 100),
             "source": observation.source_ip,
             "source_ip": observation.source_ip,
-            "destination": destination_ip,
-            "destination_ip": destination_ip,
+            "destination": observation.destination_ip,
+            "destination_ip": observation.destination_ip,
+            "detection_target_ip": destination_ip,
+            "affected_ip": affected_ip,
             "protocol": observation.protocol,
-            "affected_source_count": snapshot.get("unique_source_ip_count", 1),
+            "affected_source_count": snapshot.get("unique_source_ip_count") if category != "UDP_REFLECTION_AMPLIFICATION_INDICATOR" else None,
+            "affected_destination_count": snapshot.get("unique_destination_count") if category == "UDP_REFLECTION_AMPLIFICATION_INDICATOR" else None,
             "source_type": source_type,
             "source_kind": "live_passive_feed" if source_type == "LIVE_SENSOR" else "sih_replay" if source_type == "PCAP_REPLAY" else "historical_capture",
             "sensor_mode": mode,
@@ -903,8 +1010,8 @@ class DdosDetectionEngine:
                 f"condition in a {snapshot.get('window_seconds')} second observation window. This is a passive indicator, not proof of intent.")
 
     def _dedupe_key(self, alert: dict[str, Any], scope: str) -> str:
-        base = [alert["source_type"], alert["detection_category"], alert["destination_ip"], alert["observation_window_seconds"]]
-        if scope == "source_destination_category_window":
+        base = [alert["source_type"], alert["detection_category"], alert.get("detection_target_ip") or alert["destination_ip"]]
+        if scope == "source_destination_category":
             base.append(alert["source_ip"])
         if alert.get("capture_id"):
             base.append(alert["capture_id"])
@@ -969,18 +1076,22 @@ class DdosDetectionEngine:
         finally:
             db.close()
 
-    async def _emit_alert(self, alert: dict[str, Any], source_type: str) -> None:
+    async def _emit_alert(self, alert: dict[str, Any], source_type: str) -> bool:
         started = time.perf_counter()
         if not self._persist_alert(alert):
             self._metrics[source_type]["alerts_suppressed"] += 1
-            return
+            return False
         self._retained_alerts.appendleft(alert)
         metrics = self._metrics[source_type]
         metrics["alerts_generated"] += 1
         metrics["last_alert_timestamp"] = alert["timestamp"]
         metrics["alert_generation_latency_ms_total"] += (time.perf_counter() - started) * 1000
         if self._broadcaster is not None:
-            await self._broadcaster({"type": "alert", "channel": "unidirectional_alert", "data": alert, "payload": alert})
+            try:
+                await self._broadcaster({"type": "alert", "channel": "unidirectional_alert", "data": alert, "payload": alert})
+            except Exception:
+                metrics["alert_broadcast_errors"] += 1
+        return True
 
     async def _publish_metrics(self, source_type: str) -> None:
         if self._broadcaster is None:
@@ -1013,7 +1124,9 @@ class DdosDetectionEngine:
         previous_version = self._configuration_version
         previous_networks = self._protected_networks
         self._configuration, self._configuration_version, self._protected_networks = configuration, version, protected
+        self._metrics["HISTORICAL_CAPTURE"] = self._new_source_metrics()
         alerts: list[dict[str, Any]] = []
+        generated_before = self._metrics["HISTORICAL_CAPTURE"]["alerts_generated"]
         processed = 0
         try:
             for packet in packets:
@@ -1033,10 +1146,14 @@ class DdosDetectionEngine:
                     {**packet, "capture_id": capture_id}, "HISTORICAL_CAPTURE", state, feature_record, capture_id,
                 )
                 if observation is not None:
+                    self._metrics["HISTORICAL_CAPTURE"]["bytes_processed"] += observation.packet_size_bytes
                     new_alerts = self._evaluate_observation(state, observation, direction, feature_record)
-                    alerts.extend(new_alerts)
                     for alert in new_alerts:
-                        await self._emit_alert(alert, "HISTORICAL_CAPTURE")
+                        if await self._emit_alert(alert, "HISTORICAL_CAPTURE"):
+                            alerts.append(alert)
+                else:
+                    state.unknown_direction_packets += 1
+                    self._metrics["HISTORICAL_CAPTURE"]["unknown_direction_packets"] += 1
                 processed += 1
                 self._metrics["HISTORICAL_CAPTURE"]["packets_received"] += 1
                 self._metrics["HISTORICAL_CAPTURE"]["packets_processed"] += 1
@@ -1046,6 +1163,7 @@ class DdosDetectionEngine:
                     await asyncio.sleep(0)
         finally:
             self._configuration, self._configuration_version, self._protected_networks = previous_retained, previous_version, previous_networks
+        self._source_states["HISTORICAL_CAPTURE"] = state
         return {
             "capture_id": capture_id,
             "source_type": "HISTORICAL_CAPTURE",
@@ -1059,7 +1177,7 @@ class DdosDetectionEngine:
             "direction_classification_status": protected.status,
             "unknown_direction_packets": state.unknown_direction_packets,
             "out_of_order_packets": state.out_of_order_packets,
-            "alerts_generated": sum(1 for item in alerts if item.get("alert_id") in {row.get("alert_id") for row in self._retained_alerts}),
+            "alerts_generated": self._metrics["HISTORICAL_CAPTURE"]["alerts_generated"] - generated_before,
             "alerts": alerts[-_MAX_ALERTS_IN_RESPONSE:],
             "alert_count_total": len(alerts),
             "latest_observation": state.latest_observation,
@@ -1069,15 +1187,24 @@ class DdosDetectionEngine:
 
     def status(self) -> dict[str, Any]:
         configuration, version, protected, errors = self._check_readiness()
+        public_errors = []
         if not protected.valid:
             readiness = "UNAVAILABLE"
+            public_errors.append("Protected network CIDR configuration is invalid; administrator review is required.")
         elif not protected.networks:
             readiness = "UNCONFIGURED"
-        elif configuration is None:
-            readiness = "UNCONFIGURED"
-        elif any(metric["packets_processed"] for metric in self._metrics.values()):
+            public_errors.append("Protected network CIDRs are not configured; inbound direction is unavailable.")
+        if configuration is None:
+            if protected.valid and protected.networks:
+                readiness = "UNCONFIGURED"
+            public_errors.extend(
+                ["DDoS configuration storage is unavailable."]
+                if any("storage is unavailable" in item.lower() for item in errors)
+                else errors
+            )
+        elif protected.valid and protected.networks and any(metric["packets_processed"] for metric in self._metrics.values()):
             readiness = "OBSERVING"
-        else:
+        elif protected.valid and protected.networks:
             readiness = "WAITING_FOR_TRAFFIC"
         latest = {
             source: self._source_states[source].latest_observation
@@ -1102,7 +1229,7 @@ class DdosDetectionEngine:
                 "direction_classification_status": protected.status,
                 "error_count": len(protected.errors),
             },
-            "errors": errors,
+            "errors": public_errors,
             "active_sources": sorted(self._active_sources),
             "active_worker_count": int(bool(self._worker_task and not self._worker_task.done())),
             "queue": {"depth": self.queue.qsize(), "capacity": self.queue_capacity},
@@ -1111,6 +1238,7 @@ class DdosDetectionEngine:
             "recent_alerts": list(self._retained_alerts)[:50],
             "thresholds_are_configured_not_defaults": True,
             "simulated_events_included": False,
+            "simulated_events_excluded": sum(item["simulated_events_excluded"] for item in self._metrics.values()),
             "confidence_interpretation": "Normalized rule evidence strength; not a calibrated probability.",
             "one_way_safety": {"passive_metadata_only": True, "outbound_connections": 0,
                                "active_scans": 0, "packet_injection": 0,

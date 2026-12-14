@@ -13,9 +13,14 @@ from app.api.deps import get_current_user, require_role
 from app.core.config import settings
 from app.db.session import get_db
 from app.models.traffic_capture import TrafficCapture
+from app.models.protected_network import ProtectedNetworkSetting
 from app.models.user import User
+from app.schemas.protected_network import ProtectedNetworkConfigurationUpdate
 from app.services.unidirectional import ingestion
-from app.services.unidirectional.protected_networks import get_protected_network_configuration
+from app.services.unidirectional.protected_networks import (
+    get_protected_network_configuration,
+    set_database_protected_networks,
+)
 
 
 router = APIRouter()
@@ -104,6 +109,47 @@ def protected_network_configuration(
     _: User = Depends(require_protected_network_admin),
 ):
     """Return CIDR values only to administrators; analysts see status via health."""
+    return get_protected_network_configuration().public_payload()
+
+
+@router.put("/configuration")
+def update_protected_network_configuration(
+    payload: ProtectedNetworkConfigurationUpdate,
+    user: User = Depends(require_protected_network_admin),
+    db: Session = Depends(get_db),
+):
+    """Validate and persist protected networks without changing environment settings."""
+    from app.services.realtime.manager import live_capture
+    from app.services.unidirectional.ddos_detection import ddos_detection_engine
+    from app.services.unidirectional.replay import pcap_replay
+
+    if ddos_detection_engine.status().get("active_sources"):
+        raise HTTPException(status_code=409, detail="Stop active DDoS capture or replay sources before changing protected networks.")
+    if ingestion.processing_active():
+        raise HTTPException(status_code=409, detail="Wait for the active Feature 1 capture to finish before changing protected networks.")
+    if str(live_capture.status).upper() in {"STARTING", "WAITING_FOR_TRAFFIC", "RECEIVING", "LIVE"}:
+        raise HTTPException(status_code=409, detail="Stop the live sensor before changing protected networks.")
+    if pcap_replay.task and not pcap_replay.task.done():
+        raise HTTPException(status_code=409, detail="Stop PCAP replay before changing protected networks.")
+
+    try:
+        setting = db.get(ProtectedNetworkSetting, 1)
+        if setting is None:
+            setting = ProtectedNetworkSetting(id=1, cidrs=payload.cidrs, updated_by=user.email)
+            db.add(setting)
+        else:
+            setting.cidrs = payload.cidrs
+            setting.updated_by = user.email
+        db.commit()
+        db.refresh(setting)
+    except Exception as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=503,
+            detail=f"Protected network configuration could not be saved: {type(exc).__name__}",
+        ) from exc
+
+    set_database_protected_networks(setting.cidrs)
     return get_protected_network_configuration().public_payload()
 
 

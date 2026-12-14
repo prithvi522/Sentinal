@@ -3,11 +3,11 @@ from __future__ import annotations
 
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
 Severity = Literal["LOW", "MEDIUM", "HIGH", "CRITICAL"]
-DeduplicationScope = Literal["destination_category_window", "source_destination_category_window"]
+DeduplicationScope = Literal["destination_category", "source_destination_category"]
 SUPPORTED_WINDOWS_SECONDS = {1, 5, 10, 60}
 
 
@@ -138,7 +138,10 @@ class DdosConfigurationPayload(BaseModel):
     observation_windows_seconds: list[int]
     alert_cooldown_seconds: int = Field(ge=0, le=86400)
     deduplication_scope: DeduplicationScope
-    metrics_publish_interval_packets: int = Field(ge=1, le=1000000)
+    metrics_publish_interval_packets: int = Field(
+        strict=True, ge=1, le=1000000,
+        description="Required positive packet count for incremental metrics publication (maximum 1,000,000).",
+    )
     volumetric: VolumetricThresholds | None = None
     syn_flood: SynFloodThresholds | None = None
     udp_flood: UdpFloodThresholds | None = None
@@ -149,13 +152,17 @@ class DdosConfigurationPayload(BaseModel):
     udp_reflection_indicator: UdpReflectionThresholds | None = None
     baseline_burst: BaselineBurstThresholds | None = None
 
-    @model_validator(mode="after")
-    def validate_windows_and_enabled_detector(self):
-        windows = self.observation_windows_seconds
+    @field_validator("observation_windows_seconds")
+    @classmethod
+    def validate_observation_windows(cls, windows: list[int]) -> list[int]:
         if not windows or len(windows) != len(set(windows)):
             raise ValueError("observation_windows_seconds must contain unique supported windows")
         if any(window not in SUPPORTED_WINDOWS_SECONDS for window in windows):
             raise ValueError("supported observation windows are 1, 5, 10, and 60 seconds")
+        return windows
+
+    @model_validator(mode="after")
+    def validate_enabled_detector(self):
         if not any(getattr(self, name) is not None and getattr(self, name).enabled for name in (
             "volumetric", "syn_flood", "udp_flood", "destination_fan_in",
             "destination_concentration", "flow_surge", "source_distribution",

@@ -23,8 +23,17 @@ def ddos_status(_: User = Depends(get_current_user)):
 @router.get("/configuration")
 def get_configuration(_: User = Depends(require_admin)):
     configuration, version, errors = ddos_detection_engine.load_configuration()
+    if configuration is not None:
+        state = "CONFIGURED"
+    elif version is not None:
+        state = "INVALID"
+    elif any("storage is unavailable" in error.lower() for error in errors):
+        state = "UNAVAILABLE"
+    else:
+        state = "UNCONFIGURED"
     return {
-        "configured": configuration is not None,
+        "state": state,
+        "configured": version is not None,
         "configuration_valid": configuration is not None,
         "configuration_version": version,
         "configuration": configuration.model_dump(mode="json") if configuration else None,

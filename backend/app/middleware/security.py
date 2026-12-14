@@ -13,6 +13,7 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from app.core.config import settings
 from app.db.session import SessionLocal
 from app.models.audit_log import AuditLog
+from app.models.user import User
 from app.services.websocket_manager import ws_manager
 
 logger = logging.getLogger(__name__)
@@ -48,18 +49,25 @@ class SecurityMiddleware(BaseHTTPMiddleware):
         client_ip = request.headers.get("x-forwarded-for", request.client.host if request.client else "unknown")
         user_id = None
         role = "anonymous"
-        auth_header = request.headers.get("authorization", "")
-        if auth_header.startswith("Bearer "):
-            token = auth_header.split(" ", 1)[1].strip()
-            try:
-                payload = jwt.decode(token, settings.jwt_secret, algorithms=[settings.jwt_algorithm])
-                user_id = int(payload.get("sub"))
-                role = str(payload.get("role", "anonymous"))
-            except (JWTError, ValueError, TypeError):
-                pass
-
         session: Session = SessionLocal()
         try:
+            auth_header = request.headers.get("authorization", "")
+            if auth_header.startswith("Bearer "):
+                token = auth_header.split(" ", 1)[1].strip()
+                try:
+                    payload = jwt.decode(token, settings.jwt_secret, algorithms=[settings.jwt_algorithm])
+                    token_user_id = int(payload.get("sub"))
+                    account = session.query(User).filter(
+                        User.id == token_user_id,
+                        User.is_active.is_(True),
+                    ).first()
+                    if account:
+                        user_id = account.id
+                        # Claims can outlive a role change. Audit the database role used by RBAC.
+                        role = account.role
+                except (JWTError, ValueError, TypeError):
+                    pass
+
             session.add(
                 AuditLog(
                     user_id=user_id,

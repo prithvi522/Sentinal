@@ -10,6 +10,10 @@ if TYPE_CHECKING:
     from app.core.config import Settings
 
 
+_database_configuration_loaded = False
+_database_cidr_override: tuple[str, ...] | None = None
+
+
 @dataclass(frozen=True)
 class ProtectedNetworkConfiguration:
     source: str
@@ -93,13 +97,36 @@ def _parse_cidr_list(raw_value: str, source: str) -> ProtectedNetworkConfigurati
 
 
 def get_protected_network_configuration(settings: Settings | None = None) -> ProtectedNetworkConfiguration:
+    global_settings = settings is None
     if settings is None:
         from app.core.config import settings as application_settings
         settings = application_settings
+    if global_settings and _database_configuration_loaded and _database_cidr_override is not None:
+        return _parse_cidr_list(",".join(_database_cidr_override), "ADMIN_DATABASE")
     configured = settings.protected_network_cidrs
     if configured is not None:
         return _parse_cidr_list(configured, "PROTECTED_NETWORK_CIDRS")
     return _parse_cidr_list(settings.unidirectional_protected_cidrs, "UNIDIRECTIONAL_PROTECTED_CIDRS")
+
+
+def set_database_protected_networks(cidrs: tuple[str, ...] | list[str] | None) -> None:
+    """Activate a validated persisted override, or use environment settings when None."""
+    global _database_configuration_loaded, _database_cidr_override
+    _database_cidr_override = tuple(cidrs) if cidrs is not None else None
+    _database_configuration_loaded = True
+
+
+def load_database_protected_networks() -> None:
+    """Load an administrator override once at application startup."""
+    from app.db.session import SessionLocal
+    from app.models.protected_network import ProtectedNetworkSetting
+
+    db = SessionLocal()
+    try:
+        row = db.get(ProtectedNetworkSetting, 1)
+        set_database_protected_networks(row.cidrs if row is not None else None)
+    finally:
+        db.close()
 
 
 def classify_packet_direction(

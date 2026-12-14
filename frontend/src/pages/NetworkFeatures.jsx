@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { Activity, RefreshCw, Waypoints } from 'lucide-react';
 import { Link } from 'react-router-dom';
 import AppShell from '../components/AppShell';
+import { useAuth } from '../context/AuthContext';
 import { api } from '../lib/api';
 
 const number = (value, digits = 2) => value === null || value === undefined ? '-' : Number(value).toLocaleString(undefined, { maximumFractionDigits: digits });
@@ -27,6 +28,7 @@ function Metric({ label, value, note }) {
 }
 
 export default function NetworkFeatures() {
+  const { user } = useAuth();
   const [captures, setCaptures] = useState([]);
   const [latestCapture, setLatestCapture] = useState(null);
   const [captureId, setCaptureId] = useState('');
@@ -38,6 +40,9 @@ export default function NetworkFeatures() {
   const [protectedConfig, setProtectedConfig] = useState(null);
   const [configNotice, setConfigNotice] = useState('');
   const [classificationStatus, setClassificationStatus] = useState('');
+  const [configurationAccess, setConfigurationAccess] = useState('loading');
+  const [cidrsText, setCidrsText] = useState('');
+  const [savingCidrs, setSavingCidrs] = useState(false);
 
   useEffect(() => {
     let disposed = false;
@@ -47,17 +52,61 @@ export default function NetworkFeatures() {
       if (!disposed) setClassificationStatus('unavailable');
     });
     api.get('/unidirectional/configuration').then(({ data: response }) => {
-      if (!disposed) { setProtectedConfig(response); setConfigNotice(''); }
+      if (!disposed) {
+        setProtectedConfig(response);
+        setCidrsText(JSON.stringify(response.configured_cidrs || [], null, 2));
+        setConfigurationAccess('admin');
+        setConfigNotice('');
+      }
     }).catch((requestError) => {
       if (!disposed) {
         setProtectedConfig(null);
-        setConfigNotice(requestError?.response?.status === 403
-          ? 'Administrator access is required to view protected network CIDRs.'
-          : (requestError?.response?.data?.detail || 'Protected network configuration status is unavailable.'));
+        const status = requestError?.response?.status;
+        setConfigurationAccess(status === 403 ? 'forbidden' : status === 401 ? 'unauthenticated' : status === 404 ? 'not_found' : 'unavailable');
+        setConfigNotice(status === 403
+          ? `HTTP 403 Forbidden: your current role (${user?.role || 'unknown'}) cannot view protected CIDRs. An administrator must configure them.`
+          : status === 401
+            ? 'HTTP 401 Unauthorized: sign in again to access configuration status.'
+            : status === 404
+              ? 'HTTP 404: the protected network configuration endpoint was not found in this backend version.'
+              : (requestError?.response?.data?.detail || 'Protected network configuration service is unavailable.'));
       }
     });
     return () => { disposed = true; };
-  }, []);
+  }, [user?.role]);
+
+  async function saveProtectedNetworks(event) {
+    event.preventDefault();
+    setSavingCidrs(true);
+    setConfigNotice('');
+    try {
+      const cidrs = JSON.parse(cidrsText);
+      if (!Array.isArray(cidrs) || cidrs.some((item) => typeof item !== 'string')) {
+        throw new Error('Enter a JSON array of CIDR strings, or [] to disable direction classification.');
+      }
+      const { data: response } = await api.put('/unidirectional/configuration', { cidrs });
+      setProtectedConfig(response);
+      setCidrsText(JSON.stringify(response.configured_cidrs || [], null, 2));
+      setConfigNotice(response.configured
+        ? `Protected network CIDRs saved (${response.network_count} validated network${response.network_count === 1 ? '' : 's'}).`
+        : 'Configuration saved with no CIDRs; packet direction remains UNKNOWN.');
+      setClassificationStatus(response.direction_classification_status);
+    } catch (requestError) {
+      const status = requestError?.response?.status;
+      const detail = requestError?.response?.data?.detail;
+      if (status === 403) setConfigurationAccess('forbidden');
+      const validation = Array.isArray(detail)
+        ? detail.map((item) => item.msg || item.message || String(item)).join(' · ')
+        : typeof detail === 'string' ? detail : requestError.message;
+      setConfigNotice(status === 403
+        ? `HTTP 403 Forbidden: your current role (${user?.role || 'unknown'}) cannot update protected CIDRs.`
+        : status === 404
+          ? 'HTTP 404: the protected network configuration endpoint was not found.'
+          : validation || 'Protected network configuration could not be saved.');
+    } finally {
+      setSavingCidrs(false);
+    }
+  }
 
   const loadCaptures = useCallback(async () => {
     try {
@@ -124,6 +173,10 @@ export default function NetworkFeatures() {
           </span>}
         </div>
         {configNotice && <p className="text-xs text-white/55">{configNotice}</p>}
+        <div className="grid grid-cols-2 gap-2 md:grid-cols-3">
+          <Metric label="Administrator access" value={configurationAccess === 'admin' ? 'GRANTED' : configurationAccess === 'forbidden' ? 'DENIED (403)' : configurationAccess === 'unauthenticated' ? 'SIGN IN REQUIRED' : configurationAccess === 'not_found' ? 'ENDPOINT NOT FOUND' : configurationAccess.toUpperCase()} note={`Authenticated role: ${user?.role || 'unavailable'}`} />
+          <Metric label="Protected network status" value={protectedConfig ? (protectedConfig.configured ? protectedConfig.direction_classification_status.toUpperCase() : 'UNCONFIGURED') : classificationStatus.toUpperCase() || 'LOADING'} note="Direction remains UNKNOWN until valid CIDRs are configured." />
+        </div>
         {!protectedConfig && <div className="grid grid-cols-2 gap-2 md:grid-cols-4">
           <Metric label="Validity" value={!classificationStatus ? 'Loading' : classificationStatus === 'invalid' ? 'Invalid' : classificationStatus === 'unavailable' ? 'Unavailable' : 'Valid'} />
           <Metric label="Classification" value={classificationStatus || 'Loading'} />
@@ -143,6 +196,14 @@ export default function NetworkFeatures() {
           </div>
           {protectedConfig.errors?.length > 0 && <div role="alert" className="space-y-1 text-xs text-warning">{protectedConfig.errors.map((item) => <p key={item}>{item}</p>)}</div>}
         </>}
+        {configurationAccess === 'admin' && <form onSubmit={saveProtectedNetworks} className="space-y-2 rounded border border-white/10 bg-black/15 p-3">
+          <label className="block text-xs text-white/55" htmlFor="protected-cidrs-json">Administrator protected CIDRs (IPv4 and IPv6 JSON array)</label>
+          <textarea id="protected-cidrs-json" aria-label="Protected network CIDR configuration" value={cidrsText} onChange={(event) => setCidrsText(event.target.value)} spellCheck="false" rows={4} className="w-full rounded border border-white/15 bg-[#050b14] p-3 font-mono text-xs text-cyan outline-none focus:border-cyan/50" placeholder="Enter the CIDR values approved for this sensor as a JSON array." />
+          <div className="flex flex-wrap items-center gap-2">
+            <button type="submit" disabled={savingCidrs} className="rounded bg-cyan px-4 py-2 text-sm font-semibold text-black disabled:opacity-40">{savingCidrs ? 'Validating and saving…' : 'Validate and save CIDRs'}</button>
+            <span className="text-[10px] text-white/35">No network ranges are prefilled. Use [] to explicitly leave direction unconfigured.</span>
+          </div>
+        </form>}
       </section>
 
       <section className="glass-card flex flex-col gap-3 border border-white/10 p-4 sm:flex-row sm:items-end sm:justify-between">

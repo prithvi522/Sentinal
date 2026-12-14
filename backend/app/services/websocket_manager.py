@@ -15,7 +15,7 @@ class ConnectionManager:
 
     async def broadcast_json(self, message: dict) -> None:
         disconnected = []
-        for connection in self.active_connections:
+        for connection in list(self.active_connections):
             try:
                 await connection.send_json(message)
             except Exception:
