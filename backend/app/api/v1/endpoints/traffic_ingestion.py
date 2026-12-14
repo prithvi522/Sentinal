@@ -9,16 +9,18 @@ from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
-from app.api.deps import get_current_user
+from app.api.deps import get_current_user, require_role
 from app.core.config import settings
 from app.db.session import get_db
 from app.models.traffic_capture import TrafficCapture
 from app.models.user import User
 from app.services.unidirectional import ingestion
+from app.services.unidirectional.protected_networks import get_protected_network_configuration
 
 
 router = APIRouter()
 ALLOWED_EXTENSIONS = {".pcap", ".pcapng", ".cap"}
+require_protected_network_admin = require_role({"admin"})
 
 
 def _iso(value: datetime | None) -> str | None:
@@ -39,7 +41,11 @@ def capture_payload(capture: TrafficCapture) -> dict:
         "unique_source_count": capture.unique_source_count,
         "unique_destination_count": capture.unique_destination_count,
         "flow_count": capture.flow_count,
-        "flow_summaries": capture.flow_summaries or [],
+        "directional_statistics": capture.directional_statistics,
+        "flow_summaries": [
+            {key: value for key, value in item.items() if key != "feature_record"}
+            for item in (capture.flow_summaries or [])
+        ],
         "packet_metadata_count": capture.packet_metadata_count,
         "packet_metadata_truncated": capture.packet_metadata_truncated,
         "error_count": capture.error_count,
@@ -91,6 +97,14 @@ def ingestion_health(
         health["status"] = "unavailable"
         health["reason"] = "; ".join(filter(None, (health.get("reason"), health["database_reason"])))
     return health
+
+
+@router.get("/configuration")
+def protected_network_configuration(
+    _: User = Depends(require_protected_network_admin),
+):
+    """Return CIDR values only to administrators; analysts see status via health."""
+    return get_protected_network_configuration().public_payload()
 
 
 @router.post("/captures", status_code=202)
@@ -208,6 +222,95 @@ def capture_packets(
         "total_items": total,
         "total_pages": (total + page_size - 1) // page_size,
         "truncated": capture.packet_metadata_truncated,
+    }
+
+
+@router.get("/captures/{capture_id}/features")
+def capture_features(
+    capture_id: str,
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=100),
+    _: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    capture = db.get(TrafficCapture, capture_id)
+    if capture is None:
+        raise HTTPException(status_code=404, detail="Capture not found")
+    _recover_stale_processing(capture, db)
+    if capture.status not in {"QUEUED", "PROCESSING", "COMPLETED"}:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Feature records are unavailable for capture status {capture.status}.",
+        )
+    summaries = capture.flow_summaries or []
+    records = [item["feature_record"] for item in summaries if item.get("feature_record")]
+    directional_statistics = capture.directional_statistics
+    if capture.status == "COMPLETED" and not records and directional_statistics is None and capture.packet_metadata_count > 0:
+        try:
+            rebuilt_summaries, rebuilt_statistics, processed_packets = ingestion.extract_retained_feature_snapshot(
+                capture_id, capture.packet_metadata_count,
+            )
+        except (OSError, ValueError, TypeError) as exc:
+            raise HTTPException(status_code=422, detail=f"Retained packet metadata could not be extracted: {exc}") from exc
+        if processed_packets:
+            rebuilt_statistics["metadata_complete"] = (
+                processed_packets == capture.packet_count
+                and not capture.packet_metadata_truncated
+            )
+            rebuilt_statistics["retained_packet_metadata_count"] = capture.packet_metadata_count
+            rebuilt_statistics["capture_packet_count"] = capture.packet_count
+            capture.flow_summaries = rebuilt_summaries
+            capture.directional_statistics = rebuilt_statistics
+            db.commit()
+            summaries = rebuilt_summaries
+            records = [item["feature_record"] for item in summaries if item.get("feature_record")]
+            directional_statistics = rebuilt_statistics
+    offset = (page - 1) * page_size
+    feature_source = directional_statistics.get("source") if directional_statistics else None
+    capture_statistics = {
+        "packet_count": capture.packet_count,
+        "byte_count": capture.byte_count,
+        "average_packet_size_bytes": (
+            round(capture.byte_count / capture.packet_count, 6) if capture.packet_count else None
+        ),
+        "flow_count": capture.flow_count,
+        "protocol_distribution": capture.protocol_distribution or {},
+        "packet_metadata_count": capture.packet_metadata_count,
+        "packet_metadata_truncated": capture.packet_metadata_truncated,
+    }
+    feature_unavailable_reason = None
+    if not records:
+        if capture.packet_metadata_count == 0:
+            feature_unavailable_reason = "No retained packet metadata is available for Feature 2 extraction."
+        elif capture.flow_count == 0:
+            feature_unavailable_reason = "Retained packets contain no flows with both source and destination IP addresses."
+        else:
+            feature_unavailable_reason = "No retained Feature 2 flow records could be built from the available packet metadata."
+    return {
+        "capture_id": capture_id,
+        "capture_status": capture.status,
+        "feature_schema_version": ingestion.FEATURE_SCHEMA_VERSION,
+        "window_seconds": settings.pcap_feature_window_seconds,
+        "window_packet_limit": settings.pcap_feature_window_packet_limit,
+        "publish_interval_packets": settings.pcap_feature_publish_interval_packets,
+        "feature_state_limit": settings.pcap_feature_flow_state_limit,
+        "record_limit": settings.pcap_feature_record_limit,
+        "total_flow_count": capture.flow_count,
+        "capture_statistics": capture_statistics,
+        "directional_statistics": directional_statistics,
+        "feature_source": feature_source,
+        "feature_packets_processed": directional_statistics.get("packets_processed", 0) if directional_statistics else 0,
+        "feature_data_complete": directional_statistics.get("metadata_complete", False) if directional_statistics else False,
+        "feature_unavailable_reason": feature_unavailable_reason,
+        "retained_feature_count": len(records),
+        "feature_records_available": bool(records),
+        "records_truncated": bool(records) and capture.flow_count > len(records),
+        "items": records[offset:offset + page_size],
+        "page": page,
+        "page_size": page_size,
+        "total_items": len(records),
+        "total_pages": (len(records) + page_size - 1) // page_size,
+        "updated_at": _iso(capture.completed_at) if capture.completed_at else _iso(capture.started_at),
     }
 
 

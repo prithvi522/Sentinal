@@ -43,6 +43,17 @@ class AIProvider:
             return {}
         return {"temperature": 0.2}
 
+    @staticmethod
+    def _uses_responses_api(model: str | None) -> bool:
+        return bool(model and model.lower().startswith("gpt-5"))
+
+    async def _azure_response_text(self, model: str, system_prompt: str, user_prompt: str) -> str:
+        response = await self.azure_openai_client.responses.create(
+            model=model,
+            input=f"{system_prompt}\n\n{user_prompt}",
+        )
+        return (getattr(response, "output_text", "") or "").strip()
+
     def _ensure_initialized(self) -> None:
         if self._initialized:
             return
@@ -204,19 +215,27 @@ class AIProvider:
             result = None
             if self.azure_openai_client and settings.azure_openai_deployment:
                 try:
-                    response = await asyncio.wait_for(
-                        self.azure_openai_client.chat.completions.create(
-                            model=settings.azure_openai_deployment,
-                            response_format={"type": "json_object"},
-                            messages=[
-                                {"role": "system", "content": json_system_prompt},
-                                {"role": "user", "content": user_prompt},
-                            ],
-                            **self._chat_completion_options(settings.azure_openai_deployment),
-                        ),
-                        timeout=self._azure_timeout_seconds,
-                    )
-                    content = response.choices[0].message.content or "{}"
+                    if self._uses_responses_api(settings.azure_openai_deployment):
+                        content = await asyncio.wait_for(
+                            self._azure_response_text(
+                                settings.azure_openai_deployment, json_system_prompt, user_prompt
+                            ),
+                            timeout=self._azure_timeout_seconds,
+                        ) or "{}"
+                    else:
+                        response = await asyncio.wait_for(
+                            self.azure_openai_client.chat.completions.create(
+                                model=settings.azure_openai_deployment,
+                                response_format={"type": "json_object"},
+                                messages=[
+                                    {"role": "system", "content": json_system_prompt},
+                                    {"role": "user", "content": user_prompt},
+                                ],
+                                **self._chat_completion_options(settings.azure_openai_deployment),
+                            ),
+                            timeout=self._azure_timeout_seconds,
+                        )
+                        content = response.choices[0].message.content or "{}"
                     result = self._extract_json(content)
                 except TimeoutError:
                     result = None
@@ -307,18 +326,26 @@ class AIProvider:
         if requested_provider in {"auto", "azure"}:
             if self.azure_openai_client and settings.azure_openai_deployment:
                 try:
-                    response = await asyncio.wait_for(
-                        self.azure_openai_client.chat.completions.create(
-                            model=settings.azure_openai_deployment,
-                            messages=[
-                                {"role": "system", "content": system_prompt},
-                                {"role": "user", "content": user_prompt},
-                            ],
-                            **self._chat_completion_options(settings.azure_openai_deployment),
-                        ),
-                        timeout=8.0,
-                    )
-                    content = (response.choices[0].message.content or "").strip()
+                    if self._uses_responses_api(settings.azure_openai_deployment):
+                        content = await asyncio.wait_for(
+                            self._azure_response_text(
+                                settings.azure_openai_deployment, system_prompt, user_prompt
+                            ),
+                            timeout=8.0,
+                        )
+                    else:
+                        response = await asyncio.wait_for(
+                            self.azure_openai_client.chat.completions.create(
+                                model=settings.azure_openai_deployment,
+                                messages=[
+                                    {"role": "system", "content": system_prompt},
+                                    {"role": "user", "content": user_prompt},
+                                ],
+                                **self._chat_completion_options(settings.azure_openai_deployment),
+                            ),
+                            timeout=8.0,
+                        )
+                        content = (response.choices[0].message.content or "").strip()
                     if content:
                         return {
                             "answer": content,

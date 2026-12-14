@@ -5,7 +5,8 @@ import AppShell from '../components/AppShell';
 import { predictThreat } from '../lib/securityCenter';
 
 export default function ThreatPrediction() {
-  const [telemetry, setTelemetry] = useState({ failed_logins: 12, suspicious_ips: 3, active_threats: 4, risk_score: 67, malware_hits: 1 });
+  const [telemetry, setTelemetry] = useState({});
+  const fields = ['failed_logins', 'suspicious_ips', 'active_threats'];
   const [result, setResult] = useState(null);
   const [loading, setLoading] = useState(false);
 
@@ -31,10 +32,10 @@ export default function ThreatPrediction() {
         <div className="grid gap-4 xl:grid-cols-2">
           <motion.div initial={{ opacity: 0, y: 8 }} animate={{ opacity: 1, y: 0 }} className="glass-card p-4 border border-white/10">
             <div className="flex items-center gap-2 mb-3 text-white/70"><BrainCircuit size={18} className="text-cyan" /> Telemetry inputs</div>
-            {Object.entries(telemetry).map(([key, value]) => (
+            {fields.map((key) => (
               <label key={key} className="block mb-3">
                 <span className="text-xs uppercase tracking-[0.2em] text-white/40">{key.replaceAll('_', ' ')}</span>
-                <input type="number" value={value} onChange={(e) => setTelemetry((prev) => ({ ...prev, [key]: Number(e.target.value) }))} className="mt-1 w-full rounded-xl border border-cyan/25 bg-black/30 p-3 text-white outline-none" />
+                <input type="number" value={telemetry[key] ?? ''} onChange={(e) => setTelemetry((prev) => { const next = { ...prev }; if (e.target.value === '') delete next[key]; else next[key] = Number(e.target.value); return next; })} className="mt-1 w-full rounded-xl border border-cyan/25 bg-black/30 p-3 text-white outline-none" />
               </label>
             ))}
             <button onClick={runPrediction} disabled={loading} className="inline-flex items-center gap-2 rounded-lg bg-cyan px-4 py-2 font-semibold text-black">
@@ -48,7 +49,7 @@ export default function ThreatPrediction() {
                 <p className="text-xs uppercase tracking-[0.25em] text-white/40">Prediction</p>
                 <h2 className="font-display text-xl text-lime mt-1">{result?.prediction || 'Awaiting telemetry'}</h2>
               </div>
-              <div className="rounded-full border border-white/10 px-3 py-1 text-xs uppercase tracking-[0.2em] text-white/60">{result?.severity || 'LOW'}</div>
+                <div className="rounded-full border border-white/10 px-3 py-1 text-xs uppercase tracking-[0.2em] text-white/60">{result?.severity || 'UNAVAILABLE'}</div>
             </div>
 
             <div className="grid gap-3 sm:grid-cols-3">
@@ -67,9 +68,10 @@ export default function ThreatPrediction() {
             </div>
 
             <div className="mt-3 rounded-2xl border border-white/10 bg-black/25 p-3 terminal-box">
-              <p className="text-lime-200">&gt; Prediction probability: {result?.probability_score ?? 0}%</p>
-              <p className="text-lime-200">&gt; Threat mode: {result?.mode || 'MONITORING'}</p>
-              <p className="text-lime-200">&gt; Failed logins: {result?.failed_logins ?? telemetry.failed_logins}</p>
+              <p className="text-lime-200">&gt; Rule score: {result?.probability_score == null ? 'Unavailable' : `${result.probability_score}%`}</p>
+              <p className="text-lime-200">&gt; Threat mode: {result?.mode || 'Unavailable'}</p>
+              <p className="text-lime-200">&gt; Failed logins: {result?.failed_logins ?? 'Unavailable'}</p>
+              <p className="text-lime-200">&gt; Source: {result?.source || result?.reason || 'Not run'}</p>
             </div>
           </motion.div>
         </div>

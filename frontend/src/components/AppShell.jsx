@@ -1,6 +1,6 @@
 import { motion } from 'framer-motion';
 import { Link, NavLink, useLocation, useNavigate } from 'react-router-dom';
-import { Shield, Radar, FlaskConical, Siren, Bot, LogOut, Mic, CircleCheckBig, TriangleAlert, CircleSlash2, RefreshCw, ArrowUpRight, Database, ShieldAlert, ScrollText, Biohazard, Globe2, Bell, Zap, Radio, ScanLine, Waypoints, FileUp } from 'lucide-react';
+import { Shield, Radar, FlaskConical, Siren, Bot, LogOut, Mic, CircleCheckBig, TriangleAlert, CircleSlash2, RefreshCw, ArrowUpRight, Database, ShieldAlert, ScrollText, Biohazard, Globe2, Bell, Zap, Radio, ScanLine, Waypoints, FileUp, Activity } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { api } from '../lib/api';
 import { useState, useEffect, useRef } from 'react';
@@ -19,6 +19,7 @@ const navItems = [
   { to: '/attack-simulator', label: 'Attack Simulator', icon: TriangleAlert },
   { to: '/unidirectional-defense', label: 'Unidirectional Defense · SIH26145', icon: Waypoints },
   { to: '/unidirectional-defense/traffic-ingestion', label: 'Traffic Ingestion', icon: FileUp },
+  { to: '/unidirectional-defense/network-features', label: 'Network Features', icon: Activity },
   { to: '/phishing-detector', label: 'Phishing', icon: ShieldAlert },
   { to: '/log-analyzer', label: 'Log Analyzer', icon: ScrollText },
   { to: '/malware-analyzer', label: 'Malware', icon: Biohazard },
@@ -161,11 +162,14 @@ export default function AppShell({ children }) {
     loadModuleStatuses();
     const timer = window.setInterval(loadModuleStatuses, 30000);
     const socket = createAlertsSocket((evt) => {
-      if (evt?.channel === 'module_status_update' || evt?.channel === 'threat_alert' || evt?.channel === 'simulation_alert' || evt?.channel === 'attack_simulation') {
+      if (evt?.channel === 'module_status_update' || evt?.channel === 'threat_alert' || evt?.channel === 'unidirectional_alert') {
         scheduleModuleReload();
       }
       if (evt?.channel === 'notification' && evt.payload) {
-        pushToast(evt.payload);
+        pushToast({ ...evt.payload, system: true, simulated: evt.payload.simulated === true });
+      }
+      if (evt?.channel === 'demo_notification' && evt.payload) {
+        pushToast({ ...evt.payload, simulated: true, label: 'DEMO / SIMULATED' });
       }
       if (evt?.channel === 'security_mode_update' && evt.payload?.mode) {
         setSecurityMode(evt.payload.mode);
@@ -175,10 +179,10 @@ export default function AppShell({ children }) {
         pushToast({ title: '⚠ Lockdown mode engaged', message: 'Emergency defense mode is active.', tone: 'critical' });
       }
       if (evt?.channel === 'attack_simulation' && evt.payload) {
-        pushToast({ title: `⚠ ${evt.payload.attack}`, message: `${evt.payload.severity} risk on ${evt.payload.target}`, tone: evt.payload.severity.toLowerCase() });
+        pushToast({ title: `DEMO / SIMULATED — ${evt.payload.attack}`, message: `${evt.payload.severity} scenario on ${evt.payload.target}`, tone: evt.payload.severity.toLowerCase(), simulated: true, label: 'DEMO / SIMULATED' });
       }
       if (evt?.channel === 'threat_feed_update' && evt.payload) {
-        pushToast({ title: `⚠ ${evt.payload.severity} feed`, message: evt.payload.headline, tone: evt.payload.severity.toLowerCase() });
+        // Feed entries stay in demo views; only demo_notification raises a demo toast.
       }
     });
 
@@ -216,14 +220,16 @@ export default function AppShell({ children }) {
   };
 
   const statusIcon = (state) => {
-    if (state === 'healthy') return <CircleCheckBig size={16} className="text-emerald-400" />;
+    if (state === 'request_succeeded') return <CircleCheckBig size={16} className="text-cyan-300" />;
+    if (state === 'request_failed') return <TriangleAlert size={16} className="text-amber-400" />;
     if (state === 'warning') return <TriangleAlert size={16} className="text-amber-400" />;
     if (state === 'error') return <TriangleAlert size={16} className="text-rose-400" />;
     return <CircleSlash2 size={16} className="text-white/35" />;
   };
 
   const statusTone = (state) => {
-    if (state === 'healthy') return 'border-emerald-500/30 bg-emerald-500/10 text-emerald-200';
+    if (state === 'request_succeeded') return 'border-cyan-500/25 bg-cyan-500/5 text-cyan-100';
+    if (state === 'request_failed') return 'border-amber-500/30 bg-amber-500/10 text-amber-100';
     if (state === 'warning') return 'border-amber-500/30 bg-amber-500/10 text-amber-100';
     if (state === 'error') return 'border-rose-500/30 bg-rose-500/10 text-rose-100';
     return 'border-white/10 bg-white/5 text-white/60';
@@ -260,8 +266,7 @@ export default function AppShell({ children }) {
     return location.pathname.startsWith(route);
   })?.[0];
 
-  const activeAlertCount = moduleStatuses.reduce((count, module) => count + (module.state === 'error' || module.state === 'warning' ? 1 : 0), 0)
-    + toasts.filter((toast) => toast.tone === 'critical' || toast.tone === 'high').length;
+  const activeAlertCount = toasts.filter((toast) => !toast.simulated && !toast.system && (toast.tone === 'critical' || toast.tone === 'high')).length;
 
   const modeTone = securityMode === 'LOCKDOWN' ? 'text-rose-300' : securityMode === 'DEFENSE' ? 'text-orange-300' : securityMode === 'SAFE' ? 'text-emerald-300' : 'text-cyan';
 
@@ -338,7 +343,7 @@ export default function AppShell({ children }) {
               exit={{ opacity: 0, x: 30 }}
               className={`pointer-events-auto rounded-2xl border p-4 shadow-2xl backdrop-blur-xl ${toast.tone === 'critical' ? 'border-rose-500/40 bg-rose-500/15' : toast.tone === 'high' ? 'border-orange-500/40 bg-orange-500/15' : toast.tone === 'medium' ? 'border-amber-500/40 bg-amber-500/15' : 'border-cyan/30 bg-cyan/10'}`}
             >
-              <p className="text-xs uppercase tracking-[0.25em] text-white/50">Security Notification</p>
+              <p className="text-xs uppercase tracking-[0.25em] text-white/50">{toast.simulated ? 'DEMO / SIMULATED' : toast.system ? 'SYSTEM NOTIFICATION' : 'Security Notification'}</p>
               <p className="mt-1 font-semibold text-white">{displayValue(toast.title)}</p>
               <p className="text-sm text-white/80 mt-1 whitespace-pre-wrap">{displayValue(toast.message)}</p>
             </motion.div>
@@ -353,7 +358,7 @@ export default function AppShell({ children }) {
               </div>
               <div className={`inline-flex items-center gap-2 rounded-full border px-3 py-1 text-xs uppercase tracking-[0.24em] ${modeTone} border-white/10 bg-black/25`}>
                 <span className="radar-dot" />
-                Threat level {securityMode}
+                Security mode {securityMode}
               </div>
               <div className="inline-flex items-center gap-2 rounded-full border border-white/10 bg-black/25 px-3 py-1 text-xs uppercase tracking-[0.24em] text-white/70">
                 <Bell size={12} className="text-cyan" />
@@ -386,11 +391,11 @@ export default function AppShell({ children }) {
           <div className="flex items-center justify-between gap-3 mb-3">
             <div>
               <p className="text-xs uppercase tracking-[0.28em] text-white/40">Module status</p>
-              <p className="text-sm text-white/70">Live health and last execution across the platform</p>
+              <p className="text-sm text-white/70">Most recent audited API request; this is not a dependency health probe.</p>
             </div>
             <div className="flex items-center gap-2 text-xs text-white/45">
-              {statusLoading ? <RefreshCw size={14} className="animate-spin" /> : <CircleCheckBig size={14} />}
-              <span>{statusError || 'Auto-refreshing every 30s'}</span>
+              {statusLoading && <RefreshCw size={14} className="animate-spin" />}
+              <span>{statusError || 'Request history auto-refreshes every 30s'}</span>
             </div>
           </div>
           <div className="grid gap-2 sm:grid-cols-2 xl:grid-cols-6">
@@ -409,7 +414,7 @@ export default function AppShell({ children }) {
                   </div>
                   <div className="flex items-center gap-2 shrink-0">
                     <ArrowUpRight size={12} className="opacity-70" />
-                    <span className="text-[10px] uppercase tracking-[0.2em] opacity-70">{module.state}</span>
+                    <span className="text-[10px] uppercase tracking-[0.2em] opacity-70">{module.state?.replaceAll('_', ' ')}</span>
                     {activeModule === module.module ? (
                       <span className="animate-pulse rounded-full border border-cyan/40 bg-cyan/15 px-2 py-0.5 text-[9px] uppercase tracking-[0.2em] text-cyan">
                         Current

@@ -25,6 +25,9 @@ async def simulate_attack(_: User = Depends(get_current_user), db: Session = Dep
         confidence=min(0.99, max(0.75, event["risk_score"] / 100)),
         description=f"{event['attack']} targeted {event['target']} and was {event['status'].lower()}.",
         event_metadata={
+            "origin": "attack_simulator",
+            "simulated": True,
+            "label": "DEMO / SIMULATED",
             "timestamp": event["timestamp"],
             "attack": event["attack"],
             "attack_type": event["attack_type"],

@@ -64,8 +64,15 @@ class Settings(BaseSettings):
     max_pcap_size_bytes: int = 250 * 1024 * 1024
     pcap_metadata_packet_limit: int = 100000
     pcap_capture_retention_count: int = 20
+    pcap_feature_window_seconds: float = 60.0
+    pcap_feature_flow_state_limit: int = 10000
+    pcap_feature_window_packet_limit: int = 100000
+    pcap_feature_record_limit: int = 100
+    pcap_feature_publish_interval_packets: int = 1000
     unidirectional_allowed_interfaces: str = ""
     unidirectional_live_emit_interval_seconds: float = 1.0
+    protected_network_cidrs: str | None = None
+    # Deprecated environment variable retained for deployments that have not migrated.
     unidirectional_protected_cidrs: str = ""
 
     # Resolve the backend/.env file relative to this config file so env vars are loaded

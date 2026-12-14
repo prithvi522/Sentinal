@@ -70,6 +70,9 @@ def generate_attack_event() -> dict:
     source_octets = (random.randint(10, 223), random.randint(0, 255), random.randint(1, 254))
 
     return {
+        "origin": "attack_simulator",
+        "simulated": True,
+        "label": "DEMO / SIMULATED",
         "timestamp": timestamp,
         "attack": template["attack"],
         "attack_type": template["attack"],

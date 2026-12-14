@@ -31,6 +31,7 @@ const AIRecommendations = lazy(() => import('./pages/AIRecommendations'));
 const NewUI = lazy(() => import('./pages/NewUI'));
 const UnidirectionalTraffic = lazy(() => import('./pages/UnidirectionalTraffic'));
 const TrafficIngestion = lazy(() => import('./pages/TrafficIngestion'));
+const NetworkFeatures = lazy(() => import('./pages/NetworkFeatures'));
 
 function RouteFallback() {
   return (
@@ -76,6 +77,7 @@ export default function App() {
       { path: '/unidirectional', element: <ProtectedRoute><UnidirectionalTraffic /></ProtectedRoute>, errorElement: <RouteError /> },
       { path: '/unidirectional-defense', element: <ProtectedRoute><UnidirectionalTraffic /></ProtectedRoute>, errorElement: <RouteError /> },
       { path: '/unidirectional-defense/traffic-ingestion', element: <ProtectedRoute><TrafficIngestion /></ProtectedRoute>, errorElement: <RouteError /> },
+      { path: '/unidirectional-defense/network-features', element: <ProtectedRoute><NetworkFeatures /></ProtectedRoute>, errorElement: <RouteError /> },
       { path: '/voice-assistant', element: <ProtectedRoute><VoiceAssistant /></ProtectedRoute>, errorElement: <RouteError /> },
       { path: '/soc-activity-feed', element: <ProtectedRoute><SocActivityFeed /></ProtectedRoute>, errorElement: <RouteError /> },
       { path: '/integrity-monitor', element: <ProtectedRoute><IntegrityMonitor /></ProtectedRoute>, errorElement: <RouteError /> },

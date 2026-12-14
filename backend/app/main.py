@@ -1,6 +1,13 @@
-import asyncio
 import os
 from pathlib import Path
+
+# Scapy probes its XDG config folder while importing. Keep the default probe
+# within the backend workspace instead of failing when the host profile is
+# unavailable to a service process; respect an operator-provided XDG path.
+if not os.environ.get("XDG_CONFIG_HOME"):
+    scapy_config_home = Path(__file__).resolve().parents[1] / ".cache"
+    scapy_config_home.mkdir(parents=True, exist_ok=True)
+    os.environ["XDG_CONFIG_HOME"] = str(scapy_config_home)
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -8,15 +15,14 @@ from fastapi.responses import FileResponse
 
 from app.api.v1.router import api_router
 from app.core.config import settings
-from app.db.session import Base, SessionLocal, engine
+from app.db.migrations import ensure_capture_directional_statistics_column
+from app.db.session import Base, engine
 from app.middleware.security import SecurityMiddleware
-from app.models.threat_event import ThreatEvent
-from app.services.demo_feed import generate_demo_feed_item, generate_demo_notification
-from app.services.lockdown_controller import get_security_state
-from app.services.simulation import simulated_attack_event
 from app.services.websocket_manager import ws_manager
 from app.services.unidirectional.engine import traffic_engine
+from app.services.unidirectional.replay import pcap_replay
 from app.services.realtime.manager import live_capture
+from app.services.unidirectional import ingestion
 
 app = FastAPI(title=settings.app_name)
 
@@ -63,146 +69,116 @@ app.include_router(api_router, prefix="/api/v1")
 
 @app.get("/health")
 def health():
-    database_status = "healthy"
+    database_status = "connected"
+    completed_capture_at = None
     try:
         with engine.connect() as connection:
             connection.exec_driver_sql("SELECT 1")
+            try:
+                row = connection.exec_driver_sql(
+                    "SELECT completed_at FROM traffic_captures "
+                    "WHERE status = 'COMPLETED' AND completed_at IS NOT NULL "
+                    "ORDER BY completed_at DESC LIMIT 1"
+                ).first()
+                completed_capture_at = row[0].isoformat() if row and row[0] else None
+            except Exception:
+                # Older databases may not have the additive capture table yet.
+                completed_capture_at = None
     except Exception:
         database_status = "unavailable"
 
-    capture_status = getattr(live_capture, "status", "STOPPED").lower()
-    capture_health = "healthy" if capture_status in {"live", "stopped", "paused"} else "degraded"
-    return {
-        "status": "ok" if database_status == "healthy" else "degraded",
-        "service": settings.app_name,
-        "backend": "healthy",
-        "database": database_status,
-        "capture": capture_health,
-        "capture_status": capture_status,
-        "simulation_status": traffic_engine.mode.lower(),
-        "ml": "not_configured",
-        "websocket": "healthy",
+    capture_status = live_capture.status.lower()
+    pcap_status = ingestion.check_storage_health()
+    websocket_connections = len(ws_manager.active_connections)
+    provider_status = live_capture.interfaces()
+    live_sensor_available = bool(
+        provider_status.get("available")
+        and provider_status.get("allowlist_configured")
+        and provider_status.get("approved_interfaces")
+    )
+    live_sensor_reason = provider_status.get("reason")
+    if provider_status.get("available") and not provider_status.get("approved_interfaces") and not live_sensor_reason:
+        live_sensor_reason = "No approved passive interface is available."
+    replay_available = pcap_status["status"] == "healthy"
+    worker_counts = {
+        "sih_analysis_tasks": sum(not task.done() for task in traffic_engine.worker_tasks),
+        **{f"live_{name}": count for name, count in live_capture.active_worker_counts().items()},
+        "feature_1_pcap_ingestion": int(ingestion.processing_active()),
+        "pcap_replay_task": int(bool(pcap_replay.task and not pcap_replay.task.done())),
     }
-
-
-async def simulation_loop():
-    while True:
-        event = simulated_attack_event()
-        db = SessionLocal()
-        try:
-            db_event = ThreatEvent(
-                event_type=event["event_type"],
-                source_ip=event["source_ip"],
-                severity=event["severity"],
-                confidence=event["confidence"],
-                description=event["description"],
-                event_metadata=event["metadata"],
-            )
-            db.add(db_event)
-            db.commit()
-        finally:
-            db.close()
-
-        await ws_manager.broadcast_json({"channel": "simulation_alert", "payload": event})
-        await asyncio.sleep(settings.simulation_interval_seconds)
-
-
-async def demo_feed_loop():
-    while True:
-        item = generate_demo_feed_item()
-        await ws_manager.broadcast_json({"channel": "threat_feed_update", "payload": item})
-        await ws_manager.broadcast_json({"channel": "threat_map_update", "payload": item})
-        if item["severity"] in {"HIGH", "CRITICAL"}:
-            await ws_manager.broadcast_json({"channel": "notification", "payload": generate_demo_notification(item)})
-        await asyncio.sleep(12)
-
-
-async def security_center_loop():
-    cycle = 0
-    while True:
-        state = get_security_state()
-        if state["mode"] == "LOCKDOWN":
-            activity = [
-                "[LOCKDOWN] AI Firewall Enabled",
-                "[LOCKDOWN] Blocking suspicious traffic",
-                "[LOCKDOWN] Isolating infected systems",
-                "[LOCKDOWN] Emergency protocols activated",
-            ]
-            integrity_score = max(25, 45 - cycle % 7)
-            threat_level = "CRITICAL"
-        elif state["mode"] == "DEFENSE":
-            activity = [
-                "[DEFENSE] Tightening perimeter rules",
-                "[DEFENSE] Verifying endpoint telemetry",
-                "[DEFENSE] Elevated monitoring in effect",
-            ]
-            integrity_score = 72 - (cycle % 4)
-            threat_level = "HIGH"
-        elif state["mode"] == "SAFE":
-            activity = [
-                "[SAFE] Passive monitoring active",
-                "[SAFE] No critical anomalies detected",
-                "[SAFE] Routine SOC health checks complete",
-            ]
-            integrity_score = 96 - (cycle % 2)
-            threat_level = "LOW"
-        else:
-            activity = [
-                "[INFO] Monitoring network traffic",
-                "[HIGH] Prompt injection blocked",
-                "[CRITICAL] Malware behavior detected",
-                "[SAFE] Firewall operational",
-            ]
-            integrity_score = 84 - (cycle % 6)
-            threat_level = "MEDIUM"
-
-        payload = {
-            "mode": state["mode"],
-            "lockdown": state["lockdown"],
-            "threat_level": threat_level,
-            "firewall_status": "Enabled" if state["mode"] != "SAFE" else "Standby",
-            "system_integrity": integrity_score,
-            "cpu_usage": 34 + (cycle % 22),
-            "memory_usage": 41 + (cycle % 18),
-            "active_scans": 3 + (cycle % 4),
-            "ai_load": 28 + (cycle % 20),
-            "critical_alerts": 1 if state["mode"] == "LOCKDOWN" else 0,
-            "activity": activity,
-            "timestamp": cycle,
-        }
-
-        await ws_manager.broadcast_json({"channel": "soc_activity", "payload": {"entry": activity[cycle % len(activity)], "severity": threat_level, "timestamp": cycle}})
-        await ws_manager.broadcast_json({"channel": "integrity_update", "payload": payload})
-        await asyncio.sleep(6)
-        cycle += 1
+    successful_ingestions = [
+        (traffic_engine.last_successful_ingestion_at, "sih_flow_pipeline"),
+        (pcap_replay.last_successful_ingestion_at, "pcap_replay"),
+        (completed_capture_at, "completed_pcap_ingestion"),
+    ]
+    last_successful_ingestion = max(
+        (item for item in successful_ingestions if item[0]),
+        key=lambda item: item[0],
+        default=(None, None),
+    )
+    ready = database_status == "connected" and pcap_status["status"] == "healthy"
+    reasons = [pcap_status.get("reason")]
+    if database_status != "connected":
+        reasons.append("Database health query failed")
+    return {
+        "status": "ready" if ready else "degraded",
+        "service": settings.app_name,
+        "backend": "responding",
+        "database": database_status,
+        "capture": {
+            "status": capture_status,
+            "interface": live_capture.interface,
+            "records_received": live_capture.captured,
+            "records_validated": live_capture.validated,
+            "error": live_capture.error,
+            "last_received_packet_timestamp": live_capture.last_received_packet_timestamp,
+            "approved_interfaces": provider_status.get("approved_interfaces", []),
+            "provider": provider_status,
+            "permission_status": provider_status.get("permission_status", live_capture.permission_status),
+        },
+        "live_sensor": {
+            "available": live_sensor_available,
+            "status": "available" if live_sensor_available else "unavailable",
+            "reason": live_sensor_reason,
+        },
+        "pcap_replay": {
+            "available": replay_available,
+            "reason": None if replay_available else pcap_status.get("reason"),
+            "status": pcap_replay.overview(),
+        },
+        "pcap_parser": pcap_status["parser"],
+        "pcap_parser_reason": pcap_status.get("parser_reason"),
+        "metadata_storage": pcap_status["metadata_storage"],
+        "metadata_storage_reason": pcap_status.get("metadata_storage_reason"),
+        "reason": "; ".join(reason for reason in reasons if reason) or None,
+        "websocket": {
+            "status": "connected" if websocket_connections else "idle",
+            "active_connections": websocket_connections,
+        },
+        "sih_workers": worker_counts["sih_analysis_tasks"],
+        "worker_counts": worker_counts,
+        "active_worker_count": sum(worker_counts.values()),
+        "last_successful_ingestion_at": last_successful_ingestion[0],
+        "last_successful_ingestion_source": last_successful_ingestion[1],
+        "physical_one_way_isolation": "not_verified_by_software",
+    }
 
 
 @app.on_event("startup")
 async def on_startup():
     Base.metadata.create_all(bind=engine)
+    ensure_capture_directional_statistics_column(engine)
     # The existing passive capture manager forwards only aggregate metadata into
     # the SIH engine. It never gives the engine a transmit/control capability.
-    await traffic_engine.start_workers()
-    # Submit to bounded SIH workers so capture callbacks never run detector work.
+    # Worker tasks are acquired only by an authorized explicit capture, replay, or ingest action.
     live_capture.set_flow_sink(traffic_engine.submit)
-    app.state.simulation_task = asyncio.create_task(simulation_loop())
-    app.state.demo_feed_task = asyncio.create_task(demo_feed_loop())
-    app.state.security_center_task = asyncio.create_task(security_center_loop())
 
 
 @app.on_event("shutdown")
 async def on_shutdown():
-    task = getattr(app.state, "simulation_task", None)
-    if task:
-        task.cancel()
-    demo_task = getattr(app.state, "demo_feed_task", None)
-    if demo_task:
-        demo_task.cancel()
-    security_task = getattr(app.state, "security_center_task", None)
-    if security_task:
-        security_task.cancel()
-    await traffic_engine.shutdown()
+    await pcap_replay.shutdown()
     await live_capture.stop()
+    await traffic_engine.shutdown()
 
 
 # In the hosted single-container build, FastAPI serves the compiled React app.

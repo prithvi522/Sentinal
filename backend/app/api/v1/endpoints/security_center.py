@@ -18,11 +18,11 @@ class ModeRequest(BaseModel):
 
 
 class TelemetryRequest(BaseModel):
-    failed_logins: int = 0
-    suspicious_ips: int = 0
-    active_threats: int = 0
-    risk_score: int = 0
-    malware_hits: int = 0
+    failed_logins: int | None = None
+    suspicious_ips: int | None = None
+    active_threats: int | None = None
+    risk_score: int | None = None
+    malware_hits: int | None = None
 
 
 @router.get("/state")
@@ -47,12 +47,12 @@ async def release(_: User = Depends(get_current_user)):
 
 @router.post("/predict")
 def predict(payload: TelemetryRequest, _: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    return predict_threat(db, payload.model_dump())
+    return predict_threat(db, payload.model_dump(exclude_unset=True))
 
 
 @router.post("/recommendations")
 def recommendations(payload: TelemetryRequest, _: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    return build_recommendations(db, payload.model_dump())
+    return build_recommendations(db, payload.model_dump(exclude_unset=True))
 
 
 @router.get("/overview")

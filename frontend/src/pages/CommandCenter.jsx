@@ -1,21 +1,12 @@
 import { useEffect, useMemo, useState } from 'react';
 import { motion } from 'framer-motion';
-import { Area, AreaChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
 import { AlertTriangle, ShieldCheck, Zap, Radio, Gauge, Terminal, Brain, MapPinned } from 'lucide-react';
 import AppShell from '../components/AppShell';
 import SecurityScoreMeter from '../components/SecurityScoreMeter';
 import AlertTicker from '../components/AlertTicker';
 import { createAlertsSocket } from '../lib/socket';
 import { getSecurityCenterOverview } from '../lib/securityCenter';
-
-const heatmapPalette = {
-  CRITICAL: 'rgba(251, 113, 133, 0.85)',
-  HIGH: 'rgba(251, 146, 60, 0.78)',
-  MEDIUM: 'rgba(251, 191, 36, 0.72)',
-  LOW: 'rgba(52, 211, 153, 0.7)',
-};
-
-const countries = ['USA', 'China', 'Russia', 'Germany', 'India'];
+import { api } from '../lib/api';
 
 function MatrixOverlay() {
   const columns = useMemo(() => Array.from({ length: 10 }, (_, index) => index), []);
@@ -34,33 +25,44 @@ function MatrixOverlay() {
 
 export default function CommandCenter() {
   const [overview, setOverview] = useState(null);
+  const [dashboardMetrics, setDashboardMetrics] = useState(null);
+  const [trafficData, setTrafficData] = useState(null);
+  const [captureData, setCaptureData] = useState(null);
+  const [healthData, setHealthData] = useState(null);
   const [alerts, setAlerts] = useState([]);
+  const [demoAlerts, setDemoAlerts] = useState([]);
   const [activity, setActivity] = useState([]);
-  const [mapEvents, setMapEvents] = useState([]);
 
   useEffect(() => {
     let alive = true;
     const load = async () => {
-      try {
-        const data = await getSecurityCenterOverview();
-        if (!alive) return;
-        setOverview(data);
-      } catch {}
+      const [security, dashboard, traffic, capture, health] = await Promise.allSettled([
+        getSecurityCenterOverview(),
+        api.get('/dashboard/metrics'),
+        api.get('/unidirectional/overview'),
+        api.get('/unidirectional/live/status'),
+        api.get('/health'),
+      ]);
+      if (!alive) return;
+      if (security.status === 'fulfilled') setOverview(security.value);
+      if (dashboard.status === 'fulfilled') setDashboardMetrics(dashboard.value.data);
+      if (traffic.status === 'fulfilled') setTrafficData(traffic.value.data);
+      if (capture.status === 'fulfilled') setCaptureData(capture.value.data);
+      if (health.status === 'fulfilled') setHealthData(health.value.data);
     };
     load();
 
     const socket = createAlertsSocket((evt) => {
+      if (evt?.channel === 'unidirectional_alert' && evt.payload?.origin === 'sih26145' && evt.payload?.simulated !== true) {
+        setAlerts((prev) => [{ ...evt.payload, event_type: evt.payload.threat_class || evt.payload.event_type || evt.payload.title || 'Security event', description: evt.payload.description || evt.payload.message || '', severity: evt.payload.severity || evt.payload.tone }, ...prev].slice(0, 12));
+        setActivity((prev) => [{ severity: evt.payload.severity || 'INFO', text: `${evt.payload.threat_class || 'SIH alert'} from flow ${evt.payload.flow_id || 'unknown'}` }, ...prev].slice(0, 12));
+      }
       if (evt?.channel === 'notification' && evt.payload) {
-        setAlerts((prev) => [{ ...evt.payload, event_type: evt.payload.title || 'Notification', description: evt.payload.message || '' }, ...prev].slice(0, 12));
+        setAlerts((prev) => [{ ...evt.payload, system: true, origin: 'security_module', event_type: evt.payload.title || 'System notification', description: evt.payload.message || '' }, ...prev].slice(0, 12));
       }
-      if (evt?.channel === 'soc_activity' && evt.payload) {
-        setActivity((prev) => [{ severity: evt.payload.severity || 'INFO', text: evt.payload.entry || 'Monitoring network traffic' }, ...prev].slice(0, 12));
-      }
-      if (evt?.channel === 'threat_map_update' && evt.payload) {
-        setMapEvents((prev) => [evt.payload, ...prev].slice(0, 8));
-      }
-      if (evt?.channel === 'integrity_update' && evt.payload) {
-        setOverview((prev) => ({ ...(prev || {}), state: evt.payload }));
+      if (['demo_notification', 'attack_simulation', 'simulation_alert', 'unidirectional_demo_alert'].includes(evt?.channel) && evt.payload) {
+        const payload = evt.payload;
+        setDemoAlerts((prev) => [{ ...payload, simulated: true, event_type: payload.title || payload.attack || payload.event_type || payload.threat_class || 'Demo event', description: payload.message || payload.description || `${payload.severity || 'INFO'} simulated event` }, ...prev].slice(0, 12));
       }
     });
 
@@ -75,20 +77,13 @@ export default function CommandCenter() {
   const prediction = overview?.prediction || {};
   const recommendations = overview?.recommendations || {};
   const state = overview?.state || {};
-  const alertsCount = alerts.length + (state.critical_alerts || 0);
-
-  const performance = [
-    { name: 'CPU', value: state.cpu_usage || 34 },
-    { name: 'Memory', value: state.memory_usage || 41 },
-    { name: 'AI Load', value: state.ai_load || 28 },
-    { name: 'Integrity', value: state.system_integrity || 84 },
-  ];
-
-  const threatDistribution = [
-    { name: 'Critical', value: alerts.filter((item) => (item.tone || item.severity) === 'critical').length + (state.threat_level === 'CRITICAL' ? 1 : 0) },
-    { name: 'High', value: alerts.filter((item) => (item.tone || item.severity) === 'high').length + (state.threat_level === 'HIGH' ? 1 : 0) },
-    { name: 'Medium', value: alerts.filter((item) => (item.tone || item.severity) === 'medium').length + (state.threat_level === 'MEDIUM' ? 1 : 0) },
-    { name: 'Low', value: alerts.filter((item) => (item.tone || item.severity) === 'low').length + (state.threat_level === 'LOW' ? 1 : 0) },
+  const alertsCount = alerts.filter((item) => item.simulated !== true && item.system !== true).length;
+  const observedMetrics = [
+    { name: 'Packets / second', value: trafficData?.traffic?.packets_per_second, unit: 'pps' },
+    { name: 'Bytes / second', value: trafficData?.traffic?.bytes_per_second, unit: 'B/s' },
+    { name: 'Retained flows', value: trafficData?.traffic?.retained_flows, unit: '' },
+    { name: 'Queue depth', value: trafficData?.pipeline?.queue_depth, unit: '' },
+    { name: 'Running workers', value: trafficData?.pipeline?.workers, unit: '' },
   ];
 
   return (
@@ -98,34 +93,22 @@ export default function CommandCenter() {
         <div className="relative z-10 space-y-5">
           <div className="glass-card p-5 border border-cyan/20 bg-black/30">
             <p className="text-xs uppercase tracking-[0.28em] text-white/40">Cybersecurity Command Center</p>
-            <h1 className="font-display text-3xl md:text-5xl text-cyan mt-2">Futuristic AI Security OS</h1>
-            <p className="text-white/65 mt-2 max-w-3xl">Cinematic offline SOC control with local predictions, recommendations, terminal telemetry, and global threat visualization.</p>
+            <h1 className="font-display text-3xl md:text-5xl text-cyan mt-2">Security Operations Overview</h1>
+            <p className="text-white/65 mt-2 max-w-3xl">Security records, passive SIH telemetry, and local rule-based forecasts. Values are shown only when a source supplies them.</p>
           </div>
 
           <div className="grid gap-4 xl:grid-cols-12">
             <motion.div initial={{ opacity: 0, y: 8 }} animate={{ opacity: 1, y: 0 }} className="glass-card p-4 xl:col-span-5 border border-white/10">
               <div className="flex items-center justify-between mb-3">
-                <div>
-                  <p className="text-xs uppercase tracking-[0.25em] text-white/40">Threat Heatmap</p>
-                  <h2 className="font-display text-xl text-lime mt-1">Global incident density</h2>
-                </div>
+                <div><p className="text-xs uppercase tracking-[0.25em] text-white/40">Passive source</p><h2 className="font-display text-xl text-lime mt-1">Observed SIH status</h2></div>
                 <MapPinned size={18} className="text-cyan" />
               </div>
-              <div className="grid gap-2">
-                {countries.map((country, index) => {
-                  const entry = mapEvents[index % Math.max(1, mapEvents.length)] || { severity: ['CRITICAL', 'HIGH', 'MEDIUM', 'LOW'][index % 4], attack_count: 4 + index };
-                  return (
-                    <div key={country} className="rounded-2xl border border-white/10 bg-black/25 p-3">
-                      <div className="flex items-center justify-between gap-3">
-                        <span className="text-white font-medium">{country}</span>
-                        <span className="text-xs uppercase tracking-[0.2em]" style={{ color: heatmapPalette[entry.severity] || '#7dd3fc' }}>{entry.severity}</span>
-                      </div>
-                      <div className="mt-2 h-2 rounded-full bg-white/10 overflow-hidden">
-                        <div className="h-full rounded-full" style={{ width: `${15 + entry.attack_count * 4}%`, background: heatmapPalette[entry.severity] || '#22d3ee' }} />
-                      </div>
-                    </div>
-                  );
-                })}
+              <div className="space-y-3 text-sm">
+                <p className="rounded-xl border border-white/10 bg-black/25 p-3">Capture: <span className="text-cyan">{captureData?.status || 'Unavailable'}</span></p>
+                <p className="rounded-xl border border-white/10 bg-black/25 p-3">Interface: <span className="text-cyan">{captureData?.interface || 'Not selected'}</span></p>
+                <p className="rounded-xl border border-white/10 bg-black/25 p-3">Source: <span className="text-cyan">{trafficData?.source_status?.state || 'Unavailable'}</span></p>
+                <p className="rounded-xl border border-white/10 bg-black/25 p-3">Backend / database: <span className="text-cyan">{healthData?.status || 'Unavailable'} / {healthData?.database || 'Unavailable'}</span></p>
+                <p className="text-white/45 text-xs">Software cannot verify physical one-way isolation.</p>
               </div>
             </motion.div>
 
@@ -140,16 +123,16 @@ export default function CommandCenter() {
               <div className="space-y-3">
                 <div className="rounded-2xl border border-white/10 bg-black/25 p-3">
                   <p className="text-white/40 text-xs uppercase tracking-[0.2em]">Prediction</p>
-                  <p className="text-white mt-1">{prediction.prediction || 'Awaiting local prediction'}</p>
+                  <p className="text-white mt-1">{prediction.prediction || prediction.reason || 'Forecast unavailable'}</p>
                 </div>
                 <div className="rounded-2xl border border-white/10 bg-black/25 p-3">
-                  <p className="text-white/40 text-xs uppercase tracking-[0.2em]">AI Recommendation</p>
+                  <p className="text-white/40 text-xs uppercase tracking-[0.2em]">Recommendation</p>
                   <p className="text-white mt-1">{(recommendations.recommendations || [])[0]?.text || 'No recommendation yet'}</p>
                 </div>
                 <div className="terminal-box min-h-40">
-                  <p className="text-lime-200">&gt; {state.last_action || 'System monitoring initialized.'}</p>
-                  <p className="text-lime-200">&gt; {prediction.recommended_action || 'Local defense logic standing by.'}</p>
-                  <p className="text-lime-200">&gt; {state.mode ? `Mode: ${state.mode}` : 'Mode: MONITORING'}</p>
+                  <p className="text-lime-200">&gt; {state.last_action || 'No security mode change recorded.'}</p>
+                  <p className="text-lime-200">&gt; {prediction.recommended_action || 'No forecast action is available.'}</p>
+                  <p className="text-lime-200">&gt; {state.mode ? `Mode: ${state.mode}` : 'Mode unavailable'}</p>
                 </div>
               </div>
             </motion.div>
@@ -158,14 +141,14 @@ export default function CommandCenter() {
               <div className="flex items-center justify-between mb-3">
                 <div>
                   <p className="text-xs uppercase tracking-[0.25em] text-white/40">Security Score</p>
-                  <h2 className="font-display text-xl text-cyan mt-1">Current posture</h2>
+                  <h2 className="font-display text-xl text-cyan mt-1">Derived score</h2>
                 </div>
                 <ShieldCheck size={18} className="text-cyan" />
               </div>
-              <SecurityScoreMeter score={overview?.prediction?.probability_score ? 100 - overview.prediction.probability_score : state.system_integrity || 84} />
+              <SecurityScoreMeter score={dashboardMetrics?.security_score ?? null} />
               <div className="mt-3 rounded-2xl border border-white/10 bg-black/25 p-3 text-sm text-white/70">
-                <p className="text-white/40 text-xs uppercase tracking-[0.2em]">Critical alerts</p>
-                <p className="text-2xl text-rose-200 mt-1">{alertsCount}</p>
+                <p className="text-white/40 text-xs uppercase tracking-[0.2em]">Stored non-simulated threat events</p>
+                <p className="text-2xl text-rose-200 mt-1">{dashboardMetrics?.total_threats ?? alertsCount}</p>
               </div>
             </motion.div>
           </div>
@@ -175,11 +158,14 @@ export default function CommandCenter() {
               <div className="flex items-center justify-between mb-3">
                 <div>
                   <p className="text-xs uppercase tracking-[0.25em] text-white/40">Live Threat Feed</p>
-                  <h2 className="font-display text-xl text-lime mt-1">Real-time notifications</h2>
+                  <h2 className="font-display text-xl text-lime mt-1">SIH detection alerts</h2>
                 </div>
                 <Zap size={18} className="text-lime" />
               </div>
-              <AlertTicker alerts={alerts} />
+              <div className="space-y-4">
+                <AlertTicker alerts={alerts} title="Security and system notifications" subtitle="Sources are labeled; demo events are separate" />
+                {demoAlerts.length > 0 && <AlertTicker alerts={demoAlerts} title="Demo notifications" subtitle="DEMO / SIMULATED — excluded from detection counts" />}
+              </div>
             </motion.div>
 
             <motion.div initial={{ opacity: 0, y: 8 }} animate={{ opacity: 1, y: 0 }} className="glass-card p-4 xl:col-span-4 border border-white/10">
@@ -192,9 +178,7 @@ export default function CommandCenter() {
               </div>
               <div className="terminal-box min-h-64 max-h-72 overflow-y-auto">
                 {(activity.length ? activity : [
-                  { severity: 'INFO', text: 'Monitoring network traffic' },
-                  { severity: 'HIGH', text: 'Prompt injection blocked' },
-                  { severity: 'CRITICAL', text: 'Malware behavior detected' },
+                  { severity: 'INFO', text: 'No activity events received.' },
                 ]).map((item, index) => (
                   <p key={`${item.text}-${index}`} className="mb-1 text-lime-200">[{item.severity}] {item.text}</p>
                 ))}
@@ -204,23 +188,13 @@ export default function CommandCenter() {
             <motion.div initial={{ opacity: 0, y: 8 }} animate={{ opacity: 1, y: 0 }} className="glass-card p-4 xl:col-span-3 border border-white/10">
               <div className="flex items-center justify-between mb-3">
                 <div>
-                  <p className="text-xs uppercase tracking-[0.25em] text-white/40">System Metrics</p>
-                  <h2 className="font-display text-xl text-cyan mt-1">Health overview</h2>
+                  <p className="text-xs uppercase tracking-[0.25em] text-white/40">Observed Pipeline</p>
+                  <h2 className="font-display text-xl text-cyan mt-1">SIH measurements</h2>
                 </div>
                 <Gauge size={18} className="text-cyan" />
               </div>
               <div className="space-y-3">
-                {performance.map((item) => (
-                  <div key={item.name}>
-                    <div className="flex items-center justify-between text-xs uppercase tracking-[0.2em] text-white/45 mb-1">
-                      <span>{item.name}</span>
-                      <span>{item.value}%</span>
-                    </div>
-                    <div className="h-3 rounded-full bg-white/10 overflow-hidden">
-                      <div className="h-full rounded-full bg-cyan-400" style={{ width: `${item.value}%` }} />
-                    </div>
-                  </div>
-                ))}
+                {observedMetrics.map((item) => <div key={item.name} className="flex justify-between border-b border-white/10 pb-2 text-sm"><span className="text-white/60">{item.name}</span><span className="text-cyan">{item.value == null ? 'Unavailable' : `${item.value} ${item.unit}`}</span></div>)}
               </div>
             </motion.div>
           </div>
@@ -229,8 +203,8 @@ export default function CommandCenter() {
             <motion.div initial={{ opacity: 0, y: 8 }} animate={{ opacity: 1, y: 0 }} className="glass-card p-4 border border-white/10">
               <div className="flex items-center justify-between mb-3">
                 <div>
-                  <p className="text-xs uppercase tracking-[0.25em] text-white/40">Threat Predictions</p>
-                  <h2 className="font-display text-xl text-lime mt-1">Probability forecast</h2>
+                  <p className="text-xs uppercase tracking-[0.25em] text-white/40">Threat Forecast</p>
+                  <h2 className="font-display text-xl text-lime mt-1">Local rule output</h2>
                 </div>
                 <AlertTriangle size={18} className="text-amber-300" />
               </div>
@@ -245,14 +219,15 @@ export default function CommandCenter() {
               </div>
               <div className="mt-3 rounded-2xl border border-white/10 bg-black/25 p-3">
                 <p className="text-xs uppercase tracking-[0.2em] text-white/40">Recommended defense action</p>
-                <p className="text-white mt-1">{prediction.recommended_action || 'Awaiting local forecast'}</p>
+                <p className="text-white mt-1">{prediction.recommended_action || prediction.reason || 'No recommendation is available.'}</p>
+                <p className="text-xs text-white/45 mt-2">{prediction.method || prediction.source || 'No forecast source available'}</p>
               </div>
             </motion.div>
 
             <motion.div initial={{ opacity: 0, y: 8 }} animate={{ opacity: 1, y: 0 }} className="glass-card p-4 border border-white/10">
               <div className="flex items-center justify-between mb-3">
                 <div>
-                  <p className="text-xs uppercase tracking-[0.25em] text-white/40">AI Recommendations</p>
+                  <p className="text-xs uppercase tracking-[0.25em] text-white/40">Local Recommendations</p>
                   <h2 className="font-display text-xl text-cyan mt-1">Priority response plan</h2>
                 </div>
                 <Radio size={18} className="text-cyan" />
@@ -264,6 +239,7 @@ export default function CommandCenter() {
                     <p className="text-xs uppercase tracking-[0.2em] text-white/45 mt-1">Priority: {item.priority}</p>
                   </div>
                 ))}
+                {!(recommendations.recommendations || []).length && <p className="text-sm text-white/55">{recommendations.reason || 'No recommendation rules matched available records.'}</p>}
               </div>
             </motion.div>
           </div>

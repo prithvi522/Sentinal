@@ -4,10 +4,8 @@ import { api } from '../lib/api';
 
 function providerLabel(provider) {
   if (provider === 'enriched') return 'Enriched';
-  if (provider === 'no_upstream_hits') return 'No upstream hits';
-  if (provider === 'local') return 'Local heuristic';
-  if (provider === 'fallback') return 'Fallback';
-  return provider || 'Fallback';
+  if (provider === 'no_upstream_hits') return 'Provider responded with no matches';
+  return provider || 'Unavailable';
 }
 
 function providerTone(provider) {
@@ -17,16 +15,15 @@ function providerTone(provider) {
 }
 
 export default function ThreatIntel() {
-  const [indicator, setIndicator] = useState('8.8.8.8');
+  const [indicator, setIndicator] = useState('');
   const [kind, setKind] = useState('ip');
-  const [userAgent, setUserAgent] = useState('Mozilla/5.0 VPNClient');
   const [result, setResult] = useState(null);
   const [loading, setLoading] = useState(false);
 
   async function lookup() {
     setLoading(true);
     try {
-      const { data } = await api.post('/intelligence/lookup', { indicator, kind, user_agent: userAgent });
+      const { data } = await api.post('/intelligence/lookup', { indicator, kind });
       setResult(data);
     } finally {
       setLoading(false);
@@ -40,15 +37,14 @@ export default function ThreatIntel() {
         <p className="text-white/70 max-w-3xl">Lookup IPs and domains with VirusTotal, ThreatFox, AbuseIPDB, and Shodan-backed enrichment.</p>
 
         <div className="glass-card p-4 space-y-3">
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-            <input value={indicator} onChange={(e) => setIndicator(e.target.value)} className="w-full p-3 bg-black/40 rounded border border-cyan/30" placeholder="IP or domain" />
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+            <input value={indicator} onChange={(e) => setIndicator(e.target.value)} className="w-full p-3 bg-black/40 rounded border border-cyan/30" placeholder="Enter IP or domain" />
             <select value={kind} onChange={(e) => setKind(e.target.value)} className="w-full p-3 bg-black/40 rounded border border-cyan/30">
               <option value="ip">IP</option>
               <option value="domain">Domain</option>
             </select>
-            <input value={userAgent} onChange={(e) => setUserAgent(e.target.value)} className="w-full p-3 bg-black/40 rounded border border-cyan/30" placeholder="User agent (optional)" />
           </div>
-          <button onClick={lookup} disabled={loading} className="px-4 py-2 rounded bg-warning text-black font-semibold">
+          <button onClick={lookup} disabled={loading || !indicator.trim()} className="px-4 py-2 rounded bg-warning text-black font-semibold disabled:opacity-40">
             {loading ? 'Looking up...' : 'Run Threat Intel Lookup'}
           </button>
         </div>
@@ -57,18 +53,19 @@ export default function ThreatIntel() {
           <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">
             <div className="glass-card p-4 space-y-3">
               <div className="grid grid-cols-2 gap-3 text-sm">
-                <p>Malicious: <span className="uppercase text-danger">{result.malicious ? 'yes' : 'no'}</span></p>
-                <p>Reputation: <span className="text-cyan">{result.threat_reputation_score}</span></p>
-                <p>ASN: <span className="text-white">{result.asn}</span></p>
-                <p>Country: <span className="text-white">{result.country}</span></p>
-                <p>Tor: <span className="text-warning">{result.is_tor ? 'yes' : 'no'}</span></p>
-                <p>Proxy: <span className="text-warning">{result.is_proxy ? 'yes' : 'no'}</span></p>
-                <p>VPN: <span className="text-warning">{result.is_vpn ? 'yes' : 'no'}</span></p>
+                <p>Malicious: <span className="uppercase text-white">{result.malicious == null ? 'unknown' : result.malicious ? 'yes' : 'no'}</span></p>
+                <p>Reputation: <span className="text-cyan">{result.threat_reputation_score ?? 'Unavailable'}</span></p>
+                <p>ASN: <span className="text-white">{result.asn || 'Unavailable'}</span></p>
+                <p>Country: <span className="text-white">{result.country || 'Unavailable'}</span></p>
+                <p>Tor: <span className="text-warning">{result.is_tor == null ? 'unknown' : result.is_tor ? 'yes' : 'no'}</span></p>
+                <p>Proxy: <span className="text-warning">{result.is_proxy == null ? 'unknown' : result.is_proxy ? 'yes' : 'no'}</span></p>
+                <p>VPN: <span className="text-warning">{result.is_vpn == null ? 'unknown' : result.is_vpn ? 'yes' : 'no'}</span></p>
                 <p>Sources: <span className="text-lime">{Object.keys(result.sources || {}).length}</span></p>
               </div>
               <p className="text-xs uppercase tracking-[0.25em] text-white/50">
                 Analysis source: <span className={providerTone(result.provider)}>{providerLabel(result.provider)}</span>
               </p>
+              {result.provider_reason && <p className="text-sm text-warning">{result.provider_reason}</p>}
               <div className="terminal-box">
                 <p className="text-lime mb-2">Indicators</p>
                 {result.indicators?.map((item, index) => <p key={index}>{item}</p>)}

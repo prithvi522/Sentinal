@@ -110,7 +110,7 @@ export default function AttackSimulator() {
         <motion.div initial={{ opacity: 0, y: 10 }} animate={{ opacity: 1, y: 0 }} className="glass-card p-5 border border-cyan/20 bg-gradient-to-br from-slate-950 via-slate-950 to-cyan-950/30">
           <div className="flex flex-col lg:flex-row lg:items-end lg:justify-between gap-4">
             <div>
-              <p className="text-xs uppercase tracking-[0.3em] text-white/40">AI Attack Simulator</p>
+              <p className="text-xs uppercase tracking-[0.3em] text-amber-200">DEMO / SIMULATED · AI Attack Simulator</p>
               <h1 className="font-display text-3xl md:text-4xl text-cyan mt-2">Live cyber attack demo engine</h1>
               <p className="text-white/65 mt-2 max-w-2xl">Generate realistic attack scenarios, stream them to the SOC, and get instant AI analysis with mitigation guidance.</p>
             </div>
@@ -131,7 +131,7 @@ export default function AttackSimulator() {
           <motion.div initial={{ opacity: 0, y: 12 }} animate={{ opacity: 1, y: 0 }} className="glass-card p-4 xl:col-span-2 border border-white/10">
             <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
               <div>
-                <p className="text-xs uppercase tracking-[0.25em] text-white/40">Live simulation</p>
+                <p className="text-xs uppercase tracking-[0.25em] text-amber-200">DEMO / SIMULATED · Live simulation</p>
                 <h2 className="font-display text-2xl text-white mt-1">{currentAttack?.attack || 'Awaiting first attack'}</h2>
                 <p className="text-white/60 mt-1">{status}</p>
               </div>

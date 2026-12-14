@@ -13,6 +13,9 @@ SIMULATED_ATTACKS = [
 def simulated_attack_event() -> dict:
     event = random.choice(SIMULATED_ATTACKS)
     return {
+        "origin": "demo_simulation",
+        "simulated": True,
+        "label": "DEMO / SIMULATED",
         "event_type": event["event_type"],
         "severity": event["severity"],
         "description": event["description"],

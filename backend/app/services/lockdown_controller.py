@@ -44,7 +44,11 @@ async def set_security_mode(mode: str, reason: str = "manual") -> dict:
 
 
 async def initiate_lockdown(reason: str = "manual") -> dict:
-    state = _apply_mode("LOCKDOWN", True, f"Emergency lockdown initiated ({reason}).")
+    state = _apply_mode(
+        "LOCKDOWN",
+        True,
+        f"Application mode changed to LOCKDOWN ({reason}); host firewall enforcement is not integrated.",
+    )
     logs = build_lockdown_logs()
     payload = {**state, "logs": logs}
     await ws_manager.broadcast_json({"channel": "security_mode_update", "payload": payload})
@@ -61,10 +65,10 @@ async def release_lockdown(reason: str = "manual") -> dict:
 
 def build_lockdown_logs() -> list[str]:
     return [
-        "[LOCKDOWN] AI Firewall Enabled",
-        "[LOCKDOWN] Blocking suspicious traffic",
-        "[LOCKDOWN] Isolating infected systems",
-        "[LOCKDOWN] Emergency protocols activated",
+        "[LOCKDOWN] Application security mode is set to LOCKDOWN.",
+        "[LOCKDOWN] Host firewall enforcement is not integrated.",
+        "[LOCKDOWN] Host isolation is not integrated.",
+        "[LOCKDOWN] No network mitigation command was issued.",
     ]
 
 

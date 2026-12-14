@@ -1,82 +1,343 @@
-import { useCallback, useEffect, useState } from 'react';
-import { Activity, FileUp, Pause, Play, RotateCcw, ShieldCheck, Square } from 'lucide-react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { FileUp, Pause, Play, RotateCcw, ShieldCheck, Square } from 'lucide-react';
 import AppShell from '../components/AppShell';
 import KpiCard from '../components/KpiCard';
 import { api } from '../lib/api';
 
-const scenarios = [['normal', 'Normal'], ['syn_flood', 'SYN Flood'], ['udp_amplification', 'UDP Amplification'], ['c2', 'C2 Beacon'], ['dga', 'DGA'], ['dns_tunnel', 'DNS Tunnel'], ['port_scan', 'Port Scan'], ['exfiltration', 'Exfiltration']];
-const tone = { CRITICAL: 'text-danger border-danger/40 bg-danger/10', HIGH: 'text-warning border-warning/40 bg-warning/10', MEDIUM: 'text-warning border-warning/40 bg-warning/10', LOW: 'text-lime border-lime/40 bg-lime/10' };
+const scenarios = [
+  ['normal', 'Normal'], ['syn_flood', 'SYN Flood'], ['udp_amplification', 'UDP Amplification'],
+  ['c2', 'C2 Beacon'], ['dga', 'DGA'], ['dns_tunnel', 'DNS Tunnel'],
+  ['port_scan', 'Port Scan'], ['exfiltration', 'Exfiltration'],
+];
+const tone = {
+  CRITICAL: 'text-danger border-danger/40 bg-danger/10',
+  HIGH: 'text-warning border-warning/40 bg-warning/10',
+  MEDIUM: 'text-warning border-warning/40 bg-warning/10',
+  LOW: 'text-lime border-lime/40 bg-lime/10',
+};
+const activeCaptureStates = ['STARTING', 'WAITING_FOR_TRAFFIC', 'RECEIVING', 'LIVE'];
 
 export default function UnidirectionalTraffic() {
   const [data, setData] = useState(null);
   const [scenario, setScenario] = useState('normal');
   const [speed, setSpeed] = useState(1);
+  const [pcapReplaySpeed, setPcapReplaySpeed] = useState(10);
+  const [pcapReplayFile, setPcapReplayFile] = useState(null);
+  const [pcapReplay, setPcapReplay] = useState(null);
+  const [pcapReplayPackets, setPcapReplayPackets] = useState([]);
+  const [pcapReplayFlows, setPcapReplayFlows] = useState([]);
+  const pcapReplayInput = useRef(null);
   const [error, setError] = useState('');
   const [interfaces, setInterfaces] = useState([]);
   const [liveInterface, setLiveInterface] = useState('');
   const [liveStatus, setLiveStatus] = useState(null);
+  const [captureProvider, setCaptureProvider] = useState(null);
+  const [captureConfigurationReason, setCaptureConfigurationReason] = useState('');
 
   const load = useCallback(async () => {
     try {
       const { data: overview } = await api.get('/unidirectional/overview');
-      setData(overview); setError('');
-    } catch { setError('Passive traffic service is unavailable.'); }
+      setData(overview);
+      setError('');
+    } catch {
+      setError('Passive traffic service is unavailable.');
+    }
   }, []);
 
-  const control = async (path, payload) => {
+  const controlDemo = async (operation, payload) => {
     try {
-      const { data: overview } = await api.post(`/unidirectional/demo/${path}`, payload);
-      setData(overview); setError('');
-    } catch { setError('Unable to update the offline demo.'); }
+      const { data: overview } = await api.post(`/unidirectional/demo/${operation}`, payload);
+      setData(overview);
+      setError('');
+    } catch (err) {
+      setError(err?.response?.data?.detail || 'Unable to update the offline demo.');
+    }
   };
+
   const uploadPcap = async (event) => {
-    const file = event.target.files?.[0]; if (!file) return;
-    const form = new FormData(); form.append('file', file);
-    try { const { data: result } = await api.post('/unidirectional/analyze-pcap', form); setError(`${result.flows_analyzed} metadata-only flows analyzed; ${result.alerts_generated} alerts generated.`); await load(); }
-    catch (err) { setError(err?.response?.data?.detail || 'PCAP analysis failed.'); }
-    finally { event.target.value = ''; }
+    const file = event.target.files?.[0];
+    if (!file) return;
+    const form = new FormData();
+    form.append('file', file);
+    try {
+      const { data: result } = await api.post('/unidirectional/analyze-pcap', form);
+      setError(`${result.flows_analyzed} metadata-only flows analyzed; ${result.alerts_generated} alerts generated.`);
+      await load();
+    } catch (err) {
+      setError(err?.response?.data?.detail || 'PCAP analysis failed.');
+    } finally {
+      event.target.value = '';
+    }
   };
 
   useEffect(() => { void load(); }, [load]);
+
   useEffect(() => {
     let active = true;
-    Promise.all([api.get('/unidirectional/live/interfaces'), api.get('/unidirectional/live/status')]).then(([available, status]) => {
-      if (!active) return; setInterfaces(available.data.interfaces || []); setLiveInterface(value => value || available.data.interfaces?.[0] || ''); setLiveStatus(status.data);
-    }).catch(() => {});
-    return () => { active = false; };
-  }, []);
-  useEffect(() => {
-    let socket; let retry; let disposed = false;
-    const connect = () => { socket = new WebSocket(`${window.location.protocol === 'https:' ? 'wss' : 'ws'}://${window.location.host}/api/v1/ws/unidirectional`);
-    socket.onopen = () => socket.send('subscribe');
-    socket.onmessage = (event) => {
-      try { const message = JSON.parse(event.data); if (message.channel === 'unidirectional_update') setData(message.payload); } catch { /* ignore malformed telemetry */ }
+    const loadLive = async () => {
+      try {
+        const [available, status, replay] = await Promise.all([
+          api.get('/unidirectional/live/interfaces'),
+          api.get('/unidirectional/live/status'),
+          api.get('/unidirectional/replay/pcap/status'),
+        ]);
+        if (!active) return;
+        setInterfaces(available.data.interfaces || []);
+        setCaptureConfigurationReason(available.data.configuration_reason || '');
+        setCaptureProvider(available.data);
+        setLiveInterface((value) => value || available.data.interfaces?.[0] || '');
+        setLiveStatus(status.data);
+        setPcapReplay(replay.data);
+      } catch {
+        if (active) setLiveStatus(null);
+      }
     };
-    socket.onclose = () => { if (!disposed) retry = window.setTimeout(connect, 1500); };
-    }; connect(); return () => { disposed = true; window.clearTimeout(retry); socket?.close(); };
+    void loadLive();
+    const timer = window.setInterval(loadLive, 3000);
+    return () => { active = false; window.clearInterval(timer); };
   }, []);
+
+  useEffect(() => {
+    let socket;
+    let retry;
+    let disposed = false;
+    const connect = () => {
+      socket = new WebSocket(`${window.location.protocol === 'https:' ? 'wss' : 'ws'}://${window.location.host}/api/v1/ws/unidirectional`);
+      socket.onopen = () => socket.send('subscribe');
+      socket.onmessage = (event) => {
+        try {
+          const message = JSON.parse(event.data);
+          if (message.channel === 'unidirectional_update') setData(message.payload);
+          if (message.type === 'pcap_replay_packet') setPcapReplayPackets((items) => [message.payload, ...items].slice(0, 20));
+          if (message.type === 'pcap_replay_flow_update') setPcapReplayFlows((items) => [message.payload, ...items].slice(0, 20));
+          if (message.type === 'pcap_replay_state') setPcapReplay(message.payload);
+        } catch { /* Ignore malformed telemetry messages. */ }
+      };
+      socket.onclose = () => { if (!disposed) retry = window.setTimeout(connect, 1500); };
+    };
+    connect();
+    return () => { disposed = true; window.clearTimeout(retry); socket?.close(); };
+  }, []);
+
   const liveControl = async (operation) => {
-    try { const { data: result } = await api.post(`/unidirectional/live/${operation}`, operation === 'start' ? { interface: liveInterface } : undefined); setLiveStatus(result); setError(''); }
-    catch (err) { setError(err?.response?.data?.detail || 'Unable to update passive live ingestion.'); }
+    try {
+      const { data: result } = await api.post(
+        `/unidirectional/live/${operation}`,
+        operation === 'start' ? { interface: liveInterface } : undefined,
+      );
+      setLiveStatus(result);
+      setError(result.error || '');
+    } catch (err) {
+      setError(err?.response?.data?.detail || 'Unable to update passive live ingestion.');
+    }
+  };
+
+  const controlPcapReplay = async (operation) => {
+    try {
+      let response;
+      if (operation === 'start') {
+        if (!pcapReplayFile) {
+          setError('Select a PCAP or PCAPNG file before starting offline replay.');
+          return;
+        }
+        const form = new FormData();
+        form.append('file', pcapReplayFile);
+        form.append('speed', String(pcapReplaySpeed));
+        response = await api.post('/unidirectional/replay/pcap/start', form);
+        setPcapReplayFile(null);
+        if (pcapReplayInput.current) pcapReplayInput.current.value = '';
+        setPcapReplayPackets([]);
+        setPcapReplayFlows([]);
+      } else {
+        response = await api.post(`/unidirectional/replay/pcap/${operation}`);
+      }
+      setPcapReplay(response.data);
+      setError('');
+    } catch (err) {
+      setError(err?.response?.data?.detail || 'Unable to control offline PCAP replay.');
+    }
   };
 
   const traffic = data?.traffic || {};
+  const liveMetrics = traffic.sources?.live_sensor || {};
+  const replayMetrics = traffic.sources?.pcap_replay || {};
   const simulation = data?.simulation || {};
   const airGap = data?.air_gap || {};
-  return <AppShell><div className="space-y-5">
-    <div className="glass-card content-surface p-5 border border-cyan/25">
-      <div className="flex flex-col gap-4 xl:flex-row xl:items-end xl:justify-between">
-        <div><p className="text-xs uppercase tracking-[.28em] text-white/45">SIH26145 · DATA DIODE DEFENSE ENGINE</p><h1 className="font-display text-3xl md:text-4xl text-cyan mt-2">Unidirectional Defense</h1><p className="text-white/65 mt-2 max-w-3xl">AI-Powered Passive Traffic Intelligence: read-only ingest, no return path, metadata-only streaming analysis.</p></div>
-        <div className="flex flex-wrap gap-2"><label className="px-3 py-2 rounded border border-cyan/40 text-cyan cursor-pointer"><FileUp size={16} className="inline mr-1"/>Analyze PCAP<input className="hidden" type="file" accept=".pcap,.pcapng,.cap" onChange={uploadPcap}/></label><button onClick={() => control('start', { scenario, speed })} className="px-4 py-2 rounded bg-cyan text-black font-semibold inline-flex gap-2"><Play size={16}/>Start demo</button><button onClick={() => control('pause')} className="px-3 py-2 rounded border border-warning/40 text-warning"><Pause size={16}/></button><button onClick={() => control('stop')} className="px-3 py-2 rounded border border-danger/40 text-danger"><Square size={16}/></button><button onClick={() => control('reset')} className="px-3 py-2 rounded border border-white/20 text-white/75"><RotateCcw size={16}/></button></div>
+  const flowRows = data?.flows || [];
+  const alerts = data?.alerts || [];
+  const demoAlerts = simulation.demo_alerts || [];
+
+  return (
+    <AppShell>
+      <div className="space-y-5">
+        <div className="glass-card content-surface p-5 border border-cyan/25">
+          <div className="flex flex-col gap-4 xl:flex-row xl:items-end xl:justify-between">
+            <div>
+              <p className="text-xs uppercase tracking-[.28em] text-white/45">SIH26145 · Passive metadata analysis</p>
+              <h1 className="font-display text-3xl md:text-4xl text-cyan mt-2">Unidirectional Defense</h1>
+              <p className="text-white/65 mt-2 max-w-3xl">Rule-based analysis of packet metadata from selected captures and configured passive sources. Physical one-way isolation is not verifiable by this software. Demo scenarios remain separate and labeled DEMO / SIMULATED.</p>
+            </div>
+            <div className="flex flex-wrap gap-2">
+              <label className="px-3 py-2 rounded border border-cyan/40 text-cyan cursor-pointer">
+                <FileUp size={16} className="inline mr-1" /> Analyze PCAP
+                <input className="hidden" type="file" accept=".pcap,.pcapng,.cap" onChange={uploadPcap} />
+              </label>
+              <button onClick={() => controlDemo('start', { scenario, speed })} className="px-4 py-2 rounded bg-cyan text-black font-semibold inline-flex gap-2"><Play size={16} />Start demo</button>
+              <button onClick={() => controlDemo('pause')} className="px-3 py-2 rounded border border-warning/40 text-warning"><Pause size={16} /></button>
+              <button onClick={() => controlDemo('stop')} className="px-3 py-2 rounded border border-danger/40 text-danger"><Square size={16} /></button>
+              <button onClick={() => controlDemo('reset')} className="px-3 py-2 rounded border border-white/20 text-white/75"><RotateCcw size={16} /></button>
+            </div>
+          </div>
+          <div className="mt-4 flex flex-wrap gap-2">
+            {scenarios.map(([id, label]) => <button key={id} onClick={() => setScenario(id)} className={`rounded-full px-3 py-1 text-xs border ${scenario === id ? 'border-cyan bg-cyan/15 text-cyan' : 'border-white/15 text-white/65'}`}>{label}</button>)}
+            {[0.5, 1, 2, 5].map((value) => <button key={value} onClick={() => setSpeed(value)} className={`rounded-full px-3 py-1 text-xs border ${speed === value ? 'border-lime bg-lime/10 text-lime' : 'border-white/15 text-white/65'}`}>{value}x</button>)}
+          </div>
+        </div>
+
+        {error && <div className="rounded-xl border border-danger/40 bg-danger/10 p-3 text-danger">{error}</div>}
+
+        <section className="glass-card border border-cyan/20 p-4">
+          <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
+            <div>
+              <p className="text-xs uppercase tracking-[.2em] text-white/45">Live sensor</p>
+              <h2 className="mt-1 font-display text-xl text-cyan">Configured capture interface</h2>
+              <p className="mt-1 text-xs text-white/55">Only interfaces in UNIDIRECTIONAL_ALLOWED_INTERFACES can start capture. Physical receive-only properties must be checked outside the application.</p>
+            </div>
+            <div className="flex flex-wrap gap-2">
+              <select value={liveInterface} onChange={(event) => setLiveInterface(event.target.value)} className="rounded border border-white/20 bg-black/30 px-3 py-2 text-sm text-white">
+                <option value="">Select interface</option>
+                {interfaces.map((name) => <option key={name} value={name}>{name}</option>)}
+              </select>
+              <button disabled={!liveInterface || activeCaptureStates.includes(liveStatus?.status)} onClick={() => liveControl('start')} className="rounded border border-lime/40 px-3 py-2 text-sm text-lime disabled:opacity-40">Start passive ingest</button>
+              <button disabled={!activeCaptureStates.includes(liveStatus?.status)} onClick={() => liveControl('stop')} className="rounded border border-danger/40 px-3 py-2 text-sm text-danger disabled:opacity-40">Stop</button>
+            </div>
+          </div>
+          <p className="mt-3 text-xs text-lime">STATUS: {liveStatus?.status || 'Unavailable'} · queue depth: {liveStatus?.metrics?.queue_depth ?? 'Unavailable'} · packets validated: {liveStatus?.metrics?.packets_validated ?? 'Unavailable'}</p>
+          {captureConfigurationReason && <p className="mt-2 text-sm text-warning">{captureConfigurationReason}</p>}
+          {liveStatus?.error && <p role="status" className="mt-2 text-sm text-warning">{liveStatus.error}</p>}
+          <div className="mt-3 grid gap-2 text-xs text-white/65 sm:grid-cols-2">
+            <p>Provider: <span className="text-cyan">{captureProvider?.provider || 'Unavailable'}</span> {captureProvider?.provider_version ? `· ${captureProvider.provider_version}` : ''}</p>
+            <p>Provider availability: <span className={captureProvider?.available ? 'text-lime' : 'text-warning'}>{captureProvider?.available ? 'Available' : 'Unavailable'}</span></p>
+            <p>Permission: <span className="text-cyan">{liveStatus?.provider?.permission_status || captureProvider?.permission_status || 'Unverified'}</span></p>
+            <p>Approved interfaces: <span className="text-cyan">{captureProvider?.approved_interfaces?.join(', ') || 'None configured'}</span></p>
+            <p>Last packet timestamp: <span className="text-cyan">{liveStatus?.last_received_packet_timestamp || 'None received'}</span></p>
+          </div>
+          {captureProvider?.reason && <p className="mt-2 text-sm text-warning">{captureProvider.reason}</p>}
+        </section>
+
+        <section className="glass-card border border-lime/20 p-4">
+          <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
+            <div>
+              <p className="text-xs uppercase tracking-[.2em] text-white/45">Offline streaming verification</p>
+              <h2 className="mt-1 font-display text-xl text-lime">PCAP replay · not a live sensor</h2>
+              <p className="mt-1 text-xs text-white/55">Reads the selected capture packet by packet, retains capture timestamps, builds bounded feature windows, and submits completed flows to SIH detection.</p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <label className="cursor-pointer rounded border border-lime/40 px-3 py-2 text-sm text-lime">
+                <FileUp size={15} className="mr-1 inline" /> Select PCAP
+                <input ref={pcapReplayInput} className="hidden" type="file" accept=".pcap,.pcapng,.cap" onChange={(event) => setPcapReplayFile(event.target.files?.[0] || null)} />
+              </label>
+              <span className="max-w-52 truncate text-xs text-white/60">{pcapReplayFile?.name || pcapReplay?.file_name || 'No file selected'}</span>
+              <select value={pcapReplaySpeed} onChange={(event) => setPcapReplaySpeed(Number(event.target.value))} className="rounded border border-white/20 bg-black/30 px-2 py-2 text-sm text-white">
+                {[0, 1, 2, 10, 100].map((value) => <option key={value} value={value}>{value === 0 ? 'As fast as possible' : `${value}×`}</option>)}
+              </select>
+              <button disabled={pcapReplay?.running || !pcapReplayFile} onClick={() => controlPcapReplay('start')} className="rounded border border-lime/40 px-3 py-2 text-sm text-lime disabled:opacity-40">Start replay</button>
+              {pcapReplay?.state === 'RUNNING' && <button onClick={() => controlPcapReplay('pause')} className="rounded border border-warning/40 px-3 py-2 text-sm text-warning">Pause</button>}
+              {pcapReplay?.state === 'PAUSED' && <button onClick={() => controlPcapReplay('resume')} className="rounded border border-cyan/40 px-3 py-2 text-sm text-cyan">Resume</button>}
+              {pcapReplay?.running && <button onClick={() => controlPcapReplay('cancel')} className="rounded border border-danger/40 px-3 py-2 text-sm text-danger">Cancel</button>}
+            </div>
+          </div>
+          <p className="mt-3 text-xs text-lime">State: {pcapReplay?.state || 'STOPPED'} · Packets: {pcapReplay?.metrics?.packets_processed ?? 0} · Feature windows: {pcapReplay?.metrics?.feature_windows_completed ?? 0} · Alerts: {pcapReplay?.metrics?.alerts_generated ?? 0}</p>
+          {pcapReplay?.error && <p role="status" className="mt-2 text-sm text-warning">{pcapReplay.error}</p>}
+          {pcapReplay?.metrics && <p className="mt-1 text-xs text-white/55">Measured: {pcapReplay.metrics.packets_per_second ?? '—'} packets/s · {pcapReplay.metrics.megabits_per_second ?? '—'} Mbps · avg packet processing {pcapReplay.metrics.average_packet_processing_latency_ms ?? '—'} ms · peak sampled process working set {pcapReplay.metrics.process_working_set_peak_sampled_bytes ?? '—'} bytes · queue peak {pcapReplay.metrics.queue_depth_peak_sampled ?? 0} · dropped records {pcapReplay.metrics.queue_drops_total ?? 0}</p>}
+          {pcapReplay?.file_sha256 && <p className="mt-1 break-all text-[10px] text-white/40">Dataset SHA-256: {pcapReplay.file_sha256}</p>}
+          <div className="mt-3 grid gap-3 md:grid-cols-2">
+            <div className="rounded border border-white/10 bg-black/20 p-3">
+              <p className="text-[10px] uppercase tracking-[.18em] text-white/45">Incremental packet stream · {pcapReplayPackets.length} recent</p>
+              {pcapReplayPackets.slice(0, 5).map((item) => <p key={`${item.replay_id}-${item.packet_number}`} className="mt-1 truncate text-xs text-white/65">{item.timestamp_iso} · {item.source_ip || 'No IP'} → {item.destination_ip || 'No IP'} · {item.protocol} · {item.packet_size_bytes} B</p>)}
+              {!pcapReplayPackets.length && <p className="mt-1 text-xs text-white/45">No replay packets published in this page session.</p>}
+            </div>
+            <div className="rounded border border-white/10 bg-black/20 p-3">
+              <p className="text-[10px] uppercase tracking-[.18em] text-white/45">Incremental flow feature updates · {pcapReplayFlows.length} recent</p>
+              {pcapReplayFlows.slice(0, 5).map((item) => {
+                const feature = item.feature_record;
+                return <p key={`${item.replay_id}-${feature?.flow_id}`} className="mt-1 truncate text-xs text-white/65">{feature?.timestamp || 'Capture time unavailable'} · {feature?.flow?.source_ip || 'No IP'} → {feature?.flow?.destination_ip || 'No IP'} · {feature?.flow?.protocol || 'Unknown protocol'} · {feature?.feature_groups?.traffic_volume?.cumulative?.packet_count ?? '—'} packets</p>;
+              })}
+              {!pcapReplayFlows.length && <p className="mt-1 text-xs text-white/45">Waiting for parsed flow feature updates.</p>}
+            </div>
+          </div>
+        </section>
+
+        <div className="grid grid-cols-2 lg:grid-cols-5 gap-3">
+          {[
+            ['READ-ONLY PROCESSING', airGap.read_only === true ? 'YES' : 'Unavailable'],
+            ['DIRECTION', airGap.direction ?? 'Unavailable'],
+            ['RETURN PATH', airGap.return_path ?? 'Unavailable'],
+            ['ACTIVE PROBES', airGap.active_probes ?? 'Unavailable'],
+            ['PAYLOAD HANDLING', airGap.payload_decryption ?? 'Unavailable'],
+          ].map(([label, value]) => <div key={label} className="glass-card p-3 border border-white/10"><p className="text-[10px] tracking-[.2em] text-white/45">{label}</p><p className="text-cyan mt-1 font-semibold">{value}</p></div>)}
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
+          <KpiCard title="Live sensor packets / sec" value={liveMetrics.packets_per_second ?? 'Unavailable'} />
+          <KpiCard title="Live sensor bytes / sec" value={liveMetrics.bytes_per_second ?? 'Unavailable'} />
+          <KpiCard title="Retained flows" value={traffic.retained_flows ?? 'Unavailable'} />
+          <KpiCard title="Live sensor detections" value={liveMetrics.alerts_generated ?? 0} accent="cyan" subtitle={`PCAP replay: ${replayMetrics.alerts_generated ?? 0} detections separately`} />
+        </div>
+
+        <div className="grid grid-cols-1 xl:grid-cols-3 gap-4">
+          <div className="glass-card p-4 xl:col-span-2">
+            <div className="flex justify-between gap-3">
+              <div><p className="text-xs uppercase tracking-[.2em] text-white/45">Observed flow stream</p><h2 className="font-display text-xl text-cyan mt-1">Ingress metadata</h2></div>
+              <span className="text-sm text-white/55">Demo: {simulation.mode || 'STOPPED'} · {simulation.scenario || 'none'}</span>
+            </div>
+            <div className="mt-4 max-h-[360px] overflow-auto">
+              <table className="w-full min-w-[620px] text-sm">
+                <thead className="text-left text-white/40"><tr><th>Time</th><th>Origin</th><th>Source</th><th>Destination</th><th>Protocol</th><th>Bytes</th><th>Rate</th></tr></thead>
+                <tbody>
+                  {flowRows.map((flow) => <tr key={`${flow.flow_id}-${flow.timestamp}`} className="border-t border-white/10 text-white/75"><td className="py-2">{flow.timestamp ? new Date(flow.timestamp).toLocaleTimeString() : 'Unavailable'}</td><td>{flow.source_kind === 'sih_replay' ? 'PCAP REPLAY' : flow.source_kind === 'live_passive_feed' ? 'LIVE SENSOR' : flow.source_kind || 'Unavailable'}</td><td>{flow.source_ip}</td><td>{flow.destination_ip}</td><td className="text-cyan">{flow.protocol}</td><td>{flow.byte_count ?? 'Unavailable'}</td><td className="text-lime">{flow.packets_per_second == null ? 'Unavailable' : `${Number(flow.packets_per_second).toFixed(2)} pps`}</td></tr>)}
+                </tbody>
+              </table>
+              {!flowRows.length && <p className="mt-3 text-sm text-white/55">No observed flows are available.</p>}
+            </div>
+          </div>
+          <div className="glass-card p-4">
+            <p className="text-xs uppercase tracking-[.2em] text-white/45">Processing boundary</p>
+            <h2 className="font-display text-xl text-lime mt-1">Software capability</h2>
+            <div className="mt-4 space-y-2 text-sm text-white/70">
+              <p>Input: selected capture or configured passive interface</p>
+              <p>Analysis: normalized metadata only</p>
+              <p>Transmit and active scan methods: not implemented in this service</p>
+              <p>Physical one-way isolation: not verified by software</p>
+            </div>
+            <div className="mt-5 rounded-xl border border-white/10 bg-black/20 p-3 text-xs text-white/60"><ShieldCheck size={14} className="inline text-lime mr-2" />Payload decryption is not performed.</div>
+          </div>
+        </div>
+
+        <div className="glass-card p-4">
+          <p className="text-xs uppercase tracking-[.2em] text-white/45">Threat investigation queue</p>
+          <h2 className="font-display text-xl text-warning mt-1">Detection evidence</h2>
+          <div className="mt-4 space-y-3">
+            {alerts.map((alert) => (
+              <div key={alert.alert_id} className="rounded-xl border border-white/10 bg-black/25 p-3">
+                <div className="flex flex-wrap justify-between gap-2">
+                  <p className="text-white font-medium">{alert.threat_class}</p>
+                  <span className={`rounded-full border px-2 py-0.5 text-xs ${tone[alert.severity] || 'text-white/70 border-white/20'}`}>{alert.severity} · {Math.round(alert.confidence * 100)}%</span>
+                  <span className={`rounded border px-2 py-0.5 text-[10px] ${alert.source_kind === 'sih_replay' ? 'border-lime/30 text-lime' : 'border-cyan/30 text-cyan'}`}>{alert.source_kind === 'sih_replay' ? 'PCAP REPLAY · OFFLINE' : alert.source_kind === 'live_passive_feed' ? 'LIVE SENSOR' : 'SIH26145 DETECTION'}</span>
+                </div>
+                <p className="text-white/55 text-sm mt-1">Time: {alert.timestamp || 'Unavailable'} · Flow ID: {alert.flow_id || 'Unavailable'}</p>
+                <p className="text-white/55 text-sm mt-1">{alert.source || 'Unavailable'} → {alert.destination || 'Unavailable'} · {alert.protocol || 'Unavailable'}</p>
+                <p className="text-white/75 text-sm mt-2">{JSON.stringify(alert.evidence?.signals || [])}</p>
+                <p className="text-cyan text-xs mt-2">Supporting features: {JSON.stringify(alert.supporting_features || alert.evidence?.supporting_features || [])}</p>
+                <p className="text-cyan text-xs mt-2">{alert.model || 'Model unavailable'} · {alert.detection_method || 'Method unavailable'}</p>
+              </div>
+            ))}
+            {!alerts.length && <p className="text-white/50 text-sm">No observed detections are available.</p>}
+          </div>
+        </div>
+
+        {demoAlerts.length > 0 && <section className="glass-card border border-amber-300/20 p-4"><p className="text-xs uppercase tracking-[.2em] text-amber-200">DEMO / SIMULATED · excluded from SIH detections</p><h2 className="font-display text-xl text-amber-100 mt-1">Scenario alerts</h2><div className="mt-3 space-y-2">{demoAlerts.map((alert) => <div key={alert.alert_id} className="rounded border border-amber-200/10 bg-black/20 p-3"><p className="font-medium text-white">{alert.threat_class} · {alert.severity} · {Math.round(alert.confidence * 100)}%</p><p className="mt-1 text-xs text-white/60">{alert.description || alert.recommended_action}</p><p className="mt-1 text-xs text-amber-100/70">{JSON.stringify(alert.supporting_features || alert.evidence?.signals || [])}</p></div>)}</div></section>}
       </div>
-      <div className="mt-4 flex flex-wrap gap-2">{scenarios.map(([id, label]) => <button key={id} onClick={() => setScenario(id)} className={`rounded-full px-3 py-1 text-xs border ${scenario === id ? 'border-cyan bg-cyan/15 text-cyan' : 'border-white/15 text-white/65'}`}>{label}</button>)}{[0.5,1,2,5].map((value) => <button key={value} onClick={() => setSpeed(value)} className={`rounded-full px-3 py-1 text-xs border ${speed === value ? 'border-lime bg-lime/10 text-lime' : 'border-white/15 text-white/65'}`}>{value}x</button>)}</div>
-    </div>
-    {error && <div className="rounded-xl border border-danger/40 bg-danger/10 p-3 text-danger">{error}</div>}
-    <section className="glass-card border border-cyan/20 p-4"><div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between"><div><p className="text-xs uppercase tracking-[.2em] text-white/45">Live passive feed</p><h2 className="mt-1 font-display text-xl text-cyan">Data-diode / TAP ingest NIC</h2><p className="mt-1 text-xs text-white/55">Attach only an approved receive-only monitoring interface. SentinelAI does not transmit through this interface.</p></div><div className="flex flex-wrap gap-2"><select value={liveInterface} onChange={e => setLiveInterface(e.target.value)} className="rounded border border-white/20 bg-black/30 px-3 py-2 text-sm text-white"><option value="">Select interface</option>{interfaces.map(name => <option key={name} value={name}>{name}</option>)}</select><button disabled={!liveInterface || liveStatus?.status === 'LIVE'} onClick={() => liveControl('start')} className="rounded border border-lime/40 px-3 py-2 text-sm text-lime disabled:opacity-40">Start passive ingest</button><button disabled={liveStatus?.status !== 'LIVE'} onClick={() => liveControl('stop')} className="rounded border border-danger/40 px-3 py-2 text-sm text-danger disabled:opacity-40">Stop</button></div></div><p className="mt-3 text-xs text-lime">STATUS: {liveStatus?.status || 'STOPPED'} · queue depth: {liveStatus?.metrics?.queue_depth ?? 0} · packet injection: 0</p></section>
-    <div className="grid grid-cols-2 lg:grid-cols-5 gap-3">{[['READ ONLY', airGap.read_only ? 'ACTIVE' : '—'], ['DIRECTION', airGap.direction || 'INBOUND ONLY'], ['RETURN PATH', airGap.return_path || 'BLOCKED'], ['ACTIVE PROBES', airGap.active_probes ?? 0], ['PAYLOAD DECRYPTION', airGap.payload_decryption || 'DISABLED']].map(([label,value]) => <div key={label} className="glass-card p-3 border border-lime/20"><p className="text-[10px] tracking-[.2em] text-white/45">{label}</p><p className="text-lime mt-1 font-semibold">{value}</p></div>)}</div>
-    <div className="grid grid-cols-1 md:grid-cols-4 gap-4"><KpiCard title="Packets / sec" value={traffic.packets_per_second || 0}/><KpiCard title="Bytes / sec" value={traffic.bytes_per_second || 0}/><KpiCard title="Active flows" value={traffic.active_flows || 0}/><KpiCard title="Alerts generated" value={data?.pipeline?.alerts_generated_total || 0} accent="cyan"/></div>
-    <div className="grid grid-cols-1 xl:grid-cols-3 gap-4"><div className="glass-card p-4 xl:col-span-2"><div className="flex justify-between gap-3"><div><p className="text-xs uppercase tracking-[.2em] text-white/45">Live flow stream</p><h2 className="font-display text-xl text-cyan mt-1">Ingress metadata only</h2></div><span className="text-sm text-white/55">{simulation.mode || 'STOPPED'} · {simulation.scenario || 'normal'}</span></div><div className="mt-4 max-h-[360px] overflow-auto"><table className="w-full min-w-[620px] text-sm"><thead className="text-left text-white/40"><tr><th>Time</th><th>Source</th><th>Destination</th><th>Protocol</th><th>Bytes</th><th>Rate</th></tr></thead><tbody>{(data?.flows || []).map((flow) => <tr key={flow.flow_id} className="border-t border-white/10 text-white/75"><td className="py-2">{new Date(flow.timestamp).toLocaleTimeString()}</td><td>{flow.source_ip}</td><td>{flow.destination_ip}</td><td className="text-cyan">{flow.protocol}</td><td>{flow.byte_count}</td><td className="text-lime">{Math.round(flow.packets_per_second)} pps</td></tr>)}</tbody></table></div></div>
-      <div className="glass-card p-4"><p className="text-xs uppercase tracking-[.2em] text-white/45">Data diode boundary</p><h2 className="font-display text-xl text-lime mt-1">Observed communication only</h2><div className="mt-4 space-y-2 text-center text-sm"><p>PRODUCTION NETWORK</p><p className="text-cyan animate-pulse">↓</p><p className="rounded border border-cyan/40 bg-cyan/10 p-3 text-cyan">DATA DIODE · READ ONLY · → → →</p><p className="text-cyan animate-pulse">↓</p><p>SENTINELAI ANALYZER</p></div><div className="mt-5 rounded-xl border border-white/10 bg-black/20 p-3 text-xs text-white/60"><ShieldCheck size={14} className="inline text-lime mr-2"/>No return path · payload decryption disabled</div></div></div>
-    <div className="glass-card p-4"><p className="text-xs uppercase tracking-[.2em] text-white/45">Threat investigation queue</p><h2 className="font-display text-xl text-warning mt-1">Confidence and evidence</h2><div className="mt-4 space-y-3">{(data?.alerts || []).map((alert) => <div key={alert.alert_id} className="rounded-xl border border-white/10 bg-black/25 p-3"><div className="flex flex-wrap justify-between gap-2"><p className="text-white font-medium">{alert.threat_class}</p><span className={`rounded-full border px-2 py-0.5 text-xs ${tone[alert.severity]}`}>{alert.severity} · {Math.round(alert.confidence * 100)}%</span></div><p className="text-white/55 text-sm mt-1">{alert.source} → {alert.destination} · {alert.protocol}</p><p className="text-white/75 text-sm mt-2">{JSON.stringify(alert.evidence?.signals?.[0] || {})}</p><p className="text-cyan text-xs mt-2">{alert.model} · {alert.detection_method}</p></div>)}{!(data?.alerts || []).length && <p className="text-white/50 text-sm">No passive detections yet.</p>}</div></div>
-  </div></AppShell>;
+    </AppShell>
+  );
 }

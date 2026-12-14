@@ -2,7 +2,7 @@ import { execFileSync, spawn } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const port = 5173;
+let port = Number(process.env.SENTINEL_FRONTEND_PORT || 5173);
 let backendPort = Number(process.env.SENTINEL_BACKEND_PORT || 8000);
 const ingestionHealthPath = `/api/v1/unidirectional/captures/health`;
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
@@ -206,8 +206,19 @@ function spawnSyncExists(executablePath) {
 async function main() {
   const owningProcessId = getOwningProcessId(port);
   if (owningProcessId && await isViteProcess(owningProcessId)) {
-    console.log(`Stopping stale Vite process on port ${port} (PID ${owningProcessId})...`);
-    stopProcess(owningProcessId);
+    let availablePort = null;
+    for (let candidate = port + 1; candidate <= port + 20; candidate += 1) {
+      if (!getOwningProcessId(candidate)) {
+        availablePort = candidate;
+        break;
+      }
+    }
+    if (availablePort === null) {
+      throw new Error(`Vite is already using port ${port} (PID ${owningProcessId}); no free development port was found.`);
+    }
+    console.warn(`Vite is already using port ${port} (PID ${owningProcessId}); starting this checkout on port ${availablePort} without stopping it.`);
+    port = availablePort;
+    process.env.SENTINEL_FRONTEND_PORT = String(port);
   }
 
   const backendProcess = await startBackendIfNeeded();

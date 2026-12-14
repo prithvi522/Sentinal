@@ -1,8 +1,9 @@
 import { memo } from 'react';
 
 function SecurityScoreMeter({ score }) {
-  const normalized = Math.max(0, Math.min(100, score));
-  const color = normalized < 40 ? '#ff4d6d' : normalized < 70 ? '#ffb703' : '#00f5d4';
+  const available = Number.isFinite(score);
+  const normalized = available ? Math.max(0, Math.min(100, score)) : null;
+  const color = !available ? '#64748b' : normalized < 40 ? '#ff4d6d' : normalized < 70 ? '#ffb703' : '#00f5d4';
 
   return (
     <div className="glass-card p-4 flex flex-col items-center justify-center">
@@ -13,12 +14,12 @@ function SecurityScoreMeter({ score }) {
       >
         <div className="text-center">
           <p className="font-display text-4xl" style={{ color }}>
-            {normalized}
+            {available ? normalized : '—'}
           </p>
-          <p className="text-sm text-white/70">/100</p>
+          <p className="text-sm text-white/70">{available ? '/100' : 'Unavailable'}</p>
         </div>
       </div>
-      <p className="text-sm text-white/70 mt-3">SOC posture index (dynamic)</p>
+      <p className="text-sm text-white/70 mt-3">{available ? 'Derived from available stored records' : 'No score inputs are available'}</p>
     </div>
   );
 }

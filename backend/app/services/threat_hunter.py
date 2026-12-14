@@ -135,18 +135,6 @@ class ThreatHunter:
                     "severity": "medium",
                     "confidence": min(0.95, 0.4 + count / 100),
                     "description": f"Potential anonymized traffic detected via user-agent '{ua}'.",
-                    "ip_intel": {
-                        "ip": "multiple",
-                        "malicious": False,
-                        "threat_reputation_score": 45,
-                        "indicators": ["proxy_or_vpn_user_agent"],
-                        "asn": "AS-UNKNOWN",
-                        "country": "Unknown",
-                        "is_tor": False,
-                        "is_proxy": True,
-                        "is_vpn": True,
-                        "sources": {},
-                    },
                 }
                 alerts.append(alert)
                 enriched_alerts.append(alert)
@@ -187,15 +175,17 @@ class ThreatHunter:
                     "ip_intel",
                     {
                         "ip": ip,
-                        "malicious": False,
-                        "threat_reputation_score": 10,
-                        "indicators": ["fallback_profile"],
-                        "asn": "AS-UNKNOWN",
-                        "country": "Unknown",
-                        "is_tor": False,
-                        "is_proxy": False,
-                        "is_vpn": False,
-                        "sources": {},
+                        "malicious": None,
+                        "threat_reputation_score": None,
+                        "indicators": [],
+                        "asn": None,
+                        "country": None,
+                        "is_tor": None,
+                        "is_proxy": None,
+                        "is_vpn": None,
+                        "sources": {"status": {"reason": "No verified threat-intelligence response was received."}},
+                        "provider": "unavailable",
+                        "provider_reason": "No verified threat-intelligence response was received.",
                     },
                 )
 

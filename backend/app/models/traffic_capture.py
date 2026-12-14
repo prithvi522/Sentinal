@@ -27,6 +27,7 @@ class TrafficCapture(Base):
     unique_destination_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     flow_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     flow_summaries: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
+    directional_statistics: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     packet_metadata_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     packet_metadata_truncated: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     error_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)

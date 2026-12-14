@@ -5,7 +5,8 @@ import AppShell from '../components/AppShell';
 import { getRecommendations, setSecurityMode } from '../lib/securityCenter';
 
 export default function AIRecommendations() {
-  const [telemetry, setTelemetry] = useState({ risk_score: 82, malware_hits: 1, active_threats: 5 });
+  const [telemetry, setTelemetry] = useState({});
+  const fields = ['risk_score', 'malware_hits', 'active_threats'];
   const [result, setResult] = useState(null);
   const [loading, setLoading] = useState(false);
 
@@ -29,16 +30,16 @@ export default function AIRecommendations() {
         <div className="glass-card p-5 border border-cyan/15">
           <p className="text-xs uppercase tracking-[0.25em] text-white/40">AI Recommendation Engine</p>
           <h1 className="font-display text-3xl text-cyan mt-2">Local defensive action planner</h1>
-          <p className="text-white/65 mt-2">Rules generate priority recommendations with no cloud services required.</p>
+          <p className="text-white/65 mt-2">Rules use stored non-simulated events and optional operator-supplied values.</p>
         </div>
 
         <div className="grid gap-4 xl:grid-cols-2">
           <motion.div initial={{ opacity: 0, y: 8 }} animate={{ opacity: 1, y: 0 }} className="glass-card p-4 border border-white/10">
             <div className="flex items-center gap-2 mb-3 text-white/70"><Lightbulb size={18} className="text-cyan" /> Telemetry</div>
-            {Object.entries(telemetry).map(([key, value]) => (
+            {fields.map((key) => (
               <label key={key} className="block mb-3">
                 <span className="text-xs uppercase tracking-[0.2em] text-white/40">{key.replaceAll('_', ' ')}</span>
-                <input type="number" value={value} onChange={(e) => setTelemetry((prev) => ({ ...prev, [key]: Number(e.target.value) }))} className="mt-1 w-full rounded-xl border border-cyan/25 bg-black/30 p-3 text-white outline-none" />
+                <input type="number" value={telemetry[key] ?? ''} onChange={(e) => setTelemetry((prev) => { const next = { ...prev }; if (e.target.value === '') delete next[key]; else next[key] = Number(e.target.value); return next; })} className="mt-1 w-full rounded-xl border border-cyan/25 bg-black/30 p-3 text-white outline-none" />
               </label>
             ))}
             <button onClick={runRecommendations} disabled={loading} className="inline-flex items-center gap-2 rounded-lg bg-warning px-4 py-2 font-semibold text-black">
@@ -57,7 +58,7 @@ export default function AIRecommendations() {
                 <p className="text-xs uppercase tracking-[0.25em] text-white/40">Recommended actions</p>
                 <h2 className="font-display text-xl text-lime mt-1">{result?.mode || 'Waiting for analysis'}</h2>
               </div>
-              <div className="rounded-full border border-white/10 px-3 py-1 text-xs uppercase tracking-[0.2em] text-white/60">Risk {result?.risk_score ?? telemetry.risk_score}</div>
+              <div className="rounded-full border border-white/10 px-3 py-1 text-xs uppercase tracking-[0.2em] text-white/60">Risk {result?.risk_score ?? 'Unavailable'}</div>
             </div>
 
             <div className="space-y-3">
@@ -70,14 +71,10 @@ export default function AIRecommendations() {
                   <p className="text-xs uppercase tracking-[0.2em] text-white/45 mt-1">Priority: {item.priority}</p>
                 </div>
               ))}
+              {result && !result.recommendations?.length && <p className="text-sm text-white/55">{result.reason || 'No recommendation rules matched the available records.'}</p>}
             </div>
 
-            <div className="mt-3 terminal-box">
-              <p className="text-lime-200">&gt; Restrict external API traffic</p>
-              <p className="text-lime-200">&gt; Enable emergency firewall rules</p>
-              <p className="text-lime-200">&gt; Block suspicious IP activity</p>
-              <p className="text-lime-200">&gt; Run malware isolation scan</p>
-            </div>
+            {result?.source && <p className="mt-3 text-xs text-white/45">Source: {result.source}</p>}
           </motion.div>
         </div>
       </div>

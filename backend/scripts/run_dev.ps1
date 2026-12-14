@@ -18,17 +18,26 @@ if (-not $env:DATABASE_URL) {
     $env:DATABASE_URL = 'sqlite:///./dev.db'
 }
 
+$backendPort = 8000
+if ($env:SENTINEL_BACKEND_PORT) {
+    $backendPort = [int]$env:SENTINEL_BACKEND_PORT
+}
+if ($backendPort -lt 1 -or $backendPort -gt 65535) {
+    throw 'SENTINEL_BACKEND_PORT must be between 1 and 65535.'
+}
+
 Write-Host "Using DATABASE_URL=$env:DATABASE_URL"
+Write-Host "Starting backend on port $backendPort"
 
 Start-Job -Name SentinelBackend -ScriptBlock {
-    param($backendDir, $databaseUrl, $chatgptKey, $openaiKey, $geminiKey)
+    param($backendDir, $databaseUrl, $chatgptKey, $openaiKey, $geminiKey, $backendPort)
     Set-Location $backendDir
     $env:DATABASE_URL = $databaseUrl
     $env:CHATGPT_API_KEY = $chatgptKey
     $env:OPENAI_API_KEY = $openaiKey
     $env:GEMINI_API_KEY = $geminiKey
-    & .\.venv\Scripts\python.exe -m uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
-} -ArgumentList $backendDir, $env:DATABASE_URL, $env:CHATGPT_API_KEY, $env:OPENAI_API_KEY, $env:GEMINI_API_KEY | Out-Null
+    & .\.venv\Scripts\python.exe -m uvicorn app.main:app --reload --host 0.0.0.0 --port $backendPort
+} -ArgumentList $backendDir, $env:DATABASE_URL, $env:CHATGPT_API_KEY, $env:OPENAI_API_KEY, $env:GEMINI_API_KEY, $backendPort | Out-Null
 
 Set-Location $frontendDir
 npm run dev -- --host

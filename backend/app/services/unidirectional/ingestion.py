@@ -10,24 +10,29 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 from app.core.config import settings
 from app.db.session import SessionLocal
 from app.models.traffic_capture import TrafficCapture
+from app.services.unidirectional.features import FEATURE_SCHEMA_VERSION, StreamingFeatureExtractor
+from app.services.unidirectional.protected_networks import (
+    ProtectedNetworkConfiguration,
+    classify_packet_direction,
+    get_protected_network_configuration,
+)
 
 try:
-    from scapy.all import ICMP, IP, IPv6, PcapReader, TCP, UDP
+    from scapy.all import DNS, DNSQR, ICMP, IP, IPv6, PcapReader, TCP, UDP
     PARSER_INITIALIZATION_ERROR = None
 except Exception as exc:
-    ICMP = IP = IPv6 = PcapReader = TCP = UDP = None
+    DNS = DNSQR = ICMP = IP = IPv6 = PcapReader = TCP = UDP = None
     PARSER_INITIALIZATION_ERROR = f"{type(exc).__name__}: {exc}"[:300]
 
 
 CAPTURE_STORAGE_DIR = Path(__file__).resolve().parents[3] / "data" / "pcap_captures"
 UPLOAD_CHUNK_BYTES = 1024 * 1024
 DATABASE_BATCH_PACKETS = 1000
-FLOW_SUMMARY_LIMIT = 100
 ERROR_SAMPLE_LIMIT = 20
 PCAP_SIGNATURES = {
     b"\xd4\xc3\xb2\xa1", b"\xa1\xb2\xc3\xd4",
@@ -128,6 +133,120 @@ def _packet_protocol(packet: Any, ip_layer: Any | None) -> tuple[str, int, int, 
     return "OTHER", source_port, destination_port, tcp_flags, icmp_type, icmp_code
 
 
+def _dns_queries(packet: Any) -> list[dict[str, Any]]:
+    """Extract visible DNS question metadata only; do not inspect DNS payload data."""
+    if DNS is None or DNSQR is None or not packet.haslayer(DNS):
+        return []
+    dns = packet[DNS]
+    if int(getattr(dns, "qr", 1)) != 0:
+        return []
+    current = getattr(dns, "qd", None)
+    questions_in_packet = current if isinstance(current, (list, tuple)) else [current]
+    questions: list[dict[str, Any]] = []
+    for question in questions_in_packet[:50]:
+        if not isinstance(question, DNSQR):
+            continue
+        raw_name = getattr(question, "qname", b"")
+        if isinstance(raw_name, bytes):
+            name = raw_name.decode("ascii", errors="ignore").rstrip(".")
+        else:
+            name = str(raw_name).rstrip(".")
+        if name:
+            questions.append({"name": name, "qtype": int(getattr(question, "qtype", 0))})
+    return questions
+
+
+def _feature_snapshot(extractor: StreamingFeatureExtractor) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    snapshot = extractor.snapshot(max(1, int(settings.pcap_feature_record_limit)))
+    summaries = []
+    for record in snapshot["records"]:
+        flow = record["flow"]
+        cumulative = record["feature_groups"]["traffic_volume"]["cumulative"]
+        summaries.append({
+            "flow_id": record["flow_id"],
+            "source_ip": flow["source_ip"],
+            "destination_ip": flow["destination_ip"],
+            "source_port": flow["source_port"],
+            "destination_port": flow["destination_port"],
+            "protocol": flow["protocol"],
+            "packet_count": cumulative["packet_count"],
+            "byte_count": cumulative["byte_count"],
+            "first_seen": record["first_observation"],
+            "last_seen": record["last_observation"],
+            "tcp_syn_count": record["feature_groups"]["tcp"]["syn_count"],
+            "feature_record": record,
+        })
+    directional_statistics = snapshot["capture_directional_statistics"]
+    directional_statistics.update({
+        "source": "pcap_parser_stream",
+        "packets_processed": sum(value["packets"] for value in directional_statistics["cumulative"].values()),
+        "metadata_complete": True,
+    })
+    return summaries, directional_statistics
+
+
+def iter_packet_metadata(capture_id: str, limit: int) -> Iterator[dict[str, Any]]:
+    """Stream the retained packet metadata sidecar without loading it all into memory."""
+    packet_path, offsets_path = capture_paths(capture_id)
+    if limit <= 0 or not packet_path.is_file() or not offsets_path.is_file():
+        return
+    with packet_path.open("rb") as packet_file, offsets_path.open("rb") as offsets_file:
+        for item_index in range(limit):
+            offsets_file.seek(item_index * 8)
+            packed = offsets_file.read(8)
+            if len(packed) != 8:
+                break
+            packet_file.seek(struct.unpack("<Q", packed)[0])
+            line = packet_file.readline()
+            if not line:
+                break
+            try:
+                item = json.loads(line)
+            except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+                raise ValueError(f"Retained packet metadata record {item_index + 1} is invalid") from exc
+            if not isinstance(item, dict):
+                raise ValueError(f"Retained packet metadata record {item_index + 1} is not an object")
+            yield item
+
+
+def extract_retained_feature_snapshot(
+    capture_id: str, packet_metadata_count: int,
+) -> tuple[list[dict[str, Any]], dict[str, Any], int]:
+    """Build Feature 2 records from metadata retained by the older Feature 1 reader."""
+    configuration = get_protected_network_configuration()
+    extractor = StreamingFeatureExtractor(
+        capture_id,
+        window_seconds=settings.pcap_feature_window_seconds,
+        max_flows=settings.pcap_feature_flow_state_limit,
+        max_window_packets=settings.pcap_feature_window_packet_limit,
+        direction_classification_status=configuration.status,
+    )
+    processed = 0
+    for packet in iter_packet_metadata(capture_id, packet_metadata_count):
+        extractor.consume({
+            "flow_id": packet.get("flow_id"),
+            "timestamp": packet.get("timestamp"),
+            "source_ip": packet.get("source_ip"),
+            "destination_ip": packet.get("destination_ip"),
+            "source_port": packet.get("source_port") or 0,
+            "destination_port": packet.get("destination_port") or 0,
+            "protocol": packet.get("protocol") or "OTHER",
+            "packet_size_bytes": packet.get("packet_size_bytes", 0),
+            "tcp_flags": packet.get("tcp_flags"),
+            "direction": classify_packet_direction(
+                packet.get("source_ip"), packet.get("destination_ip"), configuration,
+            ),
+        })
+        processed += 1
+    summaries, directional_statistics = _feature_snapshot(extractor)
+    directional_statistics.update({
+        "source": "retained_packet_metadata",
+        "packets_processed": processed,
+        "metadata_complete": False,
+    })
+    return summaries, directional_statistics, processed
+
+
 def _get_input_position(reader: Any, fallback: int) -> int:
     handle = getattr(reader, "f", None)
     try:
@@ -140,6 +259,7 @@ def _update_capture(
     session_factory: Callable[[], Any], capture_id: str, *, packet_count: int,
     byte_count: int, protocols: dict[str, int], sources: int, destinations: int,
     flow_count: int, flow_summaries: list[dict[str, Any]], metadata_count: int,
+    directional_statistics: dict[str, Any] | None,
     metadata_truncated: bool, error_count: int, errors: list[str],
     processed_bytes: int, progress: float, status: str | None = None,
     completed: bool = False,
@@ -156,6 +276,7 @@ def _update_capture(
         capture.unique_destination_count = destinations
         capture.flow_count = flow_count
         capture.flow_summaries = flow_summaries
+        capture.directional_statistics = directional_statistics
         capture.packet_metadata_count = metadata_count
         capture.packet_metadata_truncated = metadata_truncated
         capture.error_count = error_count
@@ -189,10 +310,19 @@ def _process_capture(capture_id: str, upload_path: Path, cancel_event: threading
     terminal_status = "FAILED"
     last_processed_bytes = 0
     stream_ended = False
+    feature_extractor: StreamingFeatureExtractor | None = None
+    protected_network_configuration = get_protected_network_configuration()
 
     try:
         if PcapReader is None:
             raise RuntimeError("Scapy is unavailable; install the existing Scapy backend dependency")
+        feature_extractor = StreamingFeatureExtractor(
+            capture_id,
+            window_seconds=settings.pcap_feature_window_seconds,
+            max_flows=settings.pcap_feature_flow_state_limit,
+            max_window_packets=settings.pcap_feature_window_packet_limit,
+            direction_classification_status=protected_network_configuration.status,
+        )
         with packet_path.open("wb") as packet_output, offsets_path.open("wb") as offsets_output:
             scratch = sqlite3.connect(str(scratch_path))
             scratch.execute("PRAGMA journal_mode=OFF")
@@ -252,6 +382,23 @@ def _process_capture(capture_id: str, upload_path: Path, cancel_event: threading
                         directional_key = "|".join((source_ip, destination_ip, str(source_port), str(destination_port), protocol))
                         flow_id = hashlib.sha256(f"{capture_id}|{directional_key}".encode("utf-8")).hexdigest()
 
+                    if feature_extractor is not None:
+                        feature_extractor.consume({
+                            "flow_id": flow_id,
+                            "timestamp": timestamp_value,
+                            "source_ip": source_ip,
+                            "destination_ip": destination_ip,
+                            "source_port": source_port,
+                            "destination_port": destination_port,
+                            "protocol": protocol,
+                            "packet_size_bytes": captured_size,
+                            "tcp_flags": tcp_flags,
+                            "dns_queries": _dns_queries(packet),
+                            "direction": classify_packet_direction(
+                                source_ip, destination_ip, protected_network_configuration,
+                            ),
+                        })
+
                     packet_count += 1
                     byte_count += captured_size
                     protocols[protocol] = protocols.get(protocol, 0) + 1
@@ -296,14 +443,22 @@ def _process_capture(capture_id: str, upload_path: Path, cancel_event: threading
 
                 if packet_count and packet_count % DATABASE_BATCH_PACKETS == 0:
                     scratch.commit()
+                publish_interval = max(1, int(settings.pcap_feature_publish_interval_packets))
+                if packet_count and packet_count % publish_interval == 0:
+                    scratch.commit()
                     packet_output.flush()
                     offsets_output.flush()
                     position = max(last_processed_bytes, _get_input_position(reader, packet_count))
+                    feature_summaries, directional_statistics = (
+                        _feature_snapshot(feature_extractor) if feature_extractor else ([], None)
+                    )
                     _update_capture(
                         session_factory, capture_id, packet_count=packet_count, byte_count=byte_count,
                         protocols=protocols, sources=scratch.execute("SELECT COUNT(*) FROM source_ips").fetchone()[0],
                         destinations=scratch.execute("SELECT COUNT(*) FROM destination_ips").fetchone()[0],
-                        flow_count=scratch.execute("SELECT COUNT(*) FROM flows").fetchone()[0], flow_summaries=[],
+                        flow_count=scratch.execute("SELECT COUNT(*) FROM flows").fetchone()[0],
+                        flow_summaries=feature_summaries,
+                        directional_statistics=directional_statistics,
                         metadata_count=metadata_count, metadata_truncated=metadata_truncated,
                         error_count=error_count, errors=errors, processed_bytes=position,
                         progress=(position / max(upload_path.stat().st_size, 1)) * 99,
@@ -319,29 +474,17 @@ def _process_capture(capture_id: str, upload_path: Path, cancel_event: threading
             source_count = scratch.execute("SELECT COUNT(*) FROM source_ips").fetchone()[0]
             destination_count = scratch.execute("SELECT COUNT(*) FROM destination_ips").fetchone()[0]
             flow_count = scratch.execute("SELECT COUNT(*) FROM flows").fetchone()[0]
-            rows = scratch.execute(
-                "SELECT flow_id, source_ip, destination_ip, source_port, destination_port, protocol, packet_count, "
-                "byte_count, first_seen, last_seen, syn_count FROM flows ORDER BY byte_count DESC LIMIT ?",
-                (FLOW_SUMMARY_LIMIT,),
-            ).fetchall()
-            flow_summaries = [
-                {
-                    "flow_id": row[0], "source_ip": row[1], "destination_ip": row[2],
-                    "source_port": row[3], "destination_port": row[4], "protocol": row[5],
-                    "packet_count": row[6], "byte_count": row[7],
-                    "first_seen": datetime.fromtimestamp(row[8], timezone.utc).isoformat(),
-                    "last_seen": datetime.fromtimestamp(row[9], timezone.utc).isoformat(),
-                    "tcp_syn_count": row[10],
-                }
-                for row in rows
-            ]
+            flow_summaries, directional_statistics = (
+                _feature_snapshot(feature_extractor) if feature_extractor else ([], None)
+            )
             if terminal_status == "COMPLETED" and stream_error:
                 terminal_status = "COMPLETED_WITH_ERRORS"
             processed_bytes = upload_path.stat().st_size if stream_ended else last_processed_bytes
             _update_capture(
                 session_factory, capture_id, packet_count=packet_count, byte_count=byte_count,
                 protocols=protocols, sources=source_count, destinations=destination_count,
-                flow_count=flow_count, flow_summaries=flow_summaries, metadata_count=metadata_count,
+                flow_count=flow_count, flow_summaries=flow_summaries,
+                directional_statistics=directional_statistics, metadata_count=metadata_count,
                 metadata_truncated=metadata_truncated, error_count=error_count, errors=errors,
                 processed_bytes=processed_bytes, progress=100,
                 status=terminal_status, completed=True,
@@ -350,9 +493,13 @@ def _process_capture(capture_id: str, upload_path: Path, cancel_event: threading
         error_count += 1
         _record_error(errors, f"Capture processing failed: {type(exc).__name__}: {exc}")
         try:
+            flow_summaries, directional_statistics = (
+                _feature_snapshot(feature_extractor) if feature_extractor else ([], None)
+            )
             _update_capture(
                 session_factory, capture_id, packet_count=packet_count, byte_count=byte_count,
-                protocols=protocols, sources=0, destinations=0, flow_count=0, flow_summaries=[],
+                protocols=protocols, sources=0, destinations=0, flow_count=0,
+                flow_summaries=flow_summaries, directional_statistics=directional_statistics,
                 metadata_count=metadata_count, metadata_truncated=metadata_truncated,
                 error_count=error_count, errors=errors, processed_bytes=last_processed_bytes, progress=100,
                 status="FAILED", completed=True,
@@ -420,6 +567,20 @@ def check_storage_health() -> dict[str, Any]:
         storage_error = f"{type(exc).__name__}: {exc}"[:300]
     max_upload_bytes = settings.max_pcap_size_bytes
     upload_configured = max_upload_bytes > 0
+    feature_settings = {
+        "window_seconds": settings.pcap_feature_window_seconds,
+        "flow_state_limit": settings.pcap_feature_flow_state_limit,
+        "window_packet_limit": settings.pcap_feature_window_packet_limit,
+        "record_limit": settings.pcap_feature_record_limit,
+        "publish_interval_packets": settings.pcap_feature_publish_interval_packets,
+    }
+    feature_configured = (
+        feature_settings["window_seconds"] > 0
+        and all(feature_settings[key] > 0 for key in (
+            "flow_state_limit", "window_packet_limit", "record_limit", "publish_interval_packets",
+        ))
+    )
+    direction_configuration = get_protected_network_configuration()
     reasons = []
     if not scapy_available:
         reasons.append(PARSER_INITIALIZATION_ERROR or "Scapy PCAP parser did not initialize")
@@ -427,8 +588,10 @@ def check_storage_health() -> dict[str, Any]:
         reasons.append(storage_error or "Capture metadata directory is not writable")
     if not upload_configured:
         reasons.append("MAX_PCAP_SIZE_BYTES must be greater than zero")
+    if not feature_configured:
+        reasons.append("PCAP feature window, state, publication, and retention limits must be greater than zero")
     return {
-        "status": "healthy" if scapy_available and storage_writable and upload_configured else "unavailable",
+        "status": "healthy" if scapy_available and storage_writable and upload_configured and feature_configured else "unavailable",
         "parser": "available" if scapy_available else "unavailable",
         "parser_reason": PARSER_INITIALIZATION_ERROR,
         "metadata_storage": "writable" if storage_writable else "unavailable",
@@ -439,6 +602,10 @@ def check_storage_health() -> dict[str, Any]:
         "max_upload_configured": upload_configured,
         "packet_metadata_limit": settings.pcap_metadata_packet_limit,
         "capture_retention_count": settings.pcap_capture_retention_count,
+        "feature_extraction": "available" if feature_configured else "unavailable",
+        "direction_classification_status": direction_configuration.status,
+        "feature_schema_version": FEATURE_SCHEMA_VERSION,
+        "feature_configuration": feature_settings,
         "active_capture_id": processing_capture_id(),
         "read_only": True,
         "reason": "; ".join(reasons) or None,

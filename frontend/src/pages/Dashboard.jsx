@@ -10,10 +10,24 @@ import SecurityScoreMeter from '../components/SecurityScoreMeter';
 import { createAlertsSocket } from '../lib/socket';
 import { getEnterpriseDashboard } from '../lib/dashboard';
 
+function alertFromPayload(payload, simulated = false) {
+  return {
+    ...payload,
+    event_type: payload?.threat_class || payload?.event_type || payload?.attack || payload?.title || payload?.headline || 'Notification',
+    description: payload?.description || payload?.message || payload?.headline || '',
+    source_ip: payload?.source_ip || payload?.source || payload?.country || '',
+    severity: payload?.severity || payload?.tone?.toUpperCase() || 'INFO',
+    simulated: simulated || payload?.simulated === true,
+    system: payload?.system === true,
+    origin: payload?.origin || (payload?.system ? 'security_module' : undefined),
+  };
+}
+
 export default function Dashboard() {
   const navigate = useNavigate();
   const [metrics, setMetrics] = useState(null);
   const [alerts, setAlerts] = useState([]);
+  const [demoAlerts, setDemoAlerts] = useState([]);
   const [loading, setLoading] = useState(true);
   const [lastUpdated, setLastUpdated] = useState(null);
   const [refreshing, setRefreshing] = useState(false);
@@ -46,14 +60,18 @@ export default function Dashboard() {
       });
 
     const ws = createAlertsSocket((evt) => {
-      if (evt?.channel === 'simulation_alert' || evt?.channel === 'attack_simulation') {
-        if (evt.payload) {
-          setAlerts((prev) => [evt.payload, ...prev].slice(0, 25));
-          scheduleReload();
-        }
-      } else if (evt.payload) {
-        setAlerts((prev) => [evt.payload, ...prev].slice(0, 25));
+      if (!evt?.payload) return;
+      if (['simulation_alert', 'attack_simulation', 'demo_notification', 'threat_feed_update', 'unidirectional_demo_alert'].includes(evt.channel)) {
+        setDemoAlerts((prev) => [alertFromPayload(evt.payload, true), ...prev].slice(0, 25));
+        return;
+      }
+      if (['unidirectional_alert', 'threat_alert'].includes(evt.channel)) {
+        setAlerts((prev) => [alertFromPayload(evt.payload), ...prev].slice(0, 25));
         scheduleReload();
+        return;
+      }
+      if (evt.channel === 'notification') {
+        setAlerts((prev) => [alertFromPayload({ ...evt.payload, system: true, origin: 'security_module' }), ...prev].slice(0, 25));
       }
     });
 
@@ -120,12 +138,11 @@ export default function Dashboard() {
         <div className="space-y-5">
         <div>
           <h1 className="font-display text-3xl md:text-4xl text-cyan tracking-wide">SentinelAI SOC Command Center</h1>
-          <p className="text-white/70">Real-time cyber defense analytics, threat telemetry, and AI assistant orchestration.</p>
+          <p className="text-white/70">Stored scan records, non-simulated security events, and source-backed analytics.</p>
           <div className="mt-3 flex flex-wrap items-center gap-3">
-            <div className="threat-signal" aria-label="Live threat signal is active">
-              <span className="threat-signal__core" aria-hidden="true" />
-              <span>Live threat signal</span>
-              <strong>{metrics?.active_threats || metrics?.critical_alerts || 0} active</strong>
+            <div className="rounded-full border border-white/15 px-3 py-1.5 text-sm text-white/70" aria-label="Stored non-simulated event count">
+              <span>Stored non-simulated events</span>
+              <strong className="ml-2 text-cyan">{metrics?.total_threats ?? 'Unavailable'}</strong>
             </div>
             <p className="text-white/45 text-sm">{lastUpdated ? `Last updated ${lastUpdated.toLocaleTimeString()}` : 'Waiting for telemetry...'}</p>
           </div>
@@ -135,10 +152,10 @@ export default function Dashboard() {
           <button onClick={manualRefresh} disabled={refreshing} className="px-4 py-2 rounded bg-cyan text-black font-semibold">
             {refreshing ? 'Refreshing...' : 'Refresh Dashboard'}
           </button>
-          <div className="text-sm text-white/50">Auto-refreshes every 20 seconds and on new alert events.</div>
+          <div className="text-sm text-white/50">Refreshes every 20 seconds and after observed SIH alerts.</div>
         </div>
 
-        {loading && <div className="glass-card p-4">Loading real-time security posture...</div>}
+        {loading && <div className="glass-card p-4">Loading stored security records...</div>}
         {loadError && (
           <div role="status" className="rounded-xl border border-warning/40 bg-warning/10 px-4 py-3 text-sm text-warning">
             {loadError} You can retry with “Refresh Dashboard”.
@@ -152,17 +169,17 @@ export default function Dashboard() {
                 <div className="flex items-center justify-between gap-4">
                   <div>
                     <p className="text-xs uppercase tracking-[0.25em] text-white/40">Enterprise posture</p>
-                    <h2 className="font-display text-2xl text-lime mt-1">{metrics.scan_status?.message || 'Monitoring active'}</h2>
+                    <h2 className="font-display text-2xl text-lime mt-1">{metrics.scan_status?.message || 'Data status unavailable'}</h2>
                   </div>
                   <div className="text-right">
                     <p className="text-white/50 text-sm">AI recommendations</p>
-                    <p className="text-cyan font-semibold">{metrics.ai_recommendations?.length || 0} active</p>
+                    <p className="text-cyan font-semibold">{metrics.ai_recommendations?.length ?? 'Unavailable'} suggestions</p>
                   </div>
                 </div>
                 <div className="mt-4 grid grid-cols-1 sm:grid-cols-3 gap-3 text-sm text-white/75">
                   <div className="rounded-2xl border border-white/10 bg-black/25 p-3">
                     <p className="text-white/45 uppercase tracking-[0.2em] text-[11px]">Active Scans</p>
-                    <p className="text-2xl text-white mt-1">{metrics.active_scans}</p>
+                    <p className="text-2xl text-white mt-1">{metrics.active_scans ?? 'Unavailable'}</p>
                   </div>
                   <div className="rounded-2xl border border-white/10 bg-black/25 p-3">
                     <p className="text-white/45 uppercase tracking-[0.2em] text-[11px]">High Risk Scans</p>
@@ -178,24 +195,24 @@ export default function Dashboard() {
             </div>
 
             <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-4">
-              <KpiCard title="Security Score" value={metrics.security_score} subtitle="Composite SOC health" />
+              <KpiCard title="Security Score" value={metrics.security_score} subtitle={metrics.security_score_formula || 'Insufficient source data'} />
               <KpiCard title="Total Scans" value={metrics.total_scans} accent="warning" />
               <KpiCard title="Avg Risk" value={metrics.avg_risk} accent="danger" />
               <KpiCard title="Threat Events" value={metrics.total_threats} accent="danger" />
             </div>
 
             <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-4">
-              <KpiCard title="Total Attacks Blocked" value={metrics.total_attacks_blocked || 0} subtitle="Simulator and alert feed" />
-              <KpiCard title="Active Threats" value={metrics.active_threats || 0} accent="danger" subtitle="High + critical events" />
-              <KpiCard title="AI Risk Score" value={metrics.ai_risk_score || 0} accent="warning" subtitle="Avg simulated risk" />
-              <KpiCard title="Critical Alerts" value={metrics.critical_alerts || 0} accent="danger" subtitle="Requires immediate review" />
+              <KpiCard title="Recent Records Marked Blocked" value={metrics.recent_attacks_marked_blocked} subtitle="Latest stored events only" />
+              <KpiCard title="High / Critical Events" value={metrics.active_threats} accent="danger" subtitle="Stored non-simulated events" />
+              <KpiCard title="Recorded Attack Risk Avg" value={metrics.ai_risk_score} accent="warning" subtitle="Only from stored attack records with a risk score" />
+              <KpiCard title="Critical Events" value={metrics.critical_alerts} accent="danger" subtitle="Stored non-simulated critical events" />
             </div>
 
             <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-4">
-              <KpiCard title="Firewall Status" value={metrics.firewall_status || 'Enabled'} subtitle="Policy enforcement" />
-              <KpiCard title="AI Threat Level" value={metrics.ai_threat_level || 'Medium'} accent="warning" subtitle="Local analytic risk" />
-              <KpiCard title="System Integrity" value={metrics.system_integrity ?? 0} accent="cyan" subtitle="Integrity index" />
-              <KpiCard title="Vulnerabilities Detected" value={metrics.vulnerabilities_detected || 0} accent="danger" subtitle="Open findings" />
+              <KpiCard title="Firewall Status" value={metrics.firewall_status} subtitle="No host firewall integration is currently reported" />
+              <KpiCard title="Highest Recorded Severity" value={metrics.ai_threat_level} accent="warning" subtitle="From stored non-simulated events" />
+              <KpiCard title="System Integrity" value={metrics.system_integrity} accent="cyan" subtitle="No host integrity measurement is connected" />
+              <KpiCard title="Vulnerabilities Detected" value={metrics.vulnerabilities_detected} accent="danger" subtitle="Not aggregated from scan findings yet" />
             </div>
 
             <div className="glass-card content-surface p-4 flex flex-col md:flex-row md:items-center md:justify-between gap-4 border border-cyan/15">
@@ -223,14 +240,14 @@ export default function Dashboard() {
               <button onClick={() => navigate('/threat-map')} className="glass-card content-surface p-4 text-left border border-white/10 hover:border-cyan/40 transition">
                 <p className="text-white/45 text-xs uppercase tracking-[0.2em]">New Module</p>
                 <h3 className="font-display text-xl text-cyan mt-1">Threat Heatmap</h3>
-                <p className="text-white/60 text-sm mt-1">View live global attack markers and real-time cyber feed updates.</p>
+                <p className="text-white/60 text-sm mt-1">View only non-simulated SIH events with verified location provenance.</p>
               </button>
             </div>
 
             <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
               <div className="glass-card content-surface p-4">
                 <p className="text-white/50 text-xs uppercase tracking-[0.2em]">Threat Reputation Avg</p>
-                <p className="text-3xl text-cyan mt-2">{metrics.threat_reputation_avg || 0}</p>
+                <p className="text-3xl text-cyan mt-2">{metrics.threat_reputation_avg ?? 'Unavailable'}</p>
               </div>
               <div className="glass-card content-surface p-4">
                 <p className="text-white/50 text-xs uppercase tracking-[0.2em]">Intel Profiles</p>
@@ -238,7 +255,7 @@ export default function Dashboard() {
               </div>
               <div className="glass-card content-surface p-4">
                 <p className="text-white/50 text-xs uppercase tracking-[0.2em]">Scan Status</p>
-                <p className={`text-3xl mt-2 ${metrics.scan_status?.healthy ? 'text-lime' : 'text-warning'}`}>{metrics.scan_status?.message || 'Monitoring active'}</p>
+                <p className={`text-3xl mt-2 ${metrics.scan_status?.available ? 'text-lime' : 'text-warning'}`}>{metrics.scan_status?.message || 'Data status unavailable'}</p>
               </div>
             </div>
 
@@ -247,7 +264,7 @@ export default function Dashboard() {
                 <div className="flex items-center justify-between gap-3 mb-3">
                   <div>
                     <p className="text-xs uppercase tracking-[0.25em] text-white/40">Threat Intel Spotlight</p>
-                    <h2 className="font-display text-xl text-cyan mt-1">Live enrichment from external intel sources</h2>
+                    <h2 className="font-display text-xl text-cyan mt-1">External source results and status</h2>
                   </div>
                   <button onClick={() => navigate('/threat-intel')} className="px-3 py-2 rounded border border-cyan/30 text-cyan text-sm hover:bg-cyan/10">
                     Open Intel Lookup
@@ -259,28 +276,28 @@ export default function Dashboard() {
                       <div className="flex flex-wrap items-center justify-between gap-3">
                         <div>
                           <p className="text-white font-medium">{profile.ip}</p>
-                          <p className="text-white/50 text-xs">ASN {profile.asn} | {profile.country}</p>
+                          <p className="text-white/50 text-xs">ASN {profile.asn || 'Unavailable'} | {profile.country || 'Unavailable'}</p>
                         </div>
-                        <div className={`px-3 py-1 rounded-full text-xs uppercase tracking-[0.2em] border ${profile.malicious ? 'border-danger/40 bg-danger/10 text-danger' : 'border-lime/40 bg-lime/10 text-lime'}`}>
-                          {profile.malicious ? 'Malicious' : 'Watch'}
+                        <div className={`px-3 py-1 rounded-full text-xs uppercase tracking-[0.2em] border ${profile.malicious === true ? 'border-danger/40 bg-danger/10 text-danger' : 'border-white/20 text-white/65'}`}>
+                          {profile.malicious == null ? 'Unknown' : profile.malicious ? 'Malicious' : 'No provider detection'}
                         </div>
                       </div>
                       <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 mt-3 text-xs text-white/70">
                         <div className="rounded-xl border border-white/10 bg-black/20 p-2">
                           <p className="text-white/40 uppercase tracking-[0.18em]">Score</p>
-                          <p className="text-cyan mt-1">{profile.threat_reputation_score}</p>
+                          <p className="text-cyan mt-1">{profile.threat_reputation_score ?? 'Unavailable'}</p>
                         </div>
                         <div className="rounded-xl border border-white/10 bg-black/20 p-2">
                           <p className="text-white/40 uppercase tracking-[0.18em]">Tor</p>
-                          <p className="text-lime mt-1">{profile.is_tor ? 'Yes' : 'No'}</p>
+                          <p className="text-lime mt-1">{profile.is_tor == null ? 'Unknown' : profile.is_tor ? 'Yes' : 'No'}</p>
                         </div>
                         <div className="rounded-xl border border-white/10 bg-black/20 p-2">
                           <p className="text-white/40 uppercase tracking-[0.18em]">Proxy</p>
-                          <p className="text-lime mt-1">{profile.is_proxy ? 'Yes' : 'No'}</p>
+                          <p className="text-lime mt-1">{profile.is_proxy == null ? 'Unknown' : profile.is_proxy ? 'Yes' : 'No'}</p>
                         </div>
                         <div className="rounded-xl border border-white/10 bg-black/20 p-2">
                           <p className="text-white/40 uppercase tracking-[0.18em]">VPN</p>
-                          <p className="text-lime mt-1">{profile.is_vpn ? 'Yes' : 'No'}</p>
+                          <p className="text-lime mt-1">{profile.is_vpn == null ? 'Unknown' : profile.is_vpn ? 'Yes' : 'No'}</p>
                         </div>
                       </div>
                     </div>
@@ -311,7 +328,7 @@ export default function Dashboard() {
                   </div>
                   <div className="rounded-2xl border border-white/10 bg-black/25 p-3">
                     <p className="text-white/45 uppercase tracking-[0.18em] text-[11px]">Incident workflow</p>
-                    <p className="text-white text-lg mt-1">{metrics.total_threats} threat events detected</p>
+                      <p className="text-white text-lg mt-1">{metrics.total_threats} non-simulated threat events recorded</p>
                     <p className="text-white/60 text-sm mt-1">Use the Incident Response page to generate a downloadable incident report.</p>
                   </div>
                   <div className="grid sm:grid-cols-2 gap-2">
@@ -345,7 +362,10 @@ export default function Dashboard() {
         )}
 
         <div className="grid grid-cols-1 xl:grid-cols-3 gap-4">
-          <AlertTicker alerts={alerts.length ? alerts : metrics?.recent_threats || []} />
+          <div className="space-y-4">
+            <AlertTicker alerts={alerts.length ? alerts : metrics?.recent_threats || []} title="Security alerts" subtitle="Simulated events excluded" />
+            {demoAlerts.length > 0 && <AlertTicker alerts={demoAlerts} title="Demo notifications" subtitle="DEMO / SIMULATED — excluded from detection metrics" />}
+          </div>
           <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }} className="glass-card p-4 xl:col-span-2">
             <h2 className="font-display text-lg text-lime mb-3">AI Recommendation Panel</h2>
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
@@ -393,9 +413,9 @@ export default function Dashboard() {
                       <div key={profile.ip} className="rounded-2xl border border-white/10 bg-black/25 p-3 text-sm">
                         <div className="flex items-center justify-between gap-3">
                           <span className="text-white">{profile.ip}</span>
-                          <span className={profile.malicious ? 'text-danger' : 'text-lime'}>{profile.threat_reputation_score}</span>
+                          <span className={profile.malicious === true ? 'text-danger' : 'text-white/70'}>{profile.threat_reputation_score ?? 'Unavailable'}</span>
                         </div>
-                        <p className="text-white/60 mt-1">ASN {profile.asn} | {profile.country} | Tor {profile.is_tor ? 'yes' : 'no'} | Proxy {profile.is_proxy ? 'yes' : 'no'} | VPN {profile.is_vpn ? 'yes' : 'no'}</p>
+                        <p className="text-white/60 mt-1">Source: {profile.provider || 'Unavailable'} | ASN {profile.asn || 'Unavailable'} | Country {profile.country || 'Unavailable'} | Tor {profile.is_tor == null ? 'unknown' : profile.is_tor ? 'yes' : 'no'} | Proxy {profile.is_proxy == null ? 'unknown' : profile.is_proxy ? 'yes' : 'no'} | VPN {profile.is_vpn == null ? 'unknown' : profile.is_vpn ? 'yes' : 'no'}</p>
                       </div>
                     ))}
                   </div>

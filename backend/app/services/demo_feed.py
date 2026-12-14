@@ -27,6 +27,9 @@ def generate_demo_feed_item() -> dict:
     attack_count = random.randint(3, 42)
 
     return {
+        "origin": "demo_feed",
+        "simulated": True,
+        "label": "DEMO / SIMULATED",
         "timestamp": datetime.utcnow().strftime("%H:%M:%S"),
         "severity": severity,
         "headline": headline,
@@ -40,8 +43,11 @@ def generate_demo_feed_item() -> dict:
 
 def generate_demo_notification(item: dict) -> dict:
     return {
-        "title": f"{item['severity']} {item['headline']}",
-        "message": f"{item['country']} has {item['attack_count']} new simulated alerts.",
+        "origin": "demo_feed",
+        "simulated": True,
+        "label": "DEMO / SIMULATED",
+        "title": f"DEMO / SIMULATED — {item['severity']} {item['headline']}",
+        "message": f"Demo feed only: {item['country']} has {item['attack_count']} generated alerts.",
         "tone": item["severity"].lower(),
         "timestamp": item["timestamp"],
     }

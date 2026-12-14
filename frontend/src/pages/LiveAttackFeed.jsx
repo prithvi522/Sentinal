@@ -9,6 +9,10 @@ export default function LiveAttackFeed() {
   function normalizeAlert(payload) {
     if (payload?.attack) {
       return {
+        ...payload,
+        origin: payload.origin || 'attack_simulator',
+        simulated: true,
+        label: 'DEMO / SIMULATED',
         event_type: payload.attack,
         description: `${payload.status} at ${payload.target}`,
         source_ip: payload.source_ip || 'simulated',
@@ -18,6 +22,10 @@ export default function LiveAttackFeed() {
 
     if (payload?.headline) {
       return {
+        ...payload,
+        origin: payload.origin || 'demo_feed',
+        simulated: true,
+        label: 'DEMO / SIMULATED',
         event_type: payload.headline,
         description: `${payload.country} has ${payload.attack_count} simulated alerts`,
         source_ip: payload.country,
@@ -45,11 +53,11 @@ export default function LiveAttackFeed() {
       <div className="space-y-4">
         <div>
           <h1 className="font-display text-2xl text-cyan">Live Attack Feed</h1>
-          <p className="text-white/70">Real-time incoming alerts and telemetry stream.</p>
+          <p className="text-amber-200">DEMO / SIMULATED — generated scenarios, not confirmed network detections.</p>
         </div>
 
         <div className="glass-card p-4">
-          <AlertTicker alerts={alerts} />
+          <AlertTicker alerts={alerts} title="Simulated attack events" subtitle="DEMO / SIMULATED — excluded from SIH metrics" />
         </div>
       </div>
     </AppShell>
