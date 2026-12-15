@@ -121,10 +121,13 @@ def update_protected_network_configuration(
     """Validate and persist protected networks without changing environment settings."""
     from app.services.realtime.manager import live_capture
     from app.services.unidirectional.ddos_detection import ddos_detection_engine
+    from app.services.unidirectional.exfiltration_detection import exfiltration_detection_engine
     from app.services.unidirectional.replay import pcap_replay
 
     if ddos_detection_engine.status().get("active_sources"):
         raise HTTPException(status_code=409, detail="Stop active DDoS capture or replay sources before changing protected networks.")
+    if exfiltration_detection_engine.status().get("active_sources"):
+        raise HTTPException(status_code=409, detail="Stop active data exfiltration analysis before changing protected networks.")
     if ingestion.processing_active():
         raise HTTPException(status_code=409, detail="Wait for the active Feature 1 capture to finish before changing protected networks.")
     if str(live_capture.status).upper() in {"STARTING", "WAITING_FOR_TRAFFIC", "RECEIVING", "LIVE"}:

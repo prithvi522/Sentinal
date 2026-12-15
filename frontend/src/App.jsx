@@ -36,6 +36,8 @@ const DdosDetection = lazy(() => import('./pages/DdosDetection'));
 const ReconDetection = lazy(() => import('./pages/ReconDetection'));
 const BotnetDetection = lazy(() => import('./pages/BotnetDetection'));
 const DnsDetection = lazy(() => import('./pages/DnsDetection'));
+const EncryptedTraffic = lazy(() => import('./pages/EncryptedTraffic'));
+const ExfiltrationDetection = lazy(() => import('./pages/ExfiltrationDetection'));
 
 function RouteFallback() {
   return (
@@ -86,6 +88,8 @@ export default function App() {
       { path: '/unidirectional-defense/recon-detection', element: <ProtectedRoute><ReconDetection /></ProtectedRoute>, errorElement: <RouteError /> },
       { path: '/unidirectional-defense/botnet-detection', element: <ProtectedRoute><BotnetDetection /></ProtectedRoute>, errorElement: <RouteError /> },
       { path: '/unidirectional-defense/dns-detection', element: <ProtectedRoute><DnsDetection /></ProtectedRoute>, errorElement: <RouteError /> },
+      { path: '/unidirectional-defense/encrypted-traffic', element: <ProtectedRoute><EncryptedTraffic /></ProtectedRoute>, errorElement: <RouteError /> },
+      { path: '/unidirectional-defense/exfiltration-detection', element: <ProtectedRoute><ExfiltrationDetection /></ProtectedRoute>, errorElement: <RouteError /> },
       { path: '/voice-assistant', element: <ProtectedRoute><VoiceAssistant /></ProtectedRoute>, errorElement: <RouteError /> },
       { path: '/soc-activity-feed', element: <ProtectedRoute><SocActivityFeed /></ProtectedRoute>, errorElement: <RouteError /> },
       { path: '/integrity-monitor', element: <ProtectedRoute><IntegrityMonitor /></ProtectedRoute>, errorElement: <RouteError /> },

@@ -1,6 +1,6 @@
 import { motion } from 'framer-motion';
 import { Link, NavLink, useLocation, useNavigate } from 'react-router-dom';
-import { Shield, Radar, FlaskConical, Siren, Bot, LogOut, Mic, CircleCheckBig, TriangleAlert, CircleSlash2, RefreshCw, ArrowUpRight, Database, ShieldAlert, ScrollText, Biohazard, Globe2, Bell, Zap, Radio, ScanLine, Waypoints, FileUp, Activity } from 'lucide-react';
+import { Shield, Radar, FlaskConical, Siren, Bot, LogOut, Mic, CircleCheckBig, TriangleAlert, CircleSlash2, RefreshCw, ArrowUpRight, Database, ShieldAlert, ScrollText, Biohazard, Globe2, Bell, Zap, Radio, ScanLine, Waypoints, FileUp, Activity, UploadCloud } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { api } from '../lib/api';
 import { useState, useEffect, useRef } from 'react';
@@ -24,6 +24,8 @@ const navItems = [
   { to: '/unidirectional-defense/recon-detection', label: 'Recon Detection', icon: Radar },
   { to: '/unidirectional-defense/botnet-detection', label: 'Botnet Detection', icon: Bot },
   { to: '/unidirectional-defense/dns-detection', label: 'DGA & DNS Detection', icon: Globe2 },
+  { to: '/unidirectional-defense/encrypted-traffic', label: 'Encrypted Traffic', icon: Activity },
+  { to: '/unidirectional-defense/exfiltration-detection', label: 'Data Exfiltration', icon: UploadCloud },
   { to: '/phishing-detector', label: 'Phishing', icon: ShieldAlert },
   { to: '/log-analyzer', label: 'Log Analyzer', icon: ScrollText },
   { to: '/malware-analyzer', label: 'Malware', icon: Biohazard },

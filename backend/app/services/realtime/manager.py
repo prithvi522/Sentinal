@@ -304,13 +304,16 @@ class LiveCaptureManager:
             if destination_port == 53 or source_port == 53: protocol = "DNS"
             elif destination_port == 443 or source_port == 443: protocol = "TLS"
             from app.services.unidirectional import ingestion
+            from app.services.unidirectional.encrypted_protocols import PassiveEncryptedPacketParser
             dns_packet_metadata = ingestion._dns_packet_metadata(packet)
             dns_queries = ingestion._dns_query_questions(dns_packet_metadata)
             dns_query = dns_queries[0]["name"][:255] if dns_queries else None
             try:
                 timestamp = datetime.fromtimestamp(float(packet.time), timezone.utc).isoformat()
+                capture_timestamp_available = True
             except (AttributeError, TypeError, ValueError, OverflowError):
                 timestamp = datetime.now(timezone.utc).isoformat()
+                capture_timestamp_available = False
             return {"time": timestamp, "timestamp": timestamp, "source": network.src, "destination": network.dst,
                     "source_ip": network.src, "destination_ip": network.dst,
                     "source_port": source_port, "destination_port": destination_port,
@@ -319,7 +322,9 @@ class LiveCaptureManager:
                     "size": len(packet), "packet_size_bytes": len(packet),
                     "tcp_flags": str(getattr(transport, "flags", "")), "dns_query": dns_query,
                     "dns_queries": dns_queries, "dns_packet_metadata": dns_packet_metadata,
-                    "encrypted_dns_candidate": dns_packet_metadata.get("encrypted_candidate")}
+                    "encrypted_dns_candidate": dns_packet_metadata.get("encrypted_candidate"),
+                    "capture_timestamp_available": capture_timestamp_available,
+                    "_encrypted_transport_segment": PassiveEncryptedPacketParser.packet_segment(packet)}
         except Exception:
             return None
 
@@ -338,7 +343,13 @@ class LiveCaptureManager:
             flow["packets"] += 1; flow["bytes"] += packet["size"]; flow["last_seen"] = packet["time"]; flow["duration"] = round(now - flow["started"], 2)
             self.protocols[packet["protocol"]] += 1
             self.protocol_deviations[packet["protocol"]] = self.baseline.observe(f"packet_size:{packet['protocol']}", float(packet["size"]))
-            self.recent_packets.append(packet)
+            # The raw TCP/UDP payload segment is a transient handoff to the
+            # Feature 7 parser only. Never retain it in the live dashboard's
+            # recent-packet view.
+            self.recent_packets.append({
+                key: value for key, value in packet.items()
+                if key != "_encrypted_transport_segment"
+            })
             cutoff = now - 300
             self.flows = {flow_key: value for flow_key, value in self.flows.items() if value["started"] >= cutoff}
 

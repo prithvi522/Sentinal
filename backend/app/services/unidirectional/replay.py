@@ -18,6 +18,9 @@ from app.services.unidirectional.ddos_detection import ddos_detection_engine
 from app.services.unidirectional.recon_detection import recon_detection_engine
 from app.services.unidirectional.botnet_detection import botnet_detection_engine
 from app.services.unidirectional.dns_detection import dns_detection_engine
+from app.services.unidirectional.encrypted_traffic import encrypted_traffic_engine
+from app.services.unidirectional.exfiltration_detection import exfiltration_detection_engine
+from app.services.unidirectional.encrypted_protocols import PassiveEncryptedPacketParser
 from app.services.unidirectional.protected_networks import (
     classify_packet_direction,
     get_protected_network_configuration,
@@ -84,6 +87,10 @@ class PcapReplayManager:
         self._botnet_start_reason: str | None = None
         self._dns_started = False
         self._dns_start_reason: str | None = None
+        self._encrypted_started = False
+        self._encrypted_start_reason: str | None = None
+        self._exfiltration_started = False
+        self._exfiltration_start_reason: str | None = None
         self._file_size_bytes: int | None = None
         self._speed = 1.0
         self._started_at: str | None = None
@@ -117,6 +124,10 @@ class PcapReplayManager:
         botnet_source = botnet_status.get("sources", {}).get("PCAP_REPLAY", {})
         dns_status = dns_detection_engine.status()
         dns_source = dns_status.get("sources", {}).get("PCAP_REPLAY", {})
+        encrypted_status = encrypted_traffic_engine.status()
+        encrypted_source = encrypted_status.get("sources", {}).get("PCAP_REPLAY", {})
+        exfiltration_status = exfiltration_detection_engine.status()
+        exfiltration_source = exfiltration_status.get("sources", {}).get("PCAP_REPLAY", {})
         if recon_status.get("capture_id") != self._run_id:
             recon_status = {
                 "state": (
@@ -157,6 +168,16 @@ class PcapReplayManager:
                 "capture_id": self._run_id, "metrics": {}, "observation_windows": {},
             }
         dns_metrics = dns_source.get("metrics") or {}
+        if encrypted_source.get("capture_id") != self._run_id:
+            encrypted_source = {
+                "state": "WAITING_FOR_TRAFFIC" if self._run_id is None
+                else "UNCONFIGURED" if encrypted_status.get("configuration_state") == "UNCONFIGURED"
+                else "DISABLED" if encrypted_status.get("configuration_state") == "DISABLED"
+                else "UNAVAILABLE",
+                "reason": "; ".join(encrypted_status.get("configuration_errors", [])) or self._encrypted_start_reason,
+                "capture_id": self._run_id, "metrics": {}, "flows": [],
+            }
+        encrypted_metrics = encrypted_source.get("metrics") or {}
         botnet_elapsed = botnet_source.get("processing_duration_seconds") or 0.0
         alert_count = max(0, ddos_metrics["alerts_generated"] - self._ddos_metrics_start.get("alerts_generated", 0))
         alert_latency_total = max(0.0, ddos_metrics["alert_generation_latency_ms_total"] - self._ddos_metrics_start.get("alert_generation_latency_ms_total", 0.0))
@@ -254,6 +275,33 @@ class PcapReplayManager:
                     "worker_latency_ms_max": dns_metrics.get("worker_latency_ms_max"),
                     "queue_depth_peak": dns_metrics.get("queue_depth_peak", 0),
                 },
+                "encrypted_traffic": {
+                    "state": encrypted_source.get("state", "WAITING_FOR_TRAFFIC"),
+                    "reason": encrypted_source.get("reason"),
+                    "source_run_id": encrypted_source.get("source_run_id"),
+                    "capture_id": encrypted_source.get("capture_id"),
+                    "packets_processed": encrypted_metrics.get("packets_processed", 0),
+                    "tls_handshakes_processed": encrypted_metrics.get("tls_handshakes_processed", 0),
+                    "client_hellos": encrypted_metrics.get("client_hellos", 0),
+                    "server_hellos": encrypted_metrics.get("server_hellos", 0),
+                    "ja3_calculated": encrypted_metrics.get("ja3_calculated", 0),
+                    "ja3s_calculated": encrypted_metrics.get("ja3s_calculated", 0),
+                    "ja4_calculated": encrypted_metrics.get("ja4_calculated", 0),
+                    "quic_headers_parsed": encrypted_metrics.get("quic_headers_parsed", 0),
+                    "alerts_generated": encrypted_metrics.get("alerts_generated", 0),
+                    "queue_drops": encrypted_metrics.get("queue_drops", 0),
+                    "processing_errors": encrypted_metrics.get("processing_errors", 0),
+                },
+                "data_exfiltration_detection": {
+                    "state": exfiltration_source.get("state", "WAITING_FOR_TRAFFIC" if self._run_id is None else "UNAVAILABLE"),
+                    "reason": self._exfiltration_start_reason,
+                    "source_run_id": exfiltration_source.get("source_run_id"),
+                    "capture_id": exfiltration_source.get("capture_id"),
+                    "packets_processed": exfiltration_source.get("packets_processed", 0),
+                    "outbound_bytes": exfiltration_source.get("outbound_bytes"),
+                    "alerts_generated": exfiltration_source.get("metrics", {}).get("alerts_generated", 0),
+                    "queue_drops": exfiltration_source.get("metrics", {}).get("queue_drops", 0),
+                },
                 "average_alert_generation_latency_ms": round(alert_latency_total / alert_count, 6) if alert_count else None,
                 "cpu_time_seconds": round(cpu_seconds, 6) if self._started_monotonic else None,
                 "cpu_utilization_one_core_percent": round(cpu_seconds / elapsed * 100, 3) if elapsed > 0 else None,
@@ -312,6 +360,8 @@ class PcapReplayManager:
         self._botnet_start_reason = None
         self._dns_started = False
         self._dns_start_reason = None
+        self._encrypted_started = False
+        self._encrypted_start_reason = None
         self._file_path = file_path
         self._owns_file = owns_file
         self._file_name = file_name[:255]
@@ -353,6 +403,12 @@ class PcapReplayManager:
         dns_result = await dns_detection_engine.start_source("PCAP_REPLAY", self._run_id, self._run_id)
         self._dns_started = bool(dns_result.get("started"))
         self._dns_start_reason = dns_result.get("reason")
+        encrypted_result = await encrypted_traffic_engine.start_source("PCAP_REPLAY", source_run_id=self._run_id, capture_id=self._run_id)
+        self._encrypted_started = bool(encrypted_result.get("started"))
+        self._encrypted_start_reason = encrypted_result.get("reason")
+        exfiltration_result = await exfiltration_detection_engine.start_source("PCAP_REPLAY", source_run_id=self._run_id, capture_id=self._run_id)
+        self._exfiltration_started = bool(exfiltration_result.get("started"))
+        self._exfiltration_start_reason = exfiltration_result.get("reason")
         self._resource_task = asyncio.create_task(self._sample_resources())
         self.task = asyncio.create_task(self._run())
         return self.overview()
@@ -566,6 +622,18 @@ class PcapReplayManager:
                     "PCAP_REPLAY",
                     capture_id=self._run_id,
                 )
+                encrypted_segment = PassiveEncryptedPacketParser.packet_segment(packet)
+                # Submit every observed capture packet so Feature 7 packet-count
+                # publication intervals and source throughput use the same basis
+                # as live and historical processing. The parser inspects bytes
+                # only for supported encrypted transport candidates.
+                await encrypted_traffic_engine.submit_packet(
+                    {**feature_packet, "_encrypted_transport_segment": encrypted_segment},
+                    "PCAP_REPLAY", capture_id=self._run_id,
+                )
+                await exfiltration_detection_engine.submit_packet(
+                    feature_packet, "PCAP_REPLAY", capture_id=self._run_id, feature_record=feature_record,
+                )
                 latency_ms = parse_latency_ms + (time.perf_counter() - feature_started) * 1000
                 self._processing_latency_sum_ms += latency_ms
                 self._processing_latency_max_ms = max(self._processing_latency_max_ms, latency_ms)
@@ -636,6 +704,12 @@ class PcapReplayManager:
             if self._dns_started:
                 await dns_detection_engine.stop_source("PCAP_REPLAY")
                 self._dns_started = False
+            if self._encrypted_started:
+                await encrypted_traffic_engine.stop_source("PCAP_REPLAY")
+                self._encrypted_started = False
+            if self._exfiltration_started:
+                await exfiltration_detection_engine.stop_source("PCAP_REPLAY", cancelled=self._state != "COMPLETED")
+                self._exfiltration_started = False
             if self._owns_file and self._file_path is not None:
                 self._file_path.unlink(missing_ok=True)
             await self.engine.ws.broadcast_json({

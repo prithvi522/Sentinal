@@ -16,6 +16,8 @@ from app.services.unidirectional.ddos_detection import ddos_detection_engine
 from app.services.unidirectional.recon_detection import recon_detection_engine
 from app.services.unidirectional.botnet_detection import botnet_detection_engine
 from app.services.unidirectional.dns_detection import dns_detection_engine
+from app.services.unidirectional.encrypted_traffic import encrypted_traffic_engine
+from app.services.unidirectional.exfiltration_detection import exfiltration_detection_engine
 
 
 router = APIRouter()
@@ -91,6 +93,8 @@ async def live_start(payload: LiveFeedRequest, _: User = Depends(get_current_use
     recon_start = await recon_detection_engine.start_source("LIVE_SENSOR")
     botnet_start = await botnet_detection_engine.start_source("LIVE_SENSOR")
     dns_start = await dns_detection_engine.start_source("LIVE_SENSOR")
+    encrypted_start = await encrypted_traffic_engine.start_source("LIVE_SENSOR")
+    exfiltration_start = await exfiltration_detection_engine.start_source("LIVE_SENSOR")
     await traffic_engine.start_workers("live_sensor")
     result = await live_capture.start(payload.interface)
     if result.get("status") not in {"STARTING", "WAITING_FOR_TRAFFIC", "RECEIVING", "LIVE"}:
@@ -103,6 +107,10 @@ async def live_start(payload: LiveFeedRequest, _: User = Depends(get_current_use
             await botnet_detection_engine.stop_source("LIVE_SENSOR")
         if dns_start.get("started"):
             await dns_detection_engine.stop_source("LIVE_SENSOR")
+        if encrypted_start.get("started"):
+            await encrypted_traffic_engine.stop_source("LIVE_SENSOR")
+        if exfiltration_start.get("started"):
+            await exfiltration_detection_engine.stop_source("LIVE_SENSOR", cancelled=True)
     result["reconnaissance"] = {
         "started": recon_start.get("started", False),
         "reason": recon_start.get("reason"),
@@ -118,6 +126,10 @@ async def live_start(payload: LiveFeedRequest, _: User = Depends(get_current_use
         "reason": dns_start.get("reason"),
         "status": dns_detection_engine.status(),
     }
+    result["encrypted_traffic"] = {"started": encrypted_start.get("started", False), "reason": encrypted_start.get("reason")}
+    result["data_exfiltration_detection"] = {
+        "started": exfiltration_start.get("started", False), "reason": exfiltration_start.get("reason"),
+    }
     return result
 
 @router.post("/live/stop")
@@ -128,6 +140,8 @@ async def live_stop(_: User = Depends(get_current_user)):
     await recon_detection_engine.stop_source("LIVE_SENSOR")
     await botnet_detection_engine.stop_source("LIVE_SENSOR")
     await dns_detection_engine.stop_source("LIVE_SENSOR")
+    await encrypted_traffic_engine.stop_source("LIVE_SENSOR")
+    await exfiltration_detection_engine.stop_source("LIVE_SENSOR")
     return result
 
 @router.post("/analyze-flow")

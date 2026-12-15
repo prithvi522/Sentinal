@@ -16,6 +16,7 @@ from app.core.config import settings
 from app.db.session import SessionLocal
 from app.models.traffic_capture import TrafficCapture
 from app.services.unidirectional.features import FEATURE_SCHEMA_VERSION, StreamingFeatureExtractor
+from app.services.unidirectional.encrypted_protocols import PassiveEncryptedPacketParser
 from app.services.unidirectional.protected_networks import (
     ProtectedNetworkConfiguration,
     classify_packet_direction,
@@ -367,6 +368,7 @@ def _process_capture(capture_id: str, upload_path: Path, cancel_event: threading
     last_processed_bytes = 0
     stream_ended = False
     feature_extractor: StreamingFeatureExtractor | None = None
+    encrypted_parser = PassiveEncryptedPacketParser()
     protected_network_configuration = get_protected_network_configuration()
 
     try:
@@ -440,6 +442,15 @@ def _process_capture(capture_id: str, upload_path: Path, cancel_event: threading
                         directional_key = "|".join((source_ip, destination_ip, str(source_port), str(destination_port), protocol))
                         flow_id = hashlib.sha256(f"{capture_id}|{directional_key}".encode("utf-8")).hexdigest()
 
+                    transport_protocol = "TCP" if TCP is not None and packet.haslayer(TCP) else "UDP" if UDP is not None and packet.haslayer(UDP) else None
+                    encrypted_transport_metadata = encrypted_parser.inspect({
+                        "timestamp": timestamp, "source_ip": source_ip, "destination_ip": destination_ip,
+                        "source_port": source_port, "destination_port": destination_port,
+                        "transport_protocol": transport_protocol, "protocol": protocol,
+                        "packet_size_bytes": captured_size, "flow_id": flow_id,
+                        "_encrypted_transport_segment": encrypted_parser.packet_segment(packet),
+                    })
+
                     if feature_extractor is not None:
                         feature_extractor.consume({
                             "flow_id": flow_id,
@@ -494,6 +505,8 @@ def _process_capture(capture_id: str, upload_path: Path, cancel_event: threading
                             record["transport_protocol"] = dns_packet_metadata.get("transport_protocol")
                             if dns_queries:
                                 record["dns_queries"] = dns_queries
+                        if encrypted_transport_metadata.get("classification") in {"TLS", "TLS_CANDIDATE", "QUIC", "QUIC_CANDIDATE"}:
+                            record["encrypted_transport_metadata"] = encrypted_transport_metadata
                         offsets_output.write(struct.pack("<Q", packet_output.tell()))
                         packet_output.write(json.dumps(record, separators=(",", ":")).encode("utf-8") + b"\n")
                         metadata_count += 1
