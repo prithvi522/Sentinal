@@ -38,10 +38,11 @@ def extract_flows(path: str | Path, idle_timeout: float = 120.0) -> list[dict[st
     completed.extend(active.values())
     output = []
     for flow in completed:
-        duration = max(flow.pop("last_seen") - flow.pop("first_seen"), .001); iats = flow.pop("iat_values")
+        duration = max(flow.pop("last_seen") - flow.pop("first_seen"), 0.0); iats = flow.pop("iat_values")
         flow["duration_seconds"] = duration
         flow["iat_mean"] = sum(iats) / len(iats) if iats else 0.0
         flow["iat_std"] = (sum((item - flow["iat_mean"]) ** 2 for item in iats) / len(iats)) ** .5 if iats else 0.0
-        flow["syn_rate"] = flow.pop("syn_count") / duration
+        syn_count = flow.pop("syn_count")
+        flow["syn_rate"] = syn_count / duration if duration > 0 else None
         output.append(flow)
     return output

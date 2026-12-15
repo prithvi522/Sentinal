@@ -61,7 +61,7 @@ export default function UnidirectionalTraffic() {
     form.append('file', file);
     try {
       const { data: result } = await api.post('/unidirectional/analyze-pcap', form);
-      setError(`${result.flows_analyzed} metadata-only flows analyzed; ${result.alerts_generated} alerts generated.`);
+      setError(`${result.packets_processed ?? 0} packets replayed; ${result.flows_analyzed ?? 0} flow records processed; ${result.alerts_generated ?? 0} aggregated SIH incidents generated.`);
       await load();
     } catch (err) {
       setError(err?.response?.data?.detail || 'PCAP analysis failed.');
@@ -247,9 +247,9 @@ export default function UnidirectionalTraffic() {
               {pcapReplay?.running && <button onClick={() => controlPcapReplay('cancel')} className="rounded border border-danger/40 px-3 py-2 text-sm text-danger">Cancel</button>}
             </div>
           </div>
-          <p className="mt-3 text-xs text-lime">State: {pcapReplay?.state || 'STOPPED'} · Packets: {pcapReplay?.metrics?.packets_processed ?? 0} · Feature windows: {pcapReplay?.metrics?.feature_windows_completed ?? 0} · Alerts: {pcapReplay?.metrics?.alerts_generated ?? 0}</p>
+          <p className="mt-3 text-xs text-lime">State: {pcapReplay?.state || 'STOPPED'} | Packets: {pcapReplay?.metrics?.packets_processed ?? 0} | Feature windows: {pcapReplay?.metrics?.feature_windows_completed ?? 0} | Aggregated SIH DDoS incidents: {pcapReplay?.metrics?.alerts_generated ?? 0} | DDoS incident updates: {pcapReplay?.metrics?.alerts_updated ?? 0} | Recon incidents: {pcapReplay?.metrics?.reconnaissance?.alerts_generated ?? 0}</p>
           {pcapReplay?.error && <p role="status" className="mt-2 text-sm text-warning">{pcapReplay.error}</p>}
-          {pcapReplay?.metrics && <p className="mt-1 text-xs text-white/55">Measured: {pcapReplay.metrics.packets_per_second ?? '—'} packets/s · {pcapReplay.metrics.megabits_per_second ?? '—'} Mbps · avg packet processing {pcapReplay.metrics.average_packet_processing_latency_ms ?? '—'} ms · peak sampled process working set {pcapReplay.metrics.process_working_set_peak_sampled_bytes ?? '—'} bytes · queue peak {pcapReplay.metrics.queue_depth_peak_sampled ?? 0} · dropped records {pcapReplay.metrics.queue_drops_total ?? 0}</p>}
+          {pcapReplay?.metrics && <p className="mt-1 text-xs text-white/55">Replay processing throughput: {pcapReplay.metrics.processing_packets_per_second ?? pcapReplay.metrics.packets_per_second ?? 'Unavailable'} packets/s | {pcapReplay.metrics.megabits_per_second ?? 'Unavailable'} Mbps (backend wall-clock processing, not capture-time traffic rate) | capture timestamp span {pcapReplay.metrics.capture_timestamp_span_seconds ?? 'Unavailable'}s | avg packet processing {pcapReplay.metrics.average_packet_processing_latency_ms ?? 'Unavailable'} ms | peak sampled process working set {pcapReplay.metrics.process_working_set_peak_sampled_bytes ?? 'Unavailable'} bytes | queue peak {pcapReplay.metrics.queue_depth_peak_sampled ?? 'Unavailable'} | dropped records {pcapReplay.metrics.queue_drops_total ?? 'Unavailable'}</p>}
           {pcapReplay?.file_sha256 && <p className="mt-1 break-all text-[10px] text-white/40">Dataset SHA-256: {pcapReplay.file_sha256}</p>}
           <div className="mt-3 grid gap-3 md:grid-cols-2">
             <div className="rounded border border-white/10 bg-black/20 p-3">
@@ -322,7 +322,8 @@ export default function UnidirectionalTraffic() {
               <div key={alert.alert_id} className="rounded-xl border border-white/10 bg-black/25 p-3">
                 <div className="flex flex-wrap justify-between gap-2">
                   <p className="text-white font-medium">{alert.threat_class}</p>
-                  <span className={`rounded-full border px-2 py-0.5 text-xs ${tone[alert.severity] || 'text-white/70 border-white/20'}`}>{alert.severity} · {Math.round(alert.confidence * 100)}%</span>
+                  <span className={`rounded-full border px-2 py-0.5 text-xs ${tone[alert.severity] || 'text-white/70 border-white/20'}`}>{alert.severity}</span>
+                  <span className="text-[10px] text-white/50">Heuristic evidence score {Math.round(alert.confidence * 1000) / 10}% | not a calibrated probability</span>
                   <span className={`rounded border px-2 py-0.5 text-[10px] ${alert.source_kind === 'sih_replay' ? 'border-lime/30 text-lime' : 'border-cyan/30 text-cyan'}`}>{alert.source_kind === 'sih_replay' ? 'PCAP REPLAY · OFFLINE' : alert.source_kind === 'live_passive_feed' ? 'LIVE SENSOR' : 'SIH26145 DETECTION'}</span>
                 </div>
                 <p className="text-white/55 text-sm mt-1">Time: {alert.timestamp || 'Unavailable'} · Flow ID: {alert.flow_id || 'Unavailable'}</p>

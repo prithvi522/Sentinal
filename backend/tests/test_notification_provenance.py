@@ -130,7 +130,7 @@ def test_simulated_sih_detection_uses_only_demo_state(monkeypatch):
     assert "unidirectional_alert" not in channels
 
 
-def test_observed_sih_detection_has_evidence_and_uses_real_path(monkeypatch):
+def test_flow_level_syn_heuristic_does_not_create_real_sih_alert(monkeypatch):
     engine = PassiveTrafficEngine()
     broadcasts = []
     persisted_alerts = []
@@ -150,16 +150,12 @@ def test_observed_sih_detection_has_evidence_and_uses_real_path(monkeypatch):
 
     assert result["flow"]["origin"] == "sih26145"
     assert result["flow"]["simulated"] is False
-    assert alert["origin"] == "sih26145"
-    assert alert["simulated"] is False
-    assert alert["timestamp"] and alert["flow_id"] and alert["threat_class"]
-    assert alert["confidence"] > 0 and alert["severity"]
-    assert alert["supporting_features"]
-    assert alert["evidence"]["signals"]
-    assert persisted_alerts == [alert]
+    assert alert is None
+    assert persisted_alerts == []
     assert len(persisted_flows) == 1
-    assert engine.flow_count == engine.alert_count == 1
-    assert any(message.get("channel") == "unidirectional_alert" for message in broadcasts)
+    assert engine.flow_count == 1
+    assert engine.alert_count == 0
+    assert not any(message.get("channel") == "unidirectional_alert" for message in broadcasts)
     assert not any(message.get("channel") == "unidirectional_demo_alert" for message in broadcasts)
 
 

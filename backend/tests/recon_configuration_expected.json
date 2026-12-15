@@ -1,0 +1,39 @@
+{
+  "observation_windows_seconds": [1, 5, 10],
+  "alert_cooldown_seconds": 30,
+  "deduplication_scope": "source_destination_category",
+  "metrics_publish_interval_packets": 250,
+  "tcp_port_scan": {
+    "enabled": true,
+    "minimum_packets": 5,
+    "minimum_unique_destination_ports": 4,
+    "severity": "HIGH"
+  },
+  "horizontal_scan": {
+    "enabled": false,
+    "minimum_packets": 6,
+    "minimum_unique_destination_hosts": 8,
+    "minimum_dominant_destination_port_share": 0.75,
+    "severity": "MEDIUM"
+  },
+  "vertical_scan": {
+    "enabled": true,
+    "minimum_packets": 7,
+    "minimum_unique_destination_ports": 5,
+    "severity": "HIGH"
+  },
+  "udp_scan": {
+    "enabled": true,
+    "minimum_packets": 8,
+    "minimum_unique_destination_ports": 6,
+    "minimum_port_entropy_bits": 2.5,
+    "severity": "MEDIUM"
+  },
+  "host_discovery": {
+    "enabled": true,
+    "minimum_packets": 9,
+    "minimum_unique_destination_hosts": 10,
+    "protocols": ["ICMP"],
+    "severity": "LOW"
+  }
+}

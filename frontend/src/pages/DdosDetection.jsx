@@ -76,6 +76,8 @@ function Evidence({ alert }) {
       </div>)}
       {items.length === 0 && <p className="text-xs text-white/45">No evidence measurements were retained for this alert.</p>}
       <p className="text-[10px] text-white/40">{alert?.evidence?.confidence_interpretation || 'Confidence is not available.'}</p>
+      {!!alert?.flow_ids?.length && <details className="text-[10px] text-white/40"><summary className="cursor-pointer">{alert.flow_ids.length} contributing directional flows</summary><p className="mt-1 break-all">{alert.flow_ids.join(', ')}</p></details>}
+      {!!alert?.evidence?.supporting_features?.length && <details className="text-[10px] text-white/40"><summary className="cursor-pointer">Aggregated observed measurements</summary><pre className="mt-1 max-h-64 overflow-auto whitespace-pre-wrap break-all">{JSON.stringify(alert.evidence.supporting_features, null, 2)}</pre></details>}
       {!!alert?.evidence?.feature_references?.length && <p className="break-all text-[10px] text-white/40">Feature references: {alert.evidence.feature_references.join(', ')}</p>}
     </div>
   </details>;
@@ -273,7 +275,7 @@ export default function DdosDetection() {
           </div>
         </div>
         {destinationMetrics ? <div className="grid grid-cols-2 gap-2 md:grid-cols-4 xl:grid-cols-6">
-          <Metric label="Observed packet rate" value={`${formatNumber(destinationMetrics.packets_per_second)} pps`} detail={`${formatNumber(destinationMetrics.packet_count, 0)} packets over ${formatNumber(destinationMetrics.observed_span_seconds, 4)}s`} />
+          <Metric label="Capture-time packet rate" value={`${formatNumber(destinationMetrics.packets_per_second)} pps`} detail={`${formatNumber(destinationMetrics.packet_count, 0)} packets over ${formatNumber(destinationMetrics.observed_span_seconds, 4)}s`} />
           <Metric label="Observed byte rate" value={`${formatBytes(destinationMetrics.bytes_per_second)}/s`} detail={`${formatBytes(destinationMetrics.byte_count)} observed`} />
           <Metric label="TCP SYN" value={`${formatNumber(destinationMetrics.syn_packet_count, 0)} packets`} detail={`${formatNumber(destinationMetrics.syn_only_packet_count, 0)} SYN without ACK/FIN/RST/PSH/URG`} />
           <Metric label="UDP" value={`${formatNumber(destinationMetrics.udp_packets_per_second)} pps`} detail={`${formatBytes(destinationMetrics.udp_bytes_per_second)}/s`} />
@@ -349,8 +351,8 @@ export default function DdosDetection() {
         <div className="flex flex-wrap items-center justify-between gap-2"><div className="flex items-center gap-2"><AlertTriangle size={17} className="text-warning" /><h2 className="font-display text-xl text-white">Real SIH DDoS detection history</h2></div><span className="text-[10px] uppercase tracking-wider text-white/40">DEMO / SIMULATED events excluded</span></div>
         {history.length ? <div className="space-y-3">{history.map((alert) => <article key={alert.alert_id} className="rounded-lg border border-cyan/15 bg-black/20 p-3">
           <div className="flex flex-wrap items-center justify-between gap-2"><div><p className="font-semibold text-cyan">{alert.detection_category} · {alert.severity}</p><p className="mt-1 break-all font-mono text-[10px] text-white/40">{alert.alert_id} · flow {alert.flow_id}</p></div><span className="rounded border border-cyan/20 px-2 py-1 text-[10px] text-cyan">{alert.source_type} · {formatNumber(alert.confidence_score * 100, 1)}% evidence strength</span></div>
-          <div className="mt-2 grid gap-1 text-xs text-white/55 sm:grid-cols-3"><span>Observed {formatTime(alert.timestamp)}</span><span>Capture {alert.capture_id || 'Unavailable'}</span><span>Destination {alert.destination_ip}</span></div>
-          <p className="mt-2 text-xs text-white/60">{alert.explanation}</p><Evidence alert={alert} />
+          <div className="mt-2 grid gap-1 text-xs text-white/55 sm:grid-cols-3"><span>Observed {formatTime(alert.first_observation || alert.timestamp)} to {formatTime(alert.last_observation || alert.timestamp)}</span><span>Capture {alert.capture_id || 'Unavailable'}</span><span>Destination {alert.destination_ip} | {formatNumber(alert.contributing_packet_count, 0)} packets</span></div>
+          <p className="mt-2 text-xs text-white/60">{alert.explanation}</p>{alert.severity_interpretation && <p className="mt-1 text-[10px] text-white/40">{alert.severity_interpretation}</p>}<Evidence alert={alert} />
         </article>)}</div> : <div className="rounded border border-dashed border-white/15 p-6 text-center text-sm text-white/50">No actual SIH DDoS alerts have been retained.</div>}
       </section>
       <p className="px-1 text-[10px] text-white/35">The engine observes metadata only. Source entropy and traffic concentration describe observed distributions; neither alone proves malicious activity. Software-level passive processing does not prove physical one-way isolation.</p>

@@ -313,6 +313,7 @@ class LiveCaptureManager:
             return {"time": timestamp, "timestamp": timestamp, "source": network.src, "destination": network.dst,
                     "source_ip": network.src, "destination_ip": network.dst,
                     "source_port": source_port, "destination_port": destination_port,
+                    "flow_id": "-".join(map(str, (network.src, network.dst, source_port, destination_port, protocol))),
                     "protocol": protocol, "transport_protocol": transport_protocol,
                     "size": len(packet), "packet_size_bytes": len(packet),
                     "tcp_flags": str(getattr(transport, "flags", "")), "dns_query": dns_query}

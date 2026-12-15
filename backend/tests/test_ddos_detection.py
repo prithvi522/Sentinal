@@ -12,6 +12,7 @@ from sqlalchemy.orm import sessionmaker
 
 from app.api.deps import get_current_user
 from app.api.v1.endpoints import ddos_detection as ddos_endpoint
+from app.api.v1.endpoints import unidirectional as unidirectional_endpoint
 from app.core.config import settings
 from app.db.session import Base
 from app.models.ddos_detection import DdosDetectionAlert
@@ -23,6 +24,8 @@ from app.schemas.ddos_detection import DdosConfigurationPayload
 from app.services.unidirectional import ddos_detection as ddos_module
 from app.services.unidirectional import protected_networks
 from app.services.unidirectional.engine import PassiveTrafficEngine
+from app.services.unidirectional.pcap import extract_flows
+from app.services.unidirectional.replay import PcapReplayManager
 from app.services.unidirectional.replay import PcapReplayManager
 
 
@@ -169,7 +172,7 @@ def test_volumetric_detection_is_evidence_backed_and_persisted(database, protect
 
     asyncio.run(run())
     alerts = engine.history(limit=10)
-    assert len(alerts) == 1
+    assert len(alerts) == 4
     alert = alerts[0]
     assert alert["threat_class"] == "DDOS"
     assert alert["detection_category"] == "VOLUMETRIC_SURGE"
@@ -186,11 +189,12 @@ def test_volumetric_detection_is_evidence_backed_and_persisted(database, protect
 
     db = database()
     try:
-        assert db.query(DdosDetectionAlert).count() == 1
-        assert db.query(UnidirectionalAlert).count() == 1
-        row = db.query(ThreatEvent).one()
-        assert row.event_metadata["source_type"] == "PCAP_REPLAY"
-        assert row.event_metadata["simulated"] is False
+        assert db.query(DdosDetectionAlert).count() == 4
+        assert db.query(UnidirectionalAlert).count() == 4
+        rows = db.query(ThreatEvent).all()
+        assert len(rows) == 4
+        assert all(row.event_metadata["source_type"] == "PCAP_REPLAY" for row in rows)
+        assert all(row.event_metadata["simulated"] is False for row in rows)
     finally:
         db.close()
 
@@ -429,7 +433,7 @@ def test_udp_reflection_is_only_an_indicator_with_configured_ports(database, pro
     asyncio.run(run())
     asyncio.run(run_configured_ports())
     alerts = engine.history(limit=10, capture_id="reflector-run-2")
-    assert len(alerts) == 1
+    assert len(alerts) == 4
     assert alerts[0]["detection_category"] == "UDP_REFLECTION_AMPLIFICATION_INDICATOR"
     assert "not confirmed" in alerts[0]["explanation"].lower()
     assert not engine.history(limit=10, capture_id="reflector-run")
@@ -529,7 +533,8 @@ def test_historical_capture_api_uses_retained_feature1_metadata(database, protec
     assert result["capture_id"] == "retained-capture-1"
     assert result["packets_processed"] == 3
     assert result["metadata_complete"] is True
-    assert result["alerts_generated"] == 2
+    assert result["alerts_generated"] == 8
+    assert result["alert_count_total"] == 8
     assert result["alerts"][0]["capture_id"] == "retained-capture-1"
     assert result["alerts"][0]["evidence"]["feature_references"]
     assert client.get("/api/v1/unidirectional/ddos/history").json()["items"][0]["source_type"] == "HISTORICAL_CAPTURE"
@@ -587,4 +592,176 @@ def test_incremental_pcap_replay_emits_ddos_alert_before_completed_state(tmp_pat
     assert result["metrics"]["packets_processed"] == len(packets)
     assert detector.history(limit=10)[0]["source_type"] == "PCAP_REPLAY"
     assert detector.history(limit=10)[0]["capture_id"] == result["replay_id"]
+
+
+def test_single_packet_pcap_flow_has_no_invented_flow_or_syn_rate(tmp_path):
+    capture_path = tmp_path / "single-syn.pcap"
+    packet = Ether(src="02:00:00:00:00:01", dst="00:11:22:33:44:55") / IP(src="198.51.100.10", dst="10.0.0.8") / TCP(sport=41000, dport=80, flags="S")
+    packet.time = 1_700_000_000
+    wrpcap(str(capture_path), [packet])
+
+    flow = extract_flows(capture_path)[0]
+    assert flow["packet_count"] == 1
+    assert flow["duration_seconds"] == 0
+    assert flow["syn_rate"] is None
+
+    engine = PassiveTrafficEngine()
+    engine.persist = lambda _alert: None
+    engine.persist_flow = lambda _flow: None
+    result = asyncio.run(engine.analyse(flow, source="sih_replay"))
+    assert result["flow"]["packets_per_second"] is None
+    assert result["flow"]["syn_rate"] is None
+    assert result["alert"] is None
+
+
+def test_one_hundred_syn_pcap_generates_destination_window_incidents(database, protected_cidrs, tmp_path, monkeypatch):
+    from app.services.unidirectional import ingestion, replay as replay_module
+
+    monkeypatch.setattr(settings, "protected_network_cidrs", "198.51.100.10/32")
+    protected_networks._parse_cidr_list.cache_clear()
+    capture_path = tmp_path / "one-destination-100-syn.pcap"
+    packets = []
+    capture_start = 1_700_000_000.0
+    for index in range(100):
+        source = f"203.0.113.{index % 50 + 1}"
+        packet = Ether(src="02:00:00:00:00:01", dst="00:11:22:33:44:55") / IP(src=source, dst="198.51.100.10") / TCP(
+            sport=41000 + index, dport=80, flags="S",
+        )
+        packet.time = capture_start + index * 0.02
+        packets.append(packet)
+    wrpcap(str(capture_path), packets)
+
+    detector = ddos_module.DdosDetectionEngine(queue_capacity=256)
+    detector.persist_configuration(_config(
+        deduplication_scope="destination_category",
+        syn_flood={
+            "enabled": True, "minimum_packets": 2,
+            "minimum_syn_packets_per_second": 20, "minimum_syn_ratio": 0.8,
+            "severity": "MEDIUM",
+        },
+    ), updated_by="admin@test.invalid")
+    detector.set_broadcaster(lambda _message: asyncio.sleep(0))
+    monkeypatch.setattr(ddos_module, "ddos_detection_engine", detector)
+    monkeypatch.setattr(replay_module, "ddos_detection_engine", detector)
+    monkeypatch.setattr(unidirectional_endpoint, "ddos_detection_engine", detector)
+
+    traffic_engine = PassiveTrafficEngine()
+    traffic_engine.persist = lambda _alert: None
+    traffic_engine.persist_flow = lambda _flow: None
+    traffic_engine.ws.broadcast_json = lambda _message: asyncio.sleep(0)
+    replay_manager = PcapReplayManager(traffic_engine)
+    monkeypatch.setattr(unidirectional_endpoint, "traffic_engine", traffic_engine)
+    monkeypatch.setattr(unidirectional_endpoint, "pcap_replay", replay_manager)
+    monkeypatch.setattr(ingestion, "CAPTURE_STORAGE_DIR", tmp_path / "temporary-captures")
+
+    app = FastAPI()
+    app.include_router(unidirectional_endpoint.router, prefix="/api/v1/unidirectional")
+    admin = User(id=10, email="admin@test.invalid", full_name="Admin", password_hash="unused", role="admin", is_active=True)
+    app.dependency_overrides[get_current_user] = lambda: admin
+
+    capture_bytes = capture_path.read_bytes()
+    with TestClient(app) as client:
+        response = client.post(
+            "/api/v1/unidirectional/analyze-pcap",
+            files={"file": (capture_path.name, capture_bytes, "application/vnd.tcpdump.pcap")},
+        )
+        first_metrics = replay_manager.overview()["metrics"]
+        repeated_response = client.post(
+            "/api/v1/unidirectional/analyze-pcap",
+            files={"file": (capture_path.name, capture_bytes, "application/vnd.tcpdump.pcap")},
+        )
+    assert response.status_code == 200, response.text
+    result = response.json()
+    assert result["packets_processed"] == 100
+    assert result["flows_analyzed"] == 100
+    assert result["alerts_generated"] == 4  # one SYN incident for each configured time window
+    assert result["capture_timestamp_span_seconds"] == pytest.approx(1.98)
+    assert result["processing_packets_per_second"] == pytest.approx(
+        100 / first_metrics["measurement_duration_seconds"], abs=1e-3,
+    )
+    assert repeated_response.status_code == 200, repeated_response.text
+    repeated_result = repeated_response.json()
+    assert repeated_result["alerts_generated"] == 4
+    assert repeated_result["capture_id"] != result["capture_id"]
+    assert "wall-clock" in replay_manager.overview()["metrics"]["packets_per_second_semantics"]
+    assert traffic_engine.source_metrics["pcap_replay"]["alerts_generated"] == 0
+    assert traffic_engine.mode == "STOPPED"  # no normal demo was started for verification
+
+    status = detector.status()
+    window = status["latest_observations"]["PCAP_REPLAY"]["windows"]["5s"]["destination"]
+    assert window["packet_count"] == 100
+    assert window["syn_packet_count"] == 100
+    assert window["syn_only_packet_count"] == 100
+    assert window["unique_source_ip_count"] == 50
+    assert window["unique_flow_count"] == 100
+    assert window["packets_per_second"] == pytest.approx(100 / 1.98)
+    assert window["syn_packets_per_second"] == pytest.approx(100 / 1.98)
+    assert window["source_ip_entropy_bits"] == pytest.approx(5.643856, abs=1e-5)
+    assert window["destination_packet_share"] == pytest.approx(1.0)
+    assert window["tcp_flag_distribution"] == {"S": 100}
+    assert set(window["source_ip_distribution"].values()) == {2}
+    one_second_window = status["latest_observations"]["PCAP_REPLAY"]["windows"]["1s"]["destination"]
+    assert one_second_window["packet_count"] == 51
+    assert one_second_window["observed_span_seconds"] == pytest.approx(1.0)
+    assert one_second_window["packets_per_second"] == pytest.approx(51)
+    assert window["rate_calculation"].startswith("observed packet count divided")
+
+    alerts = detector.history(limit=10, source_type="PCAP_REPLAY", capture_id=result["capture_id"])
+    assert len(alerts) == 4
+    for alert in alerts:
+        assert alert["detection_category"] == "SYN_FLOOD_INDICATOR"
+        assert alert["capture_id"] == result["capture_id"]
+        assert len(alert["flow_ids"]) == 100
+        assert len(alert["directional_flow_references"]) == 100
+        assert all(reference["packet_count"] == 1 for reference in alert["directional_flow_references"])
+        assert alert["contributing_packet_count"] == 100
+        assert alert["evidence"]["confidence_interpretation"].endswith("not a calibrated probability.")
+
+
+def test_legacy_heuristic_score_explanation_matches_formula():
+    engine = PassiveTrafficEngine()
+    alert = engine.fuse({"timestamp": "2026-12-15T00:00:00+00:00", "flow_id": "flow-1",
+                         "source_ip": "198.51.100.1", "destination_ip": "10.0.0.8", "protocol": "TCP"},
+                        [{"class": "SYN_FLOOD", "score": 1000 / 1500,
+                          "method": "ddos_heuristic", "evidence": {"packets_per_second": 1000}}])
+    assert alert["confidence"] == pytest.approx(0.813)
+    assert alert["risk_score"] == 67
+    assert alert["severity"] == "MEDIUM"
+    assert "not a statistical probability" in alert["confidence_interpretation"]
+
+
+def test_destination_incident_updates_within_cooldown_and_repeats_after_quiet_period(database, protected_cidrs):
+    engine = ddos_module.DdosDetectionEngine(queue_capacity=16)
+    engine.persist_configuration(_config(
+        observation_windows_seconds=[1],
+        alert_cooldown_seconds=2,
+        deduplication_scope="destination_category",
+        syn_flood={
+            "enabled": True, "minimum_packets": 2,
+            "minimum_syn_packets_per_second": 10, "minimum_syn_ratio": 0.8,
+            "severity": "HIGH",
+        },
+    ), updated_by="admin@test.invalid")
+
+    async def run():
+        await engine.start_source("PCAP_REPLAY", "repeat-run")
+        for index, timestamp in enumerate((1_700_000_000, 1_700_000_000.05, 1_700_000_000.1,
+                                           1_700_000_005, 1_700_000_005.05)):
+            packet = _packet(index, source=f"198.51.100.{index + 1}")
+            packet["timestamp"] = timestamp
+            await engine.submit_packet(packet, "PCAP_REPLAY", capture_id="repeat-run")
+        await engine.stop_source("PCAP_REPLAY")
+
+    asyncio.run(run())
+    alerts = engine.history(limit=10, source_type="PCAP_REPLAY", capture_id="repeat-run")
+    assert len(alerts) == 2
+    assert sorted(len(alert["flow_ids"]) for alert in alerts) == [2, 3]
+    assert engine.status()["source_metrics"]["PCAP_REPLAY"]["alerts_generated"] == 2
+    assert engine.status()["source_metrics"]["PCAP_REPLAY"]["alerts_updated"] == 1
+    db = database()
+    try:
+        assert db.query(DdosDetectionAlert).count() == 2
+        assert db.query(ThreatEvent).count() == 2
+    finally:
+        db.close()
 

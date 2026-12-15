@@ -15,6 +15,7 @@ from app.services.unidirectional import ingestion
 from app.services.unidirectional.engine import traffic_engine
 from app.services.unidirectional.features import StreamingFeatureExtractor
 from app.services.unidirectional.ddos_detection import ddos_detection_engine
+from app.services.unidirectional.recon_detection import recon_detection_engine
 from app.services.unidirectional.protected_networks import (
     classify_packet_direction,
     get_protected_network_configuration,
@@ -74,6 +75,9 @@ class PcapReplayManager:
         self._file_name: str | None = None
         self._file_sha256: str | None = None
         self._ddos_started = False
+        self._ddos_metrics_start: dict[str, Any] = {}
+        self._recon_started = False
+        self._recon_start_reason: str | None = None
         self._file_size_bytes: int | None = None
         self._speed = 1.0
         self._started_at: str | None = None
@@ -101,8 +105,29 @@ class PcapReplayManager:
         measurement_end = self._finished_monotonic if self._finished_monotonic is not None else time.monotonic()
         elapsed = max(0.0, measurement_end - self._started_monotonic) if self._started_monotonic else 0.0
         engine_metrics = self.engine.source_metrics["pcap_replay"]
-        alert_count = max(0, engine_metrics["alerts_generated"] - self._source_metrics_start.get("alerts_generated", 0))
-        alert_latency_total = max(0.0, engine_metrics["alert_generation_latency_total_ms"] - self._source_metrics_start.get("alert_generation_latency_total_ms", 0.0))
+        ddos_metrics = ddos_detection_engine._metrics["PCAP_REPLAY"]
+        recon_status = recon_detection_engine.source_status("PCAP_REPLAY")
+        if recon_status.get("capture_id") != self._run_id:
+            recon_status = {
+                "state": (
+                    "WAITING_FOR_TRAFFIC" if self._run_id is None
+                    else "UNCONFIGURED" if "not been configured" in (self._recon_start_reason or "").lower()
+                    else "UNAVAILABLE"
+                ),
+                "reason": self._recon_start_reason,
+                "configuration_version": None,
+                "packets_processed": 0,
+                "alerts_generated": 0,
+                "alerts_updated": 0,
+                "tracked_sources": 0,
+                "tracked_destinations": 0,
+                "tracked_ports": 0,
+                "queue_drops": 0,
+                "average_processing_latency_ms": None,
+                "average_alert_publication_latency_ms": None,
+            }
+        alert_count = max(0, ddos_metrics["alerts_generated"] - self._ddos_metrics_start.get("alerts_generated", 0))
+        alert_latency_total = max(0.0, ddos_metrics["alert_generation_latency_ms_total"] - self._ddos_metrics_start.get("alert_generation_latency_ms_total", 0.0))
         cpu_end = self._cpu_finished if self._cpu_finished is not None else time.process_time()
         cpu_seconds = max(0.0, cpu_end - self._cpu_started) if self._started_monotonic else 0.0
         return {
@@ -125,6 +150,8 @@ class PcapReplayManager:
                 "packets_processed": self._packets,
                 "bytes_processed": self._bytes,
                 "packets_per_second": round(self._packets / elapsed, 3) if elapsed > 0 else None,
+                "processing_packets_per_second": round(self._packets / elapsed, 3) if elapsed > 0 else None,
+                "packets_per_second_semantics": "Replay processing throughput over backend wall-clock measurement time; not capture-time traffic rate.",
                 "flows_per_second": round(self._flow_records_submitted / elapsed, 3) if elapsed > 0 else None,
                 "megabits_per_second": round(self._bytes * 8 / elapsed / 1_000_000, 6) if elapsed > 0 else None,
                 "flow_updates_published": self._flow_updates,
@@ -135,6 +162,22 @@ class PcapReplayManager:
                 "average_packet_processing_latency_ms": round(self._processing_latency_sum_ms / self._packets, 6) if self._packets else None,
                 "maximum_packet_processing_latency_ms": round(self._processing_latency_max_ms, 6) if self._packets else None,
                 "alerts_generated": alert_count,
+                "alerts_updated": max(0, ddos_metrics["alerts_updated"] - self._ddos_metrics_start.get("alerts_updated", 0)),
+                "reconnaissance": {
+                    "state": recon_status.get("state", "WAITING_FOR_TRAFFIC"),
+                    "reason": recon_status.get("reason"),
+                    "source_run_id": recon_status.get("source_run_id"),
+                    "configuration_version": recon_status.get("configuration_version"),
+                    "packets_processed": recon_status.get("packets_processed", 0),
+                    "alerts_generated": recon_status.get("alerts_generated", 0),
+                    "alerts_updated": recon_status.get("alerts_updated", 0),
+                    "tracked_sources": recon_status.get("tracked_sources", 0),
+                    "tracked_destinations": recon_status.get("tracked_destinations", 0),
+                    "tracked_ports": recon_status.get("tracked_ports", 0),
+                    "queue_drops": recon_status.get("queue_drops", 0),
+                    "average_processing_latency_ms": recon_status.get("average_processing_latency_ms"),
+                    "average_alert_publication_latency_ms": recon_status.get("average_alert_publication_latency_ms"),
+                },
                 "average_alert_generation_latency_ms": round(alert_latency_total / alert_count, 6) if alert_count else None,
                 "cpu_time_seconds": round(cpu_seconds, 6) if self._started_monotonic else None,
                 "cpu_utilization_one_core_percent": round(cpu_seconds / elapsed * 100, 3) if elapsed > 0 else None,
@@ -158,6 +201,11 @@ class PcapReplayManager:
                 "window_packet_limit": settings.pcap_feature_window_packet_limit,
                 "feature_record_limit": settings.pcap_feature_record_limit,
                 "queue_capacity": self.engine.queue.maxsize,
+                "dataset_name": self._file_name,
+                "dataset_sha256": self._file_sha256,
+                "dataset_size_bytes": self._file_size_bytes,
+                "replay_speed_multiplier": self._speed,
+                "reconnaissance_configuration_version": recon_status.get("configuration_version"),
             },
             "live_sensor_metrics_separate": True,
             "physical_one_way_isolation": "NOT_VERIFIED_BY_SOFTWARE",
@@ -180,6 +228,8 @@ class PcapReplayManager:
             raise ValueError("Replay speed must be between 0 (as fast as possible) and 100x")
 
         self._run_id = __import__("uuid").uuid4().hex
+        self._recon_started = False
+        self._recon_start_reason = None
         self._file_path = file_path
         self._owns_file = owns_file
         self._file_name = file_name[:255]
@@ -211,6 +261,10 @@ class PcapReplayManager:
         self._state = "RUNNING"
         ddos_result = await ddos_detection_engine.start_source("PCAP_REPLAY", self._run_id)
         self._ddos_started = bool(ddos_result.get("started"))
+        self._ddos_metrics_start = dict(ddos_detection_engine._metrics["PCAP_REPLAY"])
+        recon_result = await recon_detection_engine.start_source("PCAP_REPLAY", self._run_id)
+        self._recon_started = bool(recon_result.get("started"))
+        self._recon_start_reason = recon_result.get("reason")
         self._resource_task = asyncio.create_task(self._sample_resources())
         self.task = asyncio.create_task(self._run())
         return self.overview()
@@ -394,7 +448,15 @@ class PcapReplayManager:
                 feature_packet["direction"] = classify_packet_direction(metadata["source_ip"], metadata["destination_ip"])
                 feature_started = time.perf_counter()
                 feature_record = extractor.consume(feature_packet)
+                if feature_record is not None:
+                    feature_packet["flow_id"] = feature_record.get("flow_id")
                 await ddos_detection_engine.submit_packet(
+                    feature_packet,
+                    "PCAP_REPLAY",
+                    feature_record=feature_record,
+                    capture_id=self._run_id,
+                )
+                await recon_detection_engine.submit_packet(
                     feature_packet,
                     "PCAP_REPLAY",
                     feature_record=feature_record,
@@ -461,6 +523,9 @@ class PcapReplayManager:
             if self._ddos_started:
                 await ddos_detection_engine.stop_source("PCAP_REPLAY")
                 self._ddos_started = False
+            if self._recon_started:
+                await recon_detection_engine.stop_source("PCAP_REPLAY")
+                self._recon_started = False
             if self._owns_file and self._file_path is not None:
                 self._file_path.unlink(missing_ok=True)
             await self.engine.ws.broadcast_json({

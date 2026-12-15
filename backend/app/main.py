@@ -22,9 +22,17 @@ from app.services.websocket_manager import ws_manager
 from app.services.unidirectional.engine import traffic_engine
 from app.services.unidirectional.replay import pcap_replay
 from app.services.unidirectional.ddos_detection import ddos_detection_engine
+from app.services.unidirectional.recon_detection import recon_detection_engine
 from app.services.unidirectional.protected_networks import load_database_protected_networks
 from app.services.realtime.manager import live_capture
 from app.services.unidirectional import ingestion
+
+
+def _submit_live_packet_to_sih(packet: dict) -> bool:
+    """Fan observed metadata into active passive detectors without packet transmission."""
+    ddos_accepted = ddos_detection_engine.submit_packet_threadsafe(packet)
+    recon_accepted = recon_detection_engine.submit_packet_threadsafe(packet, "LIVE_SENSOR")
+    return ddos_accepted or recon_accepted
 
 app = FastAPI(title=settings.app_name)
 
@@ -179,8 +187,9 @@ async def on_startup():
     # the SIH engine. It never gives the engine a transmit/control capability.
     # Worker tasks are acquired only by an authorized explicit capture, replay, or ingest action.
     live_capture.set_flow_sink(traffic_engine.submit)
-    live_capture.set_packet_sink(ddos_detection_engine.submit_packet_threadsafe)
+    live_capture.set_packet_sink(_submit_live_packet_to_sih)
     ddos_detection_engine.set_broadcaster(traffic_engine.ws.broadcast_json)
+    recon_detection_engine.set_broadcaster(ws_manager.broadcast_json)
 
 
 @app.on_event("shutdown")
@@ -188,6 +197,7 @@ async def on_shutdown():
     await pcap_replay.shutdown()
     await live_capture.stop()
     await ddos_detection_engine.shutdown()
+    await recon_detection_engine.shutdown()
     await traffic_engine.shutdown()
 
 

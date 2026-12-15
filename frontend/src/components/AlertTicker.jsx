@@ -35,7 +35,7 @@ function AlertTicker({ alerts = [], title = 'Live Threat Feed', subtitle = 'Real
             <p className="text-xs text-white/60 mt-1">
               Source: {source || 'Unavailable'} | Severity: {alert.severity || 'INFO'}
             </p>
-            {alert.origin === 'sih26145' && <p className="text-xs text-white/60 mt-1">Time: {alert.timestamp || alert.created_at || 'Unavailable'} | Flow: {alert.flow_id || 'Unavailable'} | Confidence: {alert.confidence ?? 'Unavailable'}</p>}
+            {alert.origin === 'sih26145' && <p className="text-xs text-white/60 mt-1">Time: {alert.timestamp || alert.created_at || 'Unavailable'} | Flow: {alert.flow_id || 'Unavailable'} | Rule evidence strength: {alert.confidence == null ? 'Unavailable' : `${Math.round(alert.confidence * 1000) / 10}%`} ({alert.evidence?.confidence_interpretation || alert.confidence_interpretation || 'not a calibrated probability'})</p>}
             {alert.origin === 'sih26145' && supporting.length > 0 && <div className="mt-2 space-y-1 text-xs text-cyan/80">{supporting.map((item, index) => <p key={`${item.detector || 'feature'}-${index}`}>{item.detector || 'Supporting feature'}: {Object.entries(item.features || item).filter(([key]) => key !== 'detector').map(([key, value]) => `${key}=${typeof value === 'object' ? JSON.stringify(value) : value}`).join(', ')}</p>)}</div>}
           </motion.div>
             );

@@ -1,6 +1,4 @@
-import asyncio
 import hashlib
-import tempfile
 from pathlib import Path
 from uuid import uuid4
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
@@ -11,11 +9,11 @@ from app.models.user import User
 from app.services.unidirectional.engine import SCENARIOS, traffic_engine
 from app.schemas.unidirectional import NormalizedFlow, ReplayRequest
 from app.core.config import settings
-from app.services.unidirectional.pcap import extract_flows
 from app.services.realtime.manager import live_capture
 from app.services.unidirectional import ingestion
 from app.services.unidirectional.replay import pcap_replay
 from app.services.unidirectional.ddos_detection import ddos_detection_engine
+from app.services.unidirectional.recon_detection import recon_detection_engine
 
 
 router = APIRouter()
@@ -88,12 +86,20 @@ async def live_start(payload: LiveFeedRequest, _: User = Depends(get_current_use
     if not interface_status.get("available") or payload.interface not in interface_status.get("approved_interfaces", []):
         return await live_capture.start(payload.interface)
     ddos_start = await ddos_detection_engine.start_source("LIVE_SENSOR")
+    recon_start = await recon_detection_engine.start_source("LIVE_SENSOR")
     await traffic_engine.start_workers("live_sensor")
     result = await live_capture.start(payload.interface)
     if result.get("status") not in {"STARTING", "WAITING_FOR_TRAFFIC", "RECEIVING", "LIVE"}:
         await traffic_engine.stop_workers("live_sensor")
         if ddos_start.get("started"):
             await ddos_detection_engine.stop_source("LIVE_SENSOR")
+        if recon_start.get("started"):
+            await recon_detection_engine.stop_source("LIVE_SENSOR")
+    result["reconnaissance"] = {
+        "started": recon_start.get("started", False),
+        "reason": recon_start.get("reason"),
+        "status": recon_detection_engine.status(),
+    }
     return result
 
 @router.post("/live/stop")
@@ -101,6 +107,7 @@ async def live_stop(_: User = Depends(get_current_user)):
     result = await live_capture.stop()
     await traffic_engine.stop_workers("live_sensor")
     await ddos_detection_engine.stop_source("LIVE_SENSOR")
+    await recon_detection_engine.stop_source("LIVE_SENSOR")
     return result
 
 @router.post("/analyze-flow")
@@ -117,23 +124,31 @@ async def ingest_flow_records(payload: FlowBatch, _: User = Depends(get_current_
     return {"accepted": accepted, "queue_depth": traffic_engine.queue.qsize(), "read_only": True}
 
 @router.post("/analyze-pcap")
-async def analyze_pcap(file: UploadFile = File(...), _: User = Depends(get_current_user)):
-    """Read a capture file into metadata-only flows; no packet replay or transmission."""
-    if not file.filename or not file.filename.lower().endswith((".pcap", ".pcapng", ".cap")):
-        raise HTTPException(status_code=415, detail="Upload a .pcap, .pcapng, or .cap file")
-    content = await file.read()
-    if len(content) > settings.max_pcap_size_bytes:
-        raise HTTPException(status_code=413, detail="PCAP exceeds configured size limit")
-    with tempfile.NamedTemporaryFile(suffix=Path(file.filename).suffix, delete=False) as temporary:
-        temporary.write(content); path = temporary.name
-    try:
-        flows = await asyncio.to_thread(extract_flows, path)
-        outcomes = [await traffic_engine.analyse(flow, source="sih_replay") for flow in flows]
-    except Exception as exc:
-        raise HTTPException(status_code=422, detail=f"PCAP parsing failed: {exc}") from exc
-    finally:
-        Path(path).unlink(missing_ok=True)
-    return {"source": "OFFLINE_PCAP_ANALYSIS", "label": "OFFLINE PCAP ANALYSIS — NOT LIVE SENSOR", "file_name": file.filename, "flows_analyzed": len(outcomes), "alerts_generated": sum(item["alert"] is not None for item in outcomes), "metadata_only": True, "flows": [item["flow"] for item in outcomes[:200]]}
+async def analyze_pcap(file: UploadFile = File(...), user: User = Depends(get_current_user)):
+    """Analyze uploaded captures through the packet-level replay and Feature 3 pipeline."""
+    await pcap_replay_start(file=file, speed=0, _=user)
+    replay_task = pcap_replay.task
+    if replay_task is not None:
+        await replay_task
+    result = pcap_replay.overview()
+    if result.get("state") != "COMPLETED":
+        raise HTTPException(status_code=422, detail=result.get("error") or "PCAP analysis did not complete")
+    metrics = result.get("metrics") or {}
+    return {
+        "source": "OFFLINE_PCAP_REPLAY",
+        "label": "OFFLINE PCAP REPLAY — NOT LIVE SENSOR",
+        "file_name": result.get("file_name"),
+        "capture_id": result.get("replay_id"),
+        "packets_processed": metrics.get("packets_processed", 0),
+        "flows_analyzed": metrics.get("flow_records_submitted", 0),
+        "alerts_generated": metrics.get("alerts_generated", 0),
+        "reconnaissance": metrics.get("reconnaissance", {}),
+        "capture_timestamp_span_seconds": metrics.get("capture_timestamp_span_seconds"),
+        "processing_packets_per_second": metrics.get("packets_per_second"),
+        "alert_count_semantics": "Aggregated Feature 3 incident alerts; one alert per destination/category/window/source provenance incident.",
+        "metadata_only": True,
+        "alerts": ddos_detection_engine.history(limit=100, source_type="PCAP_REPLAY", capture_id=result.get("replay_id")),
+    }
 
 
 @router.get("/replay/pcap/status")

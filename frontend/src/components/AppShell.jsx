@@ -21,6 +21,7 @@ const navItems = [
   { to: '/unidirectional-defense/traffic-ingestion', label: 'Traffic Ingestion', icon: FileUp },
   { to: '/unidirectional-defense/network-features', label: 'Network Features', icon: Activity },
   { to: '/unidirectional-defense/ddos-detection', label: 'DDoS Detection', icon: ShieldAlert },
+  { to: '/unidirectional-defense/recon-detection', label: 'Recon Detection', icon: Radar },
   { to: '/phishing-detector', label: 'Phishing', icon: ShieldAlert },
   { to: '/log-analyzer', label: 'Log Analyzer', icon: ScrollText },
   { to: '/malware-analyzer', label: 'Malware', icon: Biohazard },
