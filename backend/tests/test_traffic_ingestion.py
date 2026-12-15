@@ -163,6 +163,12 @@ def test_dns_question_is_extracted_as_metadata_only_feature(capture_client, tmp_
     assert dns["query_count"] == 1
     assert dns["name_samples"][0]["name"] == "telemetry.example.net"
     assert dns["name_samples"][0]["qtype"] == 1
+    retained = next(ingestion.iter_packet_metadata(capture_id, 1))
+    assert retained["dns_packet_metadata"]["candidate"] is True
+    assert retained["dns_packet_metadata"]["message_type"] == "QUERY"
+    assert retained["dns_packet_metadata"]["questions"][0]["name"] == "telemetry.example.net."
+    assert retained["dns_packet_metadata"]["questions"][0]["qclass"] == 1
+    assert retained["transport_protocol"] == "UDP"
 
 
 def test_invalid_signature_is_rejected_without_creating_history(capture_client):

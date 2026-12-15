@@ -303,9 +303,10 @@ class LiveCaptureManager:
             destination_port = int(getattr(transport, "dport", 0) or 0)
             if destination_port == 53 or source_port == 53: protocol = "DNS"
             elif destination_port == 443 or source_port == 443: protocol = "TLS"
-            dns_query = None
-            if packet.haslayer(DNS) and int(packet[DNS].qr) == 0 and getattr(packet[DNS], "qd", None):
-                dns_query = bytes(packet[DNS].qd.qname).rstrip(b".").decode("idna", errors="replace")[:255]
+            from app.services.unidirectional import ingestion
+            dns_packet_metadata = ingestion._dns_packet_metadata(packet)
+            dns_queries = ingestion._dns_query_questions(dns_packet_metadata)
+            dns_query = dns_queries[0]["name"][:255] if dns_queries else None
             try:
                 timestamp = datetime.fromtimestamp(float(packet.time), timezone.utc).isoformat()
             except (AttributeError, TypeError, ValueError, OverflowError):
@@ -316,7 +317,9 @@ class LiveCaptureManager:
                     "flow_id": "-".join(map(str, (network.src, network.dst, source_port, destination_port, protocol))),
                     "protocol": protocol, "transport_protocol": transport_protocol,
                     "size": len(packet), "packet_size_bytes": len(packet),
-                    "tcp_flags": str(getattr(transport, "flags", "")), "dns_query": dns_query}
+                    "tcp_flags": str(getattr(transport, "flags", "")), "dns_query": dns_query,
+                    "dns_queries": dns_queries, "dns_packet_metadata": dns_packet_metadata,
+                    "encrypted_dns_candidate": dns_packet_metadata.get("encrypted_candidate")}
         except Exception:
             return None
 

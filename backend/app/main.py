@@ -24,6 +24,7 @@ from app.services.unidirectional.replay import pcap_replay
 from app.services.unidirectional.ddos_detection import ddos_detection_engine
 from app.services.unidirectional.recon_detection import recon_detection_engine
 from app.services.unidirectional.botnet_detection import botnet_detection_engine
+from app.services.unidirectional.dns_detection import dns_detection_engine
 from app.services.unidirectional.protected_networks import load_database_protected_networks
 from app.services.realtime.manager import live_capture
 from app.services.unidirectional import ingestion
@@ -34,7 +35,8 @@ def _submit_live_packet_to_sih(packet: dict) -> bool:
     ddos_accepted = ddos_detection_engine.submit_packet_threadsafe(packet)
     recon_accepted = recon_detection_engine.submit_packet_threadsafe(packet, "LIVE_SENSOR")
     botnet_accepted = botnet_detection_engine.submit_packet_threadsafe(packet, "LIVE_SENSOR")
-    return ddos_accepted or recon_accepted or botnet_accepted
+    dns_accepted = dns_detection_engine.submit_packet_threadsafe(packet, "LIVE_SENSOR")
+    return ddos_accepted or recon_accepted or botnet_accepted or dns_accepted
 
 app = FastAPI(title=settings.app_name)
 
@@ -114,6 +116,7 @@ def health():
     replay_available = pcap_status["status"] == "healthy"
     ddos_status = ddos_detection_engine.status()
     botnet_status = botnet_detection_engine.status()
+    dns_status = dns_detection_engine.status()
     worker_counts = {
         "sih_analysis_tasks": sum(not task.done() for task in traffic_engine.worker_tasks),
         **{f"live_{name}": count for name, count in live_capture.active_worker_counts().items()},
@@ -121,6 +124,7 @@ def health():
         "pcap_replay_task": int(bool(pcap_replay.task and not pcap_replay.task.done())),
         "sih_ddos_detection": ddos_status["active_worker_count"],
         "sih_botnet_detection": botnet_status["active_worker_count"],
+        "sih_dns_detection": dns_status["active_worker_count"],
     }
     successful_ingestions = [
         (traffic_engine.last_successful_ingestion_at, "sih_flow_pipeline"),
@@ -166,6 +170,7 @@ def health():
         "pcap_parser_reason": pcap_status.get("parser_reason"),
         "ddos_detection": ddos_status,
         "botnet_detection": botnet_status,
+        "dns_detection": dns_status,
         "metadata_storage": pcap_status["metadata_storage"],
         "metadata_storage_reason": pcap_status.get("metadata_storage_reason"),
         "reason": "; ".join(reason for reason in reasons if reason) or None,
@@ -196,6 +201,7 @@ async def on_startup():
     ddos_detection_engine.set_broadcaster(traffic_engine.ws.broadcast_json)
     recon_detection_engine.set_broadcaster(ws_manager.broadcast_json)
     botnet_detection_engine.set_broadcaster(ws_manager.broadcast_json)
+    dns_detection_engine.set_broadcaster(ws_manager.broadcast_json)
 
 
 @app.on_event("shutdown")
@@ -205,6 +211,7 @@ async def on_shutdown():
     await ddos_detection_engine.shutdown()
     await recon_detection_engine.shutdown()
     await botnet_detection_engine.shutdown()
+    await dns_detection_engine.shutdown()
     await traffic_engine.shutdown()
 
 

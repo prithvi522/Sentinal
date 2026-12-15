@@ -135,25 +135,81 @@ def _packet_protocol(packet: Any, ip_layer: Any | None) -> tuple[str, int, int, 
 
 def _dns_queries(packet: Any) -> list[dict[str, Any]]:
     """Extract visible DNS question metadata only; do not inspect DNS payload data."""
-    if DNS is None or DNSQR is None or not packet.haslayer(DNS):
+    return _dns_query_questions(_dns_packet_metadata(packet))
+
+
+def _dns_query_questions(metadata: dict[str, Any]) -> list[dict[str, Any]]:
+    if metadata.get("message_type") != "QUERY":
         return []
+    return [question for question in metadata.get("questions", []) if question.get("name")]
+
+
+def _dns_packet_metadata(packet: Any) -> dict[str, Any]:
+    """Describe parsed DNS headers/questions; never decrypt or inspect opaque payloads."""
+    ip_layer = packet.getlayer(IP) if IP is not None else None
+    if ip_layer is None and IPv6 is not None:
+        ip_layer = packet.getlayer(IPv6)
+    transport_protocol, source_port, destination_port, _, _, _ = _packet_protocol(packet, ip_layer)
+    transport = "TCP" if TCP is not None and packet.haslayer(TCP) else "UDP" if UDP is not None and packet.haslayer(UDP) else None
+    has_dns = DNS is not None and packet.haslayer(DNS)
+    candidate = bool(source_port == 53 or destination_port == 53 or has_dns)
+    if not candidate:
+        encrypted_candidate = "DNS_OVER_TLS" if 853 in {source_port, destination_port} else (
+            "HTTPS_OR_QUIC" if 443 in {source_port, destination_port} else None
+        )
+        return {"candidate": False, "encrypted_candidate": encrypted_candidate}
+    if not has_dns:
+        return {
+            "candidate": True, "parse_status": "MALFORMED", "message_type": "UNKNOWN",
+            "transport_protocol": transport, "questions": [],
+            "reason": "Port 53 traffic did not produce a valid DNS layer in the parser.",
+        }
     dns = packet[DNS]
-    if int(getattr(dns, "qr", 1)) != 0:
-        return []
+    try:
+        qr = int(getattr(dns, "qr", -1))
+        message_type = "QUERY" if qr == 0 else "RESPONSE" if qr == 1 else "UNKNOWN"
+    except (TypeError, ValueError):
+        qr, message_type = None, "UNKNOWN"
     current = getattr(dns, "qd", None)
     questions_in_packet = current if isinstance(current, (list, tuple)) else [current]
     questions: list[dict[str, Any]] = []
     for question in questions_in_packet[:50]:
-        if not isinstance(question, DNSQR):
+        if DNSQR is None or not isinstance(question, DNSQR):
             continue
         raw_name = getattr(question, "qname", b"")
         if isinstance(raw_name, bytes):
-            name = raw_name.decode("ascii", errors="ignore").rstrip(".")
+            name = raw_name.decode("ascii", errors="replace")
         else:
-            name = str(raw_name).rstrip(".")
-        if name:
-            questions.append({"name": name, "qtype": int(getattr(question, "qtype", 0))})
-    return questions
+            name = str(raw_name)
+        try:
+            qtype = int(getattr(question, "qtype", 0))
+            qclass = int(getattr(question, "qclass", 0))
+        except (TypeError, ValueError):
+            qtype, qclass = None, None
+        questions.append({"name": name, "qtype": qtype, "qclass": qclass})
+    try:
+        response_code = int(getattr(dns, "rcode", 0)) if message_type == "RESPONSE" else None
+    except (TypeError, ValueError):
+        response_code = None
+    try:
+        transaction_id = int(getattr(dns, "id", 0))
+    except (TypeError, ValueError):
+        transaction_id = None
+    try:
+        question_count = int(getattr(dns, "qdcount", len(questions)))
+    except (TypeError, ValueError):
+        question_count = len(questions)
+    return {
+        "candidate": True,
+        "parse_status": "PARSED" if questions else "INSUFFICIENT_DATA",
+        "message_type": message_type,
+        "transport_protocol": transport,
+        "transaction_id": transaction_id,
+        "response_code": response_code,
+        "question_count": question_count,
+        "questions": questions,
+        "reason": None if questions else "DNS message was parsed but contained no observable question name.",
+    }
 
 
 def _feature_snapshot(extractor: StreamingFeatureExtractor) -> tuple[list[dict[str, Any]], dict[str, Any]]:
@@ -371,6 +427,8 @@ def _process_capture(capture_id: str, upload_path: Path, cancel_event: threading
                         packet[IPv6] if IPv6 is not None and packet.haslayer(IPv6) else None
                     )
                     protocol, source_port, destination_port, tcp_flags, icmp_type, icmp_code = _packet_protocol(packet, ip_layer)
+                    dns_packet_metadata = _dns_packet_metadata(packet)
+                    dns_queries = _dns_query_questions(dns_packet_metadata)
                     source_ip = str(ip_layer.src) if ip_layer is not None else None
                     destination_ip = str(ip_layer.dst) if ip_layer is not None else None
                     original = getattr(packet, "original", None)
@@ -393,7 +451,7 @@ def _process_capture(capture_id: str, upload_path: Path, cancel_event: threading
                             "protocol": protocol,
                             "packet_size_bytes": captured_size,
                             "tcp_flags": tcp_flags,
-                            "dns_queries": _dns_queries(packet),
+                            "dns_queries": dns_queries,
                             "direction": classify_packet_direction(
                                 source_ip, destination_ip, protected_network_configuration,
                             ),
@@ -431,6 +489,11 @@ def _process_capture(capture_id: str, upload_path: Path, cancel_event: threading
                             "icmp_code": icmp_code,
                             "flow_id": flow_id,
                         }
+                        if dns_packet_metadata.get("candidate") or dns_packet_metadata.get("encrypted_candidate"):
+                            record["dns_packet_metadata"] = dns_packet_metadata
+                            record["transport_protocol"] = dns_packet_metadata.get("transport_protocol")
+                            if dns_queries:
+                                record["dns_queries"] = dns_queries
                         offsets_output.write(struct.pack("<Q", packet_output.tell()))
                         packet_output.write(json.dumps(record, separators=(",", ":")).encode("utf-8") + b"\n")
                         metadata_count += 1

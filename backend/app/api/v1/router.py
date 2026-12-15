@@ -1,6 +1,6 @@
 from fastapi import APIRouter
 
-from app.api.v1.endpoints import attack_simulator, auth, botnet_detection, copilot, dashboard, ddos_detection, demo, incidents, intelligence, log_analyzer, malware_analyzer, phishing_detector, prompts, realtime, recon_detection, reports, security, security_center, threats, traffic_ingestion, unidirectional, websocket, terminal
+from app.api.v1.endpoints import attack_simulator, auth, botnet_detection, copilot, dashboard, ddos_detection, demo, dns_detection, incidents, intelligence, log_analyzer, malware_analyzer, phishing_detector, prompts, realtime, recon_detection, reports, security, security_center, threats, traffic_ingestion, unidirectional, websocket, terminal
 
 
 api_router = APIRouter()
@@ -26,4 +26,5 @@ api_router.include_router(traffic_ingestion.router, prefix="/unidirectional", ta
 api_router.include_router(ddos_detection.router, prefix="/unidirectional/ddos", tags=["sih26145-ddos-detection"])
 api_router.include_router(recon_detection.router, prefix="/unidirectional/recon", tags=["sih26145-recon-detection"])
 api_router.include_router(botnet_detection.router, prefix="/unidirectional/botnet", tags=["sih26145-botnet-c2-detection"])
+api_router.include_router(dns_detection.router, prefix="/unidirectional/dns", tags=["sih26145-dga-dns-detection"])
 api_router.include_router(realtime.router, prefix="/realtime", tags=["realtime"])

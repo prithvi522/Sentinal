@@ -17,6 +17,7 @@ from app.services.unidirectional.features import StreamingFeatureExtractor
 from app.services.unidirectional.ddos_detection import ddos_detection_engine
 from app.services.unidirectional.recon_detection import recon_detection_engine
 from app.services.unidirectional.botnet_detection import botnet_detection_engine
+from app.services.unidirectional.dns_detection import dns_detection_engine
 from app.services.unidirectional.protected_networks import (
     classify_packet_direction,
     get_protected_network_configuration,
@@ -81,6 +82,8 @@ class PcapReplayManager:
         self._recon_start_reason: str | None = None
         self._botnet_started = False
         self._botnet_start_reason: str | None = None
+        self._dns_started = False
+        self._dns_start_reason: str | None = None
         self._file_size_bytes: int | None = None
         self._speed = 1.0
         self._started_at: str | None = None
@@ -112,6 +115,8 @@ class PcapReplayManager:
         recon_status = recon_detection_engine.source_status("PCAP_REPLAY")
         botnet_status = botnet_detection_engine.status()
         botnet_source = botnet_status.get("sources", {}).get("PCAP_REPLAY", {})
+        dns_status = dns_detection_engine.status()
+        dns_source = dns_status.get("sources", {}).get("PCAP_REPLAY", {})
         if recon_status.get("capture_id") != self._run_id:
             recon_status = {
                 "state": (
@@ -142,6 +147,16 @@ class PcapReplayManager:
                 "bytes_processed": 0, "metrics": {}, "latest_observations": [],
             }
         botnet_metrics = botnet_source.get("metrics") or {}
+        if dns_source.get("capture_id") != self._run_id:
+            dns_source = {
+                "state": "WAITING_FOR_DNS_TRAFFIC" if self._run_id is None
+                else "UNCONFIGURED" if dns_status.get("configuration_state") == "UNCONFIGURED"
+                else "DISABLED" if dns_status.get("configuration_state") == "DISABLED"
+                else "UNAVAILABLE",
+                "reason": "; ".join(dns_status.get("configuration_errors", [])) or self._dns_start_reason,
+                "capture_id": self._run_id, "metrics": {}, "observation_windows": {},
+            }
+        dns_metrics = dns_source.get("metrics") or {}
         botnet_elapsed = botnet_source.get("processing_duration_seconds") or 0.0
         alert_count = max(0, ddos_metrics["alerts_generated"] - self._ddos_metrics_start.get("alerts_generated", 0))
         alert_latency_total = max(0.0, ddos_metrics["alert_generation_latency_ms_total"] - self._ddos_metrics_start.get("alert_generation_latency_ms_total", 0.0))
@@ -220,6 +235,25 @@ class PcapReplayManager:
                     "observation_capacity_drops": botnet_metrics.get("observation_capacity_drops", 0),
                     "processing_errors": botnet_metrics.get("processing_errors", 0),
                 },
+                "dns_detection": {
+                    "state": dns_source.get("state", "WAITING_FOR_DNS_TRAFFIC"),
+                    "reason": dns_source.get("reason"),
+                    "source_run_id": dns_source.get("source_run_id"),
+                    "capture_id": dns_source.get("capture_id"),
+                    "dns_queries": dns_metrics.get("dns_queries", 0),
+                    "dns_responses_observed": dns_metrics.get("dns_responses_observed", 0),
+                    "malformed_dns_packets": dns_metrics.get("malformed_dns_packets", 0),
+                    "alerts_generated": dns_metrics.get("alerts_generated", 0),
+                    "alerts_updated": dns_metrics.get("alerts_updated", 0),
+                    "queue_drops": dns_metrics.get("queue_drops", 0),
+                    "observation_windows": dns_source.get("observation_windows", {}),
+                    "dga_feature_extraction_latency_ms_max": dns_metrics.get("dga_feature_latency_ms_max"),
+                    "tunnelling_feature_extraction_latency_ms_max": dns_metrics.get("tunnelling_feature_latency_ms_max"),
+                    "alert_generation_latency_ms_max": dns_metrics.get("alert_generation_latency_ms_max"),
+                    "alert_publication_duration_ms_max": dns_metrics.get("alert_publication_duration_ms_max"),
+                    "worker_latency_ms_max": dns_metrics.get("worker_latency_ms_max"),
+                    "queue_depth_peak": dns_metrics.get("queue_depth_peak", 0),
+                },
                 "average_alert_generation_latency_ms": round(alert_latency_total / alert_count, 6) if alert_count else None,
                 "cpu_time_seconds": round(cpu_seconds, 6) if self._started_monotonic else None,
                 "cpu_utilization_one_core_percent": round(cpu_seconds / elapsed * 100, 3) if elapsed > 0 else None,
@@ -249,6 +283,7 @@ class PcapReplayManager:
                 "replay_speed_multiplier": self._speed,
                 "reconnaissance_configuration_version": recon_status.get("configuration_version"),
                 "botnet_configuration_version": botnet_source.get("configuration_version"),
+                "dns_configuration_version": dns_source.get("configuration_version"),
             },
             "live_sensor_metrics_separate": True,
             "physical_one_way_isolation": "NOT_VERIFIED_BY_SOFTWARE",
@@ -275,6 +310,8 @@ class PcapReplayManager:
         self._recon_start_reason = None
         self._botnet_started = False
         self._botnet_start_reason = None
+        self._dns_started = False
+        self._dns_start_reason = None
         self._file_path = file_path
         self._owns_file = owns_file
         self._file_name = file_name[:255]
@@ -313,6 +350,9 @@ class PcapReplayManager:
         botnet_result = await botnet_detection_engine.start_source("PCAP_REPLAY", self._run_id, self._run_id)
         self._botnet_started = bool(botnet_result.get("started"))
         self._botnet_start_reason = botnet_result.get("reason")
+        dns_result = await dns_detection_engine.start_source("PCAP_REPLAY", self._run_id, self._run_id)
+        self._dns_started = bool(dns_result.get("started"))
+        self._dns_start_reason = dns_result.get("reason")
         self._resource_task = asyncio.create_task(self._sample_resources())
         self.task = asyncio.create_task(self._run())
         return self.overview()
@@ -385,6 +425,8 @@ class PcapReplayManager:
         timestamp_iso = datetime.fromtimestamp(timestamp, timezone.utc).isoformat()
         original = getattr(packet, "original", None)
         size = int(len(original) if original is not None else len(packet))
+        dns_packet_metadata = ingestion._dns_packet_metadata(packet)
+        dns_queries = ingestion._dns_query_questions(dns_packet_metadata)
         return {
             "timestamp": timestamp,
             "timestamp_iso": timestamp_iso,
@@ -395,7 +437,10 @@ class PcapReplayManager:
             "protocol": protocol,
             "packet_size_bytes": size,
             "tcp_flags": tcp_flags,
-            "dns_queries": ingestion._dns_queries(packet),
+            "dns_queries": dns_queries,
+            "dns_packet_metadata": dns_packet_metadata,
+            "transport_protocol": "TCP" if ingestion.TCP is not None and packet.haslayer(ingestion.TCP) else "UDP" if ingestion.UDP is not None and packet.haslayer(ingestion.UDP) else None,
+            "encrypted_dns_candidate": dns_packet_metadata.get("encrypted_candidate"),
             "direction": classify_packet_direction(source_ip, destination_ip),
         }
 
@@ -516,6 +561,11 @@ class PcapReplayManager:
                     feature_record=feature_record,
                     capture_id=self._run_id,
                 )
+                await dns_detection_engine.submit_packet(
+                    feature_packet,
+                    "PCAP_REPLAY",
+                    capture_id=self._run_id,
+                )
                 latency_ms = parse_latency_ms + (time.perf_counter() - feature_started) * 1000
                 self._processing_latency_sum_ms += latency_ms
                 self._processing_latency_max_ms = max(self._processing_latency_max_ms, latency_ms)
@@ -583,6 +633,9 @@ class PcapReplayManager:
             if self._botnet_started:
                 await botnet_detection_engine.stop_source("PCAP_REPLAY")
                 self._botnet_started = False
+            if self._dns_started:
+                await dns_detection_engine.stop_source("PCAP_REPLAY")
+                self._dns_started = False
             if self._owns_file and self._file_path is not None:
                 self._file_path.unlink(missing_ok=True)
             await self.engine.ws.broadcast_json({

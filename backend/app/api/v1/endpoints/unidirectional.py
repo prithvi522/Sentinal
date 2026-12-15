@@ -15,6 +15,7 @@ from app.services.unidirectional.replay import pcap_replay
 from app.services.unidirectional.ddos_detection import ddos_detection_engine
 from app.services.unidirectional.recon_detection import recon_detection_engine
 from app.services.unidirectional.botnet_detection import botnet_detection_engine
+from app.services.unidirectional.dns_detection import dns_detection_engine
 
 
 router = APIRouter()
@@ -89,6 +90,7 @@ async def live_start(payload: LiveFeedRequest, _: User = Depends(get_current_use
     ddos_start = await ddos_detection_engine.start_source("LIVE_SENSOR")
     recon_start = await recon_detection_engine.start_source("LIVE_SENSOR")
     botnet_start = await botnet_detection_engine.start_source("LIVE_SENSOR")
+    dns_start = await dns_detection_engine.start_source("LIVE_SENSOR")
     await traffic_engine.start_workers("live_sensor")
     result = await live_capture.start(payload.interface)
     if result.get("status") not in {"STARTING", "WAITING_FOR_TRAFFIC", "RECEIVING", "LIVE"}:
@@ -99,6 +101,8 @@ async def live_start(payload: LiveFeedRequest, _: User = Depends(get_current_use
             await recon_detection_engine.stop_source("LIVE_SENSOR")
         if botnet_start.get("started"):
             await botnet_detection_engine.stop_source("LIVE_SENSOR")
+        if dns_start.get("started"):
+            await dns_detection_engine.stop_source("LIVE_SENSOR")
     result["reconnaissance"] = {
         "started": recon_start.get("started", False),
         "reason": recon_start.get("reason"),
@@ -109,6 +113,11 @@ async def live_start(payload: LiveFeedRequest, _: User = Depends(get_current_use
         "reason": botnet_start.get("reason"),
         "status": botnet_detection_engine.status(),
     }
+    result["dns_detection"] = {
+        "started": dns_start.get("started", False),
+        "reason": dns_start.get("reason"),
+        "status": dns_detection_engine.status(),
+    }
     return result
 
 @router.post("/live/stop")
@@ -118,6 +127,7 @@ async def live_stop(_: User = Depends(get_current_user)):
     await ddos_detection_engine.stop_source("LIVE_SENSOR")
     await recon_detection_engine.stop_source("LIVE_SENSOR")
     await botnet_detection_engine.stop_source("LIVE_SENSOR")
+    await dns_detection_engine.stop_source("LIVE_SENSOR")
     return result
 
 @router.post("/analyze-flow")
