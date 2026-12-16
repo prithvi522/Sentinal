@@ -18,6 +18,7 @@ from app.services.unidirectional.botnet_detection import botnet_detection_engine
 from app.services.unidirectional.dns_detection import dns_detection_engine
 from app.services.unidirectional.encrypted_traffic import encrypted_traffic_engine
 from app.services.unidirectional.exfiltration_detection import exfiltration_detection_engine
+from app.services.unidirectional.ai_ml_engine import hybrid_ai_ml_engine
 
 
 router = APIRouter()
@@ -97,7 +98,13 @@ async def live_start(payload: LiveFeedRequest, _: User = Depends(get_current_use
     exfiltration_start = await exfiltration_detection_engine.start_source("LIVE_SENSOR")
     await traffic_engine.start_workers("live_sensor")
     result = await live_capture.start(payload.interface)
+    feature9_start = await hybrid_ai_ml_engine.start_source(
+        "LIVE_SENSOR", source_run_id=str(live_capture.capture_session_id or "live-sensor"),
+        capture_id=live_capture.capture_session_id,
+    )
     if result.get("status") not in {"STARTING", "WAITING_FOR_TRAFFIC", "RECEIVING", "LIVE"}:
+        if feature9_start.get("started"):
+            await hybrid_ai_ml_engine.stop_source("LIVE_SENSOR", source_run_id=feature9_start["source_run_id"])
         await traffic_engine.stop_workers("live_sensor")
         if ddos_start.get("started"):
             await ddos_detection_engine.stop_source("LIVE_SENSOR")
@@ -130,11 +137,14 @@ async def live_start(payload: LiveFeedRequest, _: User = Depends(get_current_use
     result["data_exfiltration_detection"] = {
         "started": exfiltration_start.get("started", False), "reason": exfiltration_start.get("reason"),
     }
+    result["ai_ml_detection"] = feature9_start
     return result
 
 @router.post("/live/stop")
 async def live_stop(_: User = Depends(get_current_user)):
+    feature9_run_id = str(live_capture.capture_session_id or "live-sensor")
     result = await live_capture.stop()
+    await hybrid_ai_ml_engine.stop_source("LIVE_SENSOR", source_run_id=feature9_run_id)
     await traffic_engine.stop_workers("live_sensor")
     await ddos_detection_engine.stop_source("LIVE_SENSOR")
     await recon_detection_engine.stop_source("LIVE_SENSOR")

@@ -27,14 +27,39 @@ from app.services.unidirectional.botnet_detection import botnet_detection_engine
 from app.services.unidirectional.dns_detection import dns_detection_engine
 from app.services.unidirectional.encrypted_traffic import encrypted_traffic_engine
 from app.services.unidirectional.exfiltration_detection import exfiltration_detection_engine
-from app.services.unidirectional.protected_networks import load_database_protected_networks
+from app.services.unidirectional.ai_ml_engine import hybrid_ai_ml_engine
+from app.services.unidirectional.features import StreamingFeatureExtractor
+from app.services.unidirectional.protected_networks import classify_packet_direction, load_database_protected_networks
 from app.services.realtime.manager import live_capture
 from app.services.unidirectional import ingestion
+
+_live_feature_extractor: StreamingFeatureExtractor | None = None
+_live_feature_capture_id: str | None = None
 
 
 def _submit_live_packet_to_sih(packet: dict) -> bool:
     """Fan observed metadata into active passive detectors without packet transmission."""
+    global _live_feature_extractor, _live_feature_capture_id
     packet = dict(packet)
+    capture_id = str(packet.get("capture_id") or "")
+    if capture_id and capture_id != _live_feature_capture_id:
+        _live_feature_capture_id = capture_id
+        _live_feature_extractor = StreamingFeatureExtractor(
+            capture_id=capture_id, window_seconds=settings.pcap_feature_window_seconds,
+            max_flows=settings.pcap_feature_flow_state_limit,
+            max_window_packets=settings.pcap_feature_window_packet_limit,
+        )
+    if _live_feature_extractor is not None and capture_id == _live_feature_capture_id:
+        packet.setdefault("direction", classify_packet_direction(packet.get("source_ip"), packet.get("destination_ip")))
+        try:
+            feature_record = _live_feature_extractor.consume(packet)
+            if feature_record is not None:
+                hybrid_ai_ml_engine.submit_record_threadsafe(
+                    feature_record, source_type="LIVE_SENSOR", source_run_id=capture_id, capture_id=capture_id,
+                )
+        except (TypeError, ValueError):
+            # Feature 9 vectorization must not block or disrupt passive capture.
+            pass
     segment = packet.pop("_encrypted_transport_segment", None)
     ddos_accepted = ddos_detection_engine.submit_packet_threadsafe(packet)
     recon_accepted = recon_detection_engine.submit_packet_threadsafe(packet, "LIVE_SENSOR")
@@ -130,6 +155,7 @@ def health():
     dns_status = dns_detection_engine.status()
     encrypted_traffic_status = encrypted_traffic_engine.status()
     exfiltration_status = exfiltration_detection_engine.status()
+    ai_ml_status = hybrid_ai_ml_engine.status()
     worker_counts = {
         "sih_analysis_tasks": sum(not task.done() for task in traffic_engine.worker_tasks),
         **{f"live_{name}": count for name, count in live_capture.active_worker_counts().items()},
@@ -140,6 +166,7 @@ def health():
         "sih_dns_detection": dns_status["active_worker_count"],
         "sih_encrypted_traffic_detection": encrypted_traffic_status["active_worker_count"],
         "sih_data_exfiltration_detection": exfiltration_status["active_worker_count"],
+        "sih_ai_ml_inference": ai_ml_status["source_status"]["active_worker_count"],
     }
     successful_ingestions = [
         (traffic_engine.last_successful_ingestion_at, "sih_flow_pipeline"),
@@ -188,6 +215,7 @@ def health():
         "dns_detection": dns_status,
         "encrypted_traffic_detection": encrypted_traffic_status,
         "data_exfiltration_detection": exfiltration_status,
+        "hybrid_ai_ml_engine": ai_ml_status,
         "metadata_storage": pcap_status["metadata_storage"],
         "metadata_storage_reason": pcap_status.get("metadata_storage_reason"),
         "reason": "; ".join(reason for reason in reasons if reason) or None,
@@ -215,16 +243,22 @@ async def on_startup():
     # Worker tasks are acquired only by an authorized explicit capture, replay, or ingest action.
     live_capture.set_flow_sink(traffic_engine.submit)
     live_capture.set_packet_sink(_submit_live_packet_to_sih)
-    ddos_detection_engine.set_broadcaster(traffic_engine.ws.broadcast_json)
-    recon_detection_engine.set_broadcaster(ws_manager.broadcast_json)
-    botnet_detection_engine.set_broadcaster(ws_manager.broadcast_json)
-    dns_detection_engine.set_broadcaster(ws_manager.broadcast_json)
-    encrypted_traffic_engine.set_broadcaster(ws_manager.broadcast_json)
-    exfiltration_detection_engine.set_broadcaster(ws_manager.broadcast_json)
+    def feature9_broadcaster(delegate):
+        async def publish(event):
+            await delegate(event)
+            await hybrid_ai_ml_engine.observe_detector_event(event)
+        return publish
+    ddos_detection_engine.set_broadcaster(feature9_broadcaster(traffic_engine.ws.broadcast_json))
+    recon_detection_engine.set_broadcaster(feature9_broadcaster(ws_manager.broadcast_json))
+    botnet_detection_engine.set_broadcaster(feature9_broadcaster(ws_manager.broadcast_json))
+    dns_detection_engine.set_broadcaster(feature9_broadcaster(ws_manager.broadcast_json))
+    encrypted_traffic_engine.set_broadcaster(feature9_broadcaster(ws_manager.broadcast_json))
+    exfiltration_detection_engine.set_broadcaster(feature9_broadcaster(ws_manager.broadcast_json))
 
 
 @app.on_event("shutdown")
 async def on_shutdown():
+    await hybrid_ai_ml_engine.shutdown()
     await pcap_replay.shutdown()
     await live_capture.stop()
     await ddos_detection_engine.shutdown()

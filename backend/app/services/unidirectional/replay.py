@@ -20,6 +20,7 @@ from app.services.unidirectional.botnet_detection import botnet_detection_engine
 from app.services.unidirectional.dns_detection import dns_detection_engine
 from app.services.unidirectional.encrypted_traffic import encrypted_traffic_engine
 from app.services.unidirectional.exfiltration_detection import exfiltration_detection_engine
+from app.services.unidirectional.ai_ml_engine import hybrid_ai_ml_engine
 from app.services.unidirectional.encrypted_protocols import PassiveEncryptedPacketParser
 from app.services.unidirectional.protected_networks import (
     classify_packet_direction,
@@ -90,6 +91,8 @@ class PcapReplayManager:
         self._encrypted_started = False
         self._encrypted_start_reason: str | None = None
         self._exfiltration_started = False
+        self._ai_ml_started = False
+        self._ai_ml_start_reason: str | None = None
         self._exfiltration_start_reason: str | None = None
         self._file_size_bytes: int | None = None
         self._speed = 1.0
@@ -333,6 +336,13 @@ class PcapReplayManager:
                 "botnet_configuration_version": botnet_source.get("configuration_version"),
                 "dns_configuration_version": dns_source.get("configuration_version"),
             },
+            "ai_ml_detection": {
+                "started": self._ai_ml_started,
+                "state": "RUNNING" if self._ai_ml_started else "MODEL_NOT_READY_OR_DISABLED",
+                "reason": self._ai_ml_start_reason,
+                "source_type": "PCAP_REPLAY",
+                "source_run_id": self._run_id,
+            },
             "live_sensor_metrics_separate": True,
             "physical_one_way_isolation": "NOT_VERIFIED_BY_SOFTWARE",
         }
@@ -368,6 +378,8 @@ class PcapReplayManager:
         self._file_sha256 = file_sha256
         self._file_size_bytes = file_path.stat().st_size
         self._speed = float(speed)
+        self._ai_ml_started = False
+        self._ai_ml_start_reason = None
         self._state = "STARTING"
         self._error = None
         self._started_at = datetime.now(timezone.utc).isoformat()
@@ -409,6 +421,9 @@ class PcapReplayManager:
         exfiltration_result = await exfiltration_detection_engine.start_source("PCAP_REPLAY", source_run_id=self._run_id, capture_id=self._run_id)
         self._exfiltration_started = bool(exfiltration_result.get("started"))
         self._exfiltration_start_reason = exfiltration_result.get("reason")
+        ai_ml_result = await hybrid_ai_ml_engine.start_source("PCAP_REPLAY", source_run_id=self._run_id, capture_id=self._run_id)
+        self._ai_ml_started = bool(ai_ml_result.get("started"))
+        self._ai_ml_start_reason = ai_ml_result.get("reason")
         self._resource_task = asyncio.create_task(self._sample_resources())
         self.task = asyncio.create_task(self._run())
         return self.overview()
@@ -599,6 +614,10 @@ class PcapReplayManager:
                 feature_record = extractor.consume(feature_packet)
                 if feature_record is not None:
                     feature_packet["flow_id"] = feature_record.get("flow_id")
+                    await hybrid_ai_ml_engine.submit_record(
+                        feature_record, source_type="PCAP_REPLAY", source_run_id=self._run_id,
+                        capture_id=self._run_id, wait_for_capacity=True,
+                    )
                 await ddos_detection_engine.submit_packet(
                     feature_packet,
                     "PCAP_REPLAY",
@@ -710,6 +729,9 @@ class PcapReplayManager:
             if self._exfiltration_started:
                 await exfiltration_detection_engine.stop_source("PCAP_REPLAY", cancelled=self._state != "COMPLETED")
                 self._exfiltration_started = False
+            if self._ai_ml_started:
+                await hybrid_ai_ml_engine.stop_source("PCAP_REPLAY", source_run_id=self._run_id)
+                self._ai_ml_started = False
             if self._owns_file and self._file_path is not None:
                 self._file_path.unlink(missing_ok=True)
             await self.engine.ws.broadcast_json({
