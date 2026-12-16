@@ -1,5 +1,7 @@
+import asyncio
 import os
 from pathlib import Path
+from datetime import datetime, timezone
 
 # Scapy probes its XDG config folder while importing. Keep the default probe
 # within the backend workspace instead of failing when the host profile is
@@ -16,7 +18,8 @@ from fastapi.responses import FileResponse
 from app.api.v1.router import api_router
 from app.core.config import settings
 from app.db.migrations import ensure_capture_directional_statistics_column, ensure_vulnerability_scan_owner_nullable
-from app.db.session import Base, engine
+from app.db.session import Base, SessionLocal, engine
+from app.models.traffic_capture import LiveCaptureSession
 from app.middleware.security import SecurityMiddleware
 from app.services.websocket_manager import ws_manager
 from app.services.unidirectional.engine import traffic_engine
@@ -31,6 +34,8 @@ from app.services.unidirectional.ai_ml_engine import hybrid_ai_ml_engine
 from app.services.unidirectional.features import StreamingFeatureExtractor
 from app.services.unidirectional.protected_networks import classify_packet_direction, load_database_protected_networks
 from app.services.realtime.manager import live_capture
+from app.services.realtime.interface_approvals import interface_approval_sets
+from app.services.performance_evaluation import performance_coordinator
 from app.services.unidirectional import ingestion
 
 _live_feature_extractor: StreamingFeatureExtractor | None = None
@@ -54,6 +59,9 @@ def _submit_live_packet_to_sih(packet: dict) -> bool:
         try:
             feature_record = _live_feature_extractor.consume(packet)
             if feature_record is not None:
+                feature_record["source_type"] = "LIVE_CAPTURE"
+                feature_record["source_provenance"] = "LIVE_CAPTURE"
+                live_capture.record_feature_record(feature_record)
                 hybrid_ai_ml_engine.submit_record_threadsafe(
                     feature_record, source_type="LIVE_SENSOR", source_run_id=capture_id, capture_id=capture_id,
                 )
@@ -73,6 +81,80 @@ def _submit_live_packet_to_sih(packet: dict) -> bool:
     encrypted_accepted = encrypted_traffic_engine.submit_packet_threadsafe(encrypted_packet, "LIVE_SENSOR")
     exfiltration_accepted = exfiltration_detection_engine.submit_packet_threadsafe(packet, "LIVE_SENSOR")
     return ddos_accepted or recon_accepted or botnet_accepted or dns_accepted or encrypted_accepted or exfiltration_accepted
+
+
+def _session_datetime(value: str | None) -> datetime | None:
+    if not value:
+        return None
+    parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    return (parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)).astimezone(timezone.utc).replace(tzinfo=None)
+
+
+def _persist_live_capture_session(snapshot: dict) -> None:
+    """Upsert bounded, payload-free session state from the existing capture manager."""
+    db = SessionLocal()
+    try:
+        capture_id = str(snapshot["capture_session_id"])
+        row = db.get(LiveCaptureSession, capture_id)
+        if row is None:
+            row = LiveCaptureSession(
+                capture_session_id=capture_id,
+                source_provenance="LIVE_CAPTURE",
+                interface_id=str(snapshot.get("interface_id") or "")[:512],
+                interface_name=str(snapshot.get("interface_name") or "")[:255],
+                status=str(snapshot.get("status") or "STARTING"),
+                started_at=_session_datetime(snapshot.get("started_at")) or datetime.now(timezone.utc).replace(tzinfo=None),
+            )
+            db.add(row)
+        row.status = str(snapshot.get("status") or row.status)[:32]
+        row.stopped_at = _session_datetime(snapshot.get("stopped_at"))
+        row.packets_received = max(0, int(snapshot.get("packets_received") or 0))
+        row.bytes_received = max(0, int(snapshot.get("bytes_received") or 0))
+        row.packets_processed = max(0, int(snapshot.get("packets_processed") or 0))
+        row.packets_validated = max(0, int(snapshot.get("packets_validated") or 0))
+        row.queue_drops = max(0, int(snapshot.get("queue_drops") or 0))
+        row.processing_errors = max(0, int(snapshot.get("processing_errors") or 0))
+        row.provider_drops = snapshot.get("provider_drops")
+        row.last_packet_timestamp = snapshot.get("last_packet_timestamp")
+        row.last_error = str(snapshot.get("last_error"))[:512] if snapshot.get("last_error") else None
+        row.feature_records = snapshot.get("feature_records") or []
+        row.feature_records_truncated = bool(snapshot.get("feature_records_truncated"))
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()
+
+
+def _refresh_live_interface_approvals() -> dict:
+    db = SessionLocal()
+    try:
+        approvals = interface_approval_sets(db)
+    finally:
+        db.close()
+    live_capture.set_approved_interface_ids(approvals["approved"], approvals["deployment"])
+    return approvals
+
+
+def _recover_interrupted_live_capture_sessions() -> None:
+    db = SessionLocal()
+    try:
+        rows = db.query(LiveCaptureSession).filter(
+            LiveCaptureSession.status.in_({"STARTING", "WAITING_FOR_TRAFFIC", "RECEIVING", "LIVE", "DEGRADED"})
+        ).all()
+        stopped_at = datetime.now(timezone.utc).replace(tzinfo=None)
+        for row in rows:
+            row.status = "FAILED"
+            row.stopped_at = stopped_at
+            row.last_error = "Backend restarted before this live capture session recorded a clean stop."
+        if rows:
+            db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()
 
 app = FastAPI(title=settings.app_name)
 
@@ -140,7 +222,11 @@ def health():
     capture_status = live_capture.status.lower()
     pcap_status = ingestion.check_storage_health()
     websocket_connections = len(ws_manager.active_connections)
-    provider_status = live_capture.interfaces()
+    try:
+        approvals = _refresh_live_interface_approvals()
+    except Exception:
+        approvals = {"approved": set(), "deployment": set()}
+    provider_status = live_capture.interfaces(approvals["approved"], approvals["deployment"])
     live_sensor_available = bool(
         provider_status.get("available")
         and provider_status.get("allowlist_configured")
@@ -190,8 +276,17 @@ def health():
         "capture": {
             "status": capture_status,
             "interface": live_capture.interface,
+            "interface_name": live_capture.interface_name,
+            "capture_session_id": live_capture.capture_session_id,
             "records_received": live_capture.captured,
+            "bytes_received": live_capture.bytes_captured,
+            "records_processed": live_capture.processed,
             "records_validated": live_capture.validated,
+            "queue_drops": live_capture.dropped,
+            "provider_drops": live_capture.provider_dropped_packets,
+            "processing_errors": live_capture.processing_errors,
+            "session_started_at": live_capture.started_at_utc.isoformat() if live_capture.started_at_utc else None,
+            "session_stopped_at": live_capture.stopped_at_utc.isoformat() if live_capture.stopped_at_utc else None,
             "error": live_capture.error,
             "last_received_packet_timestamp": live_capture.last_received_packet_timestamp,
             "approved_interfaces": provider_status.get("approved_interfaces", []),
@@ -238,11 +333,14 @@ async def on_startup():
     ensure_capture_directional_statistics_column(engine)
     ensure_vulnerability_scan_owner_nullable(engine)
     load_database_protected_networks()
+    _refresh_live_interface_approvals()
+    _recover_interrupted_live_capture_sessions()
     # The existing passive capture manager forwards only aggregate metadata into
     # the SIH engine. It never gives the engine a transmit/control capability.
     # Worker tasks are acquired only by an authorized explicit capture, replay, or ingest action.
     live_capture.set_flow_sink(traffic_engine.submit)
     live_capture.set_packet_sink(_submit_live_packet_to_sih)
+    live_capture.set_session_sink(_persist_live_capture_session)
     def feature9_broadcaster(delegate):
         async def publish(event):
             await delegate(event)
@@ -258,6 +356,7 @@ async def on_startup():
 
 @app.on_event("shutdown")
 async def on_shutdown():
+    await asyncio.to_thread(performance_coordinator.shutdown)
     await hybrid_ai_ml_engine.shutdown()
     await pcap_replay.shutdown()
     await live_capture.stop()

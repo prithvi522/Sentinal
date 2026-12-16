@@ -15,7 +15,7 @@ const tone = {
   MEDIUM: 'text-warning border-warning/40 bg-warning/10',
   LOW: 'text-lime border-lime/40 bg-lime/10',
 };
-const activeCaptureStates = ['STARTING', 'WAITING_FOR_TRAFFIC', 'RECEIVING', 'LIVE'];
+const activeCaptureStates = ['STARTING', 'WAITING_FOR_TRAFFIC', 'RECEIVING', 'LIVE', 'DEGRADED'];
 
 export default function UnidirectionalTraffic() {
   const [data, setData] = useState(null);
@@ -29,10 +29,15 @@ export default function UnidirectionalTraffic() {
   const pcapReplayInput = useRef(null);
   const [error, setError] = useState('');
   const [interfaces, setInterfaces] = useState([]);
+  const [interfaceDetails, setInterfaceDetails] = useState([]);
+  const [canManageLiveCapture, setCanManageLiveCapture] = useState(false);
   const [liveInterface, setLiveInterface] = useState('');
   const [liveStatus, setLiveStatus] = useState(null);
   const [captureProvider, setCaptureProvider] = useState(null);
   const [captureConfigurationReason, setCaptureConfigurationReason] = useState('');
+  const [liveSessions, setLiveSessions] = useState([]);
+  const [featureRecords, setFeatureRecords] = useState([]);
+  const [approvalBusy, setApprovalBusy] = useState('');
 
   const load = useCallback(async () => {
     try {
@@ -76,18 +81,32 @@ export default function UnidirectionalTraffic() {
     let active = true;
     const loadLive = async () => {
       try {
-        const [available, status, replay] = await Promise.all([
+        const [available, status, replay, sessions] = await Promise.all([
           api.get('/unidirectional/live/interfaces'),
           api.get('/unidirectional/live/status'),
           api.get('/unidirectional/replay/pcap/status'),
+          api.get('/unidirectional/live/sessions', { params: { limit: 10 } }),
         ]);
         if (!active) return;
         setInterfaces(available.data.interfaces || []);
+        setInterfaceDetails(available.data.interface_details || []);
+        setCanManageLiveCapture(available.data.can_manage === true);
         setCaptureConfigurationReason(available.data.configuration_reason || '');
         setCaptureProvider(available.data);
-        setLiveInterface((value) => value || available.data.interfaces?.[0] || '');
+        setLiveInterface((value) => available.data.interfaces?.includes(value) ? value : '');
         setLiveStatus(status.data);
         setPcapReplay(replay.data);
+        setLiveSessions(sessions.data.items || []);
+        if (status.data.capture_session_id) {
+          try {
+            const { data: featureData } = await api.get(`/unidirectional/live/sessions/${status.data.capture_session_id}/features`);
+            if (active) setFeatureRecords(featureData.items || []);
+          } catch {
+            if (active) setFeatureRecords([]);
+          }
+        } else {
+          setFeatureRecords([]);
+        }
       } catch {
         if (active) setLiveStatus(null);
       }
@@ -126,9 +145,27 @@ export default function UnidirectionalTraffic() {
         operation === 'start' ? { interface: liveInterface } : undefined,
       );
       setLiveStatus(result);
-      setError(result.error || '');
+      setError(result.request_error || result.error || '');
     } catch (err) {
       setError(err?.response?.data?.detail || 'Unable to update passive live ingestion.');
+    }
+  };
+
+  const updateInterfaceApproval = async (interfaceId, approved) => {
+    setApprovalBusy(interfaceId);
+    try {
+      await api.put('/unidirectional/live/interfaces/approval', { interface_id: interfaceId, approved });
+      const { data: refreshed } = await api.get('/unidirectional/live/interfaces');
+      setInterfaces(refreshed.interfaces || []);
+      setInterfaceDetails(refreshed.interface_details || []);
+      setCaptureProvider(refreshed);
+      setCaptureConfigurationReason(refreshed.configuration_reason || '');
+      setLiveInterface((value) => refreshed.interfaces?.includes(value) ? value : '');
+      setError('');
+    } catch (requestError) {
+      setError(requestError?.response?.data?.detail || 'Interface approval could not be updated.');
+    } finally {
+      setApprovalBusy('');
     }
   };
 
@@ -200,29 +237,58 @@ export default function UnidirectionalTraffic() {
           <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
             <div>
               <p className="text-xs uppercase tracking-[.2em] text-white/45">Live sensor</p>
-              <h2 className="mt-1 font-display text-xl text-cyan">Configured capture interface</h2>
-              <p className="mt-1 text-xs text-white/55">Only interfaces in UNIDIRECTIONAL_ALLOWED_INTERFACES can start capture. Physical receive-only properties must be checked outside the application.</p>
+              <h2 className="mt-1 font-display text-xl text-cyan">Npcap passive capture</h2>
+              <p className="mt-1 max-w-3xl text-xs leading-5 text-white/55">Choose a detected, connected adapter. Administrators must explicitly approve it before capture. This local Wi-Fi adapter is not physically receive-only and does not provide network-wide visibility.</p>
             </div>
             <div className="flex flex-wrap gap-2">
               <select value={liveInterface} onChange={(event) => setLiveInterface(event.target.value)} className="rounded border border-white/20 bg-black/30 px-3 py-2 text-sm text-white">
-                <option value="">Select interface</option>
-                {interfaces.map((name) => <option key={name} value={name}>{name}</option>)}
+                <option value="">Select approved interface</option>
+                {interfaceDetails.filter((item) => item.approved && item.eligible).map((item) => <option key={item.identifier} value={item.identifier}>{item.display_name} · {item.identifier}</option>)}
               </select>
-              <button disabled={!liveInterface || activeCaptureStates.includes(liveStatus?.status)} onClick={() => liveControl('start')} className="rounded border border-lime/40 px-3 py-2 text-sm text-lime disabled:opacity-40">Start passive ingest</button>
-              <button disabled={!activeCaptureStates.includes(liveStatus?.status)} onClick={() => liveControl('stop')} className="rounded border border-danger/40 px-3 py-2 text-sm text-danger disabled:opacity-40">Stop</button>
+              <button disabled={!canManageLiveCapture || !liveInterface || activeCaptureStates.includes(liveStatus?.status)} onClick={() => liveControl('start')} className="rounded border border-lime/40 px-3 py-2 text-sm text-lime disabled:opacity-40">Start passive capture</button>
+              <button disabled={!canManageLiveCapture || !activeCaptureStates.includes(liveStatus?.status)} onClick={() => liveControl('stop')} className="rounded border border-danger/40 px-3 py-2 text-sm text-danger disabled:opacity-40">Stop capture</button>
             </div>
           </div>
-          <p className="mt-3 text-xs text-lime">STATUS: {liveStatus?.status || 'Unavailable'} · queue depth: {liveStatus?.metrics?.queue_depth ?? 'Unavailable'} · packets validated: {liveStatus?.metrics?.packets_validated ?? 'Unavailable'}</p>
+          <p className="mt-3 text-xs text-cyan">STATUS: {liveStatus?.ui_state || (captureProvider?.available ? 'STOPPED' : 'PROVIDER_UNAVAILABLE')} · session: {liveStatus?.capture_session_id || 'None'} · duration: {liveStatus?.metrics?.duration_seconds == null ? 'Unavailable' : `${liveStatus.metrics.duration_seconds}s`}</p>
+          {!canManageLiveCapture && <p className="mt-2 text-sm text-warning">Administrator access is required to approve an interface and start or stop capture.</p>}
           {captureConfigurationReason && <p className="mt-2 text-sm text-warning">{captureConfigurationReason}</p>}
           {liveStatus?.error && <p role="status" className="mt-2 text-sm text-warning">{liveStatus.error}</p>}
-          <div className="mt-3 grid gap-2 text-xs text-white/65 sm:grid-cols-2">
-            <p>Provider: <span className="text-cyan">{captureProvider?.provider || 'Unavailable'}</span> {captureProvider?.provider_version ? `· ${captureProvider.provider_version}` : ''}</p>
+          <div className="mt-3 grid gap-2 text-xs text-white/65 sm:grid-cols-2 lg:grid-cols-3">
+            <p>Provider: <span className="text-cyan">{captureProvider?.provider || 'Unavailable'}</span>{captureProvider?.provider_version ? ` · ${captureProvider.provider_version}` : ''}</p>
             <p>Provider availability: <span className={captureProvider?.available ? 'text-lime' : 'text-warning'}>{captureProvider?.available ? 'Available' : 'Unavailable'}</span></p>
-            <p>Permission: <span className="text-cyan">{liveStatus?.provider?.permission_status || captureProvider?.permission_status || 'Unverified'}</span></p>
-            <p>Approved interfaces: <span className="text-cyan">{captureProvider?.approved_interfaces?.join(', ') || 'None configured'}</span></p>
-            <p>Last packet timestamp: <span className="text-cyan">{liveStatus?.last_received_packet_timestamp || 'None received'}</span></p>
+            <p>Capture permission: <span className="text-cyan">{liveStatus?.provider?.permission_status || captureProvider?.permission_status || 'Unverified'}</span></p>
+            <p>Packets received / processed: <span className="text-cyan">{liveStatus?.metrics?.packets_received ?? 'Unavailable'} / {liveStatus?.metrics?.packets_processed ?? 'Unavailable'}</span></p>
+            <p>Bytes received: <span className="text-cyan">{liveStatus?.metrics?.bytes_received ?? 'Unavailable'}</span></p>
+            <p>Validated / queue drops: <span className="text-cyan">{liveStatus?.metrics?.packets_validated ?? 'Unavailable'} / {liveStatus?.metrics?.queue_drops ?? 'Unavailable'}</span></p>
+            <p>Provider drops: <span className="text-cyan">{liveStatus?.metrics?.provider_dropped_packets ?? 'Unavailable (provider does not report)'}</span></p>
+            <p>Processing errors: <span className="text-cyan">{liveStatus?.metrics?.processing_errors ?? 'Unavailable'}</span></p>
+            <p>Feature 2 live records: <span className="text-cyan">{liveStatus?.feature_records_count ?? 'Unavailable'}{liveStatus?.feature_records_truncated ? ' (retention cap reached)' : ''}</span></p>
+            <p>Last received packet: <span className="text-cyan">{liveStatus?.last_received_packet_timestamp || 'No packet observed'}</span></p>
+            <p>Started / stopped: <span className="text-cyan">{liveStatus?.session_started_at || 'Unavailable'} / {liveStatus?.session_stopped_at || 'Active or not stopped'}</span></p>
           </div>
           {captureProvider?.reason && <p className="mt-2 text-sm text-warning">{captureProvider.reason}</p>}
+          {canManageLiveCapture && <div className="mt-4 rounded-lg border border-white/10 bg-black/20 p-3">
+            <h3 className="text-xs font-semibold text-white/80">Detected interfaces and administrator approval</h3>
+            <div className="mt-2 space-y-2">
+              {interfaceDetails.map((item) => <div key={item.identifier} className="flex flex-col justify-between gap-2 rounded border border-white/10 p-2 sm:flex-row sm:items-center">
+                <div className="min-w-0"><p className="text-xs text-white/80">{item.display_name} · {item.connected === true ? 'Connected' : item.connected === false ? 'Disconnected' : 'Link state unavailable'} · {item.loopback ? 'Loopback' : 'Non-loopback'}</p><p className="mt-1 break-all font-mono text-[10px] text-white/40">{item.identifier}</p></div>
+                {item.approval_source === 'DEPLOYMENT' ? <span className="text-[10px] text-cyan">Deployment approved</span> : <button disabled={approvalBusy === item.identifier || (!item.approved && !item.eligible)} onClick={() => updateInterfaceApproval(item.identifier, !item.approved)} className="shrink-0 rounded border border-white/15 px-2 py-1 text-xs text-white/75 disabled:opacity-40">{approvalBusy === item.identifier ? 'Saving…' : item.approved ? 'Revoke approval' : item.eligible ? 'Approve interface' : 'Not eligible'}</button>}
+              </div>)}
+              {!interfaceDetails.length && <p className="text-xs text-white/45">No Scapy interfaces were detected.</p>}
+            </div>
+          </div>}
+          {liveStatus?.capture_session_id && <div className="mt-4 rounded-lg border border-cyan/15 bg-black/20 p-3">
+            <h3 className="text-xs font-semibold text-cyan">Feature 2 flow records from this live session</h3>
+            <div className="mt-2 space-y-1">{featureRecords.slice(0, 5).map((record) => <p key={record.flow_id} className="break-all text-[10px] text-white/55">{record.flow_id} · {record.flow?.source_ip || 'Unknown'} → {record.flow?.destination_ip || 'Unknown'} · {record.flow?.protocol || 'Unknown'} · {record.feature_groups?.traffic_volume?.cumulative?.packet_count ?? '—'} packets</p>)}
+              {!featureRecords.length && <p className="text-[10px] text-white/40">No Feature 2 flow records have been produced for this session yet.</p>}
+            </div>
+          </div>}
+          <div className="mt-4 rounded-lg border border-white/10 bg-black/20 p-3">
+            <h3 className="text-xs font-semibold text-white/80">Live capture session history</h3>
+            <div className="mt-2 space-y-2">{liveSessions.map((session) => <div key={session.capture_session_id} className="flex flex-col justify-between gap-1 rounded border border-white/10 p-2 text-[10px] sm:flex-row"><span className="break-all text-white/60">{session.interface_name} · {session.capture_session_id} · {session.status} · {session.packets_received} packets / {session.bytes_received} bytes · Feature 2 records {session.feature_records_count}</span><span className="text-white/40">{session.started_at}{session.stopped_at ? ` → ${session.stopped_at}` : ' → active'}</span></div>)}
+              {!liveSessions.length && <p className="text-[10px] text-white/40">No live capture sessions have been saved.</p>}
+            </div>
+          </div>
         </section>
 
         <section className="glass-card border border-lime/20 p-4">

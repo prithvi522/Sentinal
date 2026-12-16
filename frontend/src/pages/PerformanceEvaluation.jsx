@@ -1,0 +1,317 @@
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { Activity, Download, Gauge, Play, RefreshCw, Square, XCircle } from 'lucide-react';
+import { CartesianGrid, Line, LineChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
+import AppShell from '../components/AppShell';
+import { useAuth } from '../context/AuthContext';
+import { api } from '../lib/api';
+
+const fieldNames = ['maximum_records_per_run', 'maximum_duration_seconds', 'progress_update_interval_records', 'resource_sample_interval_ms'];
+const blankConfig = Object.fromEntries(fieldNames.map((key) => [key, '']));
+const initialRequest = { source_classification: 'SYNTHETIC_FIXTURE', feature_code: 'FEATURE2', capture_id: '', record_limit: '', duration_seconds: '', stages: ['FEATURE2_EXTRACTION'] };
+const fmt = (value, digits = 2) => value === null || value === undefined ? 'Unavailable' : Number(value).toLocaleString(undefined, { maximumFractionDigits: digits });
+const time = (value) => value ? new Date(value).toLocaleString() : '—';
+const measureValue = (measure) => measure?.value === null || measure?.value === undefined ? 'Unavailable' : `${fmt(measure.value)} ${measure.unit || ''}`;
+
+function Metric({ label, value, detail }) {
+  return <div className="rounded-xl border border-white/10 bg-black/20 p-4">
+    <p className="text-[10px] uppercase tracking-[0.18em] text-white/45">{label}</p>
+    <p className="mt-2 break-words text-lg font-semibold text-cyan">{value}</p>
+    {detail && <p className="mt-1 text-xs text-white/40">{detail}</p>}
+  </div>;
+}
+
+function getDetail(error) {
+  const detail = error?.response?.data?.detail;
+  if (Array.isArray(detail)) return detail.map((item) => `${item.loc?.slice(-1)[0] || 'field'}: ${item.msg}`).join(' · ');
+  return typeof detail === 'string' ? detail : error?.message || 'Request failed';
+}
+
+export default function PerformanceEvaluation() {
+  const { user } = useAuth();
+  const isAdmin = user?.role === 'admin';
+  const [status, setStatus] = useState(null);
+  const [configuration, setConfiguration] = useState(blankConfig);
+  const [configState, setConfigState] = useState('UNCONFIGURED');
+  const [captures, setCaptures] = useState([]);
+  const [history, setHistory] = useState([]);
+  const [totalRuns, setTotalRuns] = useState(0);
+  const [request, setRequest] = useState(initialRequest);
+  const [baselineId, setBaselineId] = useState('');
+  const [candidateId, setCandidateId] = useState('');
+  const [chartSource, setChartSource] = useState('');
+  const [comparison, setComparison] = useState(null);
+  const [notice, setNotice] = useState('');
+  const [loading, setLoading] = useState(true);
+  const [busy, setBusy] = useState(false);
+
+  const loadData = useCallback(async (loadConfiguration = false) => {
+    const [statusResult, historyResult, captureResult] = await Promise.allSettled([
+      api.get('/unidirectional/performance/status'),
+      api.get('/unidirectional/performance/benchmarks?limit=50&offset=0'),
+      api.get('/unidirectional/performance/captures?limit=50&offset=0'),
+    ]);
+    if (statusResult.status === 'fulfilled') setStatus(statusResult.value.data);
+    else setNotice(getDetail(statusResult.reason));
+    if (historyResult.status === 'fulfilled') {
+      setHistory(historyResult.value.data.items || []);
+      setTotalRuns(historyResult.value.data.total || 0);
+    }
+    if (captureResult.status === 'fulfilled') setCaptures(captureResult.value.data.items || []);
+    if (isAdmin && loadConfiguration) {
+      try {
+        const { data } = await api.get('/unidirectional/performance/configuration');
+        setConfigState(data.state);
+        setConfiguration(data.configuration ? Object.fromEntries(fieldNames.map((key) => [key, String(data.configuration[key])])) : blankConfig);
+      } catch (error) {
+        setConfigState(error?.response?.status === 403 ? 'FORBIDDEN' : 'UNAVAILABLE');
+        if (!notice) setNotice(getDetail(error));
+      }
+    }
+    setLoading(false);
+  }, [isAdmin]);
+
+  useEffect(() => {
+    loadData(true);
+    const timer = window.setInterval(() => loadData(false), 3000);
+    return () => window.clearInterval(timer);
+  }, [loadData]);
+
+  const completed = useMemo(() => history.filter((run) => run.state === 'COMPLETED'), [history]);
+  const availableChartSources = useMemo(() => [...new Set(completed
+    .filter((run) => run.results?.packet_processing?.processing_packets_per_second?.value !== null || run.results?.packet_processing?.processing_megabits_per_second?.value !== null)
+    .map((run) => run.source_classification))], [completed]);
+  const selectedChartSource = chartSource || availableChartSources[0] || '';
+  const chartRows = useMemo(() => completed.filter((run) => run.source_classification === selectedChartSource).slice().reverse().map((run) => ({
+    run: run.run_id.slice(0, 8), source: run.source_classification,
+    pps: run.results?.packet_processing?.processing_packets_per_second?.value ?? null,
+    mbps: run.results?.packet_processing?.processing_megabits_per_second?.value ?? null,
+  })).filter((row) => row.pps !== null || row.mbps !== null), [completed, selectedChartSource]);
+  const activeRun = status?.active_run;
+  const latestResults = completed[0]?.results;
+  const allowedFeatures = request.source_classification === 'SYNTHETIC_FIXTURE'
+    ? ['FEATURE2'] : request.source_classification === 'LIVE_CAPTURE'
+      ? ['FEATURE1'] : Array.from({ length: 11 }, (_, index) => `FEATURE${index + 1}`);
+
+  async function saveConfiguration(event) {
+    event.preventDefault();
+    setNotice('');
+    const payload = {};
+    for (const key of fieldNames) {
+      if (!/^\d+$/.test(configuration[key] || '')) {
+        setNotice(`${key} is required and must be a positive integer.`);
+        return;
+      }
+      const value = Number(configuration[key]);
+      if (!Number.isSafeInteger(value) || value <= 0) {
+        setNotice(`${key} must be a positive safe integer.`);
+        return;
+      }
+      payload[key] = value;
+    }
+    setBusy(true);
+    try {
+      const { data } = await api.put('/unidirectional/performance/configuration', payload);
+      setConfigState(data.state);
+      setConfiguration(Object.fromEntries(fieldNames.map((key) => [key, String(data.configuration[key])])));
+      setNotice(`Benchmark limits saved (configuration version ${data.version}).`);
+      await loadData();
+    } catch (error) { setNotice(getDetail(error)); }
+    finally { setBusy(false); }
+  }
+
+  function changeSource(source) {
+    const next = { ...request, source_classification: source, capture_id: '' };
+    if (source === 'SYNTHETIC_FIXTURE') { next.feature_code = 'FEATURE2'; next.stages = ['FEATURE2_EXTRACTION']; }
+    else if (source === 'LIVE_CAPTURE') { next.feature_code = 'FEATURE1'; next.stages = ['LIVE_CAPTURE_SNAPSHOT']; }
+    else { next.feature_code = 'FEATURE1'; next.stages = ['METADATA_SCAN']; }
+    setRequest(next);
+  }
+
+  function changeFeature(feature) {
+    let stages = ['EXISTING_RUNTIME_METRICS'];
+    if (feature === 'FEATURE1') stages = ['METADATA_SCAN'];
+    if (feature === 'FEATURE2') stages = request.source_classification === 'SYNTHETIC_FIXTURE' ? ['FEATURE2_EXTRACTION'] : ['METADATA_SCAN', 'FEATURE2_EXTRACTION'];
+    if (request.source_classification === 'LIVE_CAPTURE') stages = ['LIVE_CAPTURE_SNAPSHOT'];
+    setRequest({ ...request, feature_code: feature, stages });
+  }
+
+  async function startBenchmark(event) {
+    event.preventDefault();
+    setNotice('');
+    if (!isAdmin) { setNotice('Administrator permission is required to start benchmark runs.'); return; }
+    const recordLimit = Number(request.record_limit);
+    const duration = Number(request.duration_seconds);
+    if (!Number.isSafeInteger(recordLimit) || recordLimit <= 0 || !Number.isSafeInteger(duration) || duration <= 0) {
+      setNotice('Record limit and duration are required positive integers.'); return;
+    }
+    const payload = { ...request, record_limit: recordLimit, duration_seconds: duration };
+    if (payload.source_classification === 'REAL_PCAP' || payload.source_classification === 'REAL_PCAPNG') {
+      if (!payload.capture_id) { setNotice('Select a completed capture before starting.'); return; }
+    } else delete payload.capture_id;
+    setBusy(true);
+    try {
+      const { data } = await api.post('/unidirectional/performance/benchmarks', payload);
+      setNotice(`Benchmark ${data.run_id} was queued as ${data.source_classification}.`);
+      await loadData();
+    } catch (error) { setNotice(getDetail(error)); }
+    finally { setBusy(false); }
+  }
+
+  async function cancelBenchmark(runId) {
+    setBusy(true);
+    try { await api.post(`/unidirectional/performance/benchmarks/${runId}/cancel`); setNotice('Cancellation requested.'); await loadData(); }
+    catch (error) { setNotice(getDetail(error)); }
+    finally { setBusy(false); }
+  }
+
+  async function compareRuns() {
+    setBusy(true);
+    try {
+      const { data } = await api.post('/unidirectional/performance/benchmarks/compare', { baseline_run_id: baselineId, candidate_run_id: candidateId });
+      setComparison(data);
+      if (!data.compatible) setNotice(`Runs are not comparable: ${(data.incompatibilities || []).join(', ')}`);
+    } catch (error) { setNotice(getDetail(error)); }
+    finally { setBusy(false); }
+  }
+
+  async function downloadReport(runId, format) {
+    try {
+      const { data } = await api.get(`/unidirectional/performance/benchmarks/${runId}/export/${format}`, { responseType: 'blob' });
+      const link = document.createElement('a');
+      link.href = URL.createObjectURL(data);
+      link.download = `sih-performance-${runId}.${format}`;
+      link.click();
+      URL.revokeObjectURL(link.href);
+    } catch (error) { setNotice(getDetail(error)); }
+  }
+
+  const showCapturePicker = request.source_classification === 'REAL_PCAP' || request.source_classification === 'REAL_PCAPNG';
+  const selectableCaptures = captures.filter((capture) => capture.provenance_verified && capture.source_classification === request.source_classification);
+  const isRunning = activeRun && ['QUEUED', 'RUNNING'].includes(activeRun.state);
+
+  return <AppShell>
+    <div className="h-full overflow-y-auto p-4 pb-24 text-white md:p-6">
+      <div className="mx-auto max-w-7xl space-y-5">
+        <header className="flex flex-wrap items-center justify-between gap-3">
+          <div><p className="text-xs uppercase tracking-[0.25em] text-cyan/70">SIH26145 · Feature 12</p>
+            <h1 className="mt-1 font-display text-3xl">Performance Evaluation</h1>
+            <p className="mt-2 max-w-3xl text-sm text-white/50">Explicit, bounded measurements of retained metadata, the isolated Feature 2 extractor, and already active passive sensor counters.</p>
+          </div>
+          <button onClick={loadData} className="inline-flex items-center gap-2 rounded-lg border border-cyan/30 px-3 py-2 text-sm text-cyan"><RefreshCw size={15} /> Refresh</button>
+        </header>
+
+        {notice && <div className="flex items-start gap-2 rounded-lg border border-amber-400/25 bg-amber-400/10 p-3 text-sm text-amber-100"><XCircle size={16} className="mt-0.5 shrink-0" />{notice}</div>}
+
+        <section className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+          <Metric label="Measurement status" value={loading ? 'Loading' : status?.history?.state || 'Unavailable'} detail={`${totalRuns} persisted run${totalRuns === 1 ? '' : 's'}`} />
+          <Metric label="Active benchmark" value={isRunning ? activeRun.state : 'None'} detail={isRunning ? activeRun.run_id : 'Workers are never started automatically'} />
+          <Metric label="Passive sensor" value={status?.sources?.live_capture?.status || 'Unavailable'} detail={status?.sources?.live_capture?.available_for_sampling ? 'Can be sampled; Feature 12 will not start it' : 'No active sensor sample available'} />
+          <Metric label="Completed captures" value={fmt(status?.sources?.completed_capture_count, 0)} detail="Select only provenance-verified PCAP metadata" />
+        </section>
+
+        {status?.history?.state === 'NO_PERFORMANCE_DATA' && <div className="rounded-xl border border-cyan/20 bg-cyan/5 p-4 text-sm text-cyan-50">NO_PERFORMANCE_DATA — no benchmark runs are stored yet. Save explicit administrator limits and start a run to create measurements.</div>}
+
+        {isAdmin && <section className="rounded-xl border border-white/10 bg-slate-950/60 p-4">
+          <h2 className="flex items-center gap-2 text-lg font-semibold"><Gauge size={18} className="text-cyan" /> Administrator benchmark limits</h2>
+          <p className="mt-1 text-xs text-white/45">State: {configState}. All values are required; no operating limits are prefilled when configuration is missing.</p>
+          <form onSubmit={saveConfiguration} className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+            {fieldNames.map((key) => <label key={key} className="text-xs text-white/60">{key.replaceAll('_', ' ')}
+              <input type="number" min="1" step="1" required value={configuration[key] || ''} onChange={(event) => setConfiguration({ ...configuration, [key]: event.target.value })}
+                className="mt-1 w-full rounded border border-white/15 bg-black/40 px-3 py-2 text-sm text-white" />
+            </label>)}
+            <div className="flex items-end"><button disabled={busy} className="rounded-lg bg-cyan px-4 py-2 text-sm font-semibold text-black disabled:opacity-50">Save limits</button></div>
+          </form>
+          {status?.configuration?.errors?.map((error) => <p key={error} className="mt-2 text-xs text-amber-200">{error}</p>)}
+        </section>}
+
+        <section className="grid gap-4 xl:grid-cols-[minmax(0,1.1fr)_minmax(350px,.9fr)]">
+          <form onSubmit={startBenchmark} className="rounded-xl border border-white/10 bg-slate-950/60 p-4">
+            <h2 className="flex items-center gap-2 text-lg font-semibold"><Play size={17} className="text-cyan" /> Explicit benchmark run</h2>
+            {!isAdmin && <p className="mt-2 text-xs text-amber-200">Read-only access. Administrator role is required to configure, start, or cancel runs.</p>}
+            <div className="mt-4 grid gap-3 sm:grid-cols-2">
+              <label className="text-xs text-white/60">Source classification<select disabled={request.source_classification === 'LIVE_CAPTURE' && !status?.sources?.live_capture?.available_for_sampling} value={request.source_classification} onChange={(event) => changeSource(event.target.value)} className="mt-1 w-full rounded border border-white/15 bg-black/40 px-3 py-2 text-sm text-white">
+                <option value="SYNTHETIC_FIXTURE">SYNTHETIC_FIXTURE · isolated extractor</option>
+                <option value="LIVE_CAPTURE">LIVE_CAPTURE · sample active sensor</option>
+                <option value="REAL_PCAP">REAL_PCAP · completed capture metadata</option>
+                <option value="REAL_PCAPNG">REAL_PCAPNG · completed capture metadata</option>
+              </select></label>
+              <label className="text-xs text-white/60">Feature<select value={request.feature_code} onChange={(event) => changeFeature(event.target.value)} className="mt-1 w-full rounded border border-white/15 bg-black/40 px-3 py-2 text-sm text-white">
+                {allowedFeatures.map((feature) => <option key={feature} value={feature}>{feature}</option>)}
+              </select></label>
+              {showCapturePicker && <label className="text-xs text-white/60 sm:col-span-2">Verified completed capture<select required value={request.capture_id} onChange={(event) => setRequest({ ...request, capture_id: event.target.value })} className="mt-1 w-full rounded border border-white/15 bg-black/40 px-3 py-2 text-sm text-white">
+                <option value="">Select capture</option>{selectableCaptures.map((capture) => <option key={capture.capture_id} value={capture.capture_id}>{capture.file_name} · {fmt(capture.metadata_record_count, 0)} retained records</option>)}
+              </select>{selectableCaptures.length === 0 && <span className="mt-1 block text-amber-200/70">No provenance-verified completed capture is available for this type.</span>}</label>}
+              <label className="text-xs text-white/60">Record limit<input required type="number" min="1" step="1" value={request.record_limit} onChange={(event) => setRequest({ ...request, record_limit: event.target.value })} className="mt-1 w-full rounded border border-white/15 bg-black/40 px-3 py-2 text-sm text-white" /></label>
+              <label className="text-xs text-white/60">Duration (seconds)<input required type="number" min="1" step="1" value={request.duration_seconds} onChange={(event) => setRequest({ ...request, duration_seconds: event.target.value })} className="mt-1 w-full rounded border border-white/15 bg-black/40 px-3 py-2 text-sm text-white" /></label>
+              <div className="sm:col-span-2 rounded border border-white/10 bg-black/20 p-3 text-xs text-white/45">Stages: {request.stages.join(', ')}. Synthetic fixtures never run detection engines and are not capacity claims. Offline runs are blocked while ingestion, replay, or the passive sensor is active.</div>
+              <button disabled={busy || !isAdmin || configState !== 'CONFIGURED'} className="inline-flex items-center justify-center gap-2 rounded-lg bg-cyan px-4 py-2 text-sm font-semibold text-black disabled:opacity-40"><Play size={14} /> Start benchmark</button>
+            </div>
+          </form>
+
+          <div className="rounded-xl border border-white/10 bg-slate-950/60 p-4">
+            <h2 className="flex items-center gap-2 text-lg font-semibold"><Activity size={18} className="text-cyan" /> Current execution</h2>
+            {isRunning ? <>
+              <div className="mt-3 flex items-center justify-between gap-2 text-sm"><span>{activeRun.source_classification} · {activeRun.feature_code}</span>{isAdmin && <button disabled={busy} onClick={() => cancelBenchmark(activeRun.run_id)} className="inline-flex items-center gap-1 rounded border border-rose-400/30 px-2 py-1 text-xs text-rose-200"><Square size={12} /> Cancel</button>}</div>
+              <p className="mt-2 break-all text-xs text-white/40">{activeRun.run_id} · {activeRun.progress?.phase}</p>
+              <div className="mt-3 h-2 overflow-hidden rounded bg-white/10"><div className="h-full bg-cyan transition-all" style={{ width: `${Math.min(100, activeRun.progress?.percent || 0)}%` }} /></div>
+              <p className="mt-1 text-right text-xs text-white/45">{fmt(activeRun.progress?.records_processed, 0)} / {fmt(activeRun.progress?.records_total, 0)} records · {fmt(activeRun.progress?.percent, 1)}%</p>
+            </> : <p className="mt-3 text-sm text-white/45">No active benchmark run.</p>}
+          </div>
+        </section>
+
+        <section className="grid gap-4 lg:grid-cols-2">
+          <div className="rounded-xl border border-white/10 bg-slate-950/60 p-4">
+            <div className="flex flex-wrap items-center justify-between gap-2"><h2 className="text-lg font-semibold">Throughput by completed run</h2>{availableChartSources.length > 1 && <label className="text-xs text-white/50">Source<select value={selectedChartSource} onChange={(event) => setChartSource(event.target.value)} className="ml-2 rounded border border-white/15 bg-black/40 px-2 py-1 text-white">{availableChartSources.map((source) => <option key={source}>{source}</option>)}</select></label>}</div>
+            {chartRows.length ? <div className="mt-3 h-64"><ResponsiveContainer width="100%" height="100%"><LineChart data={chartRows} margin={{ top: 5, right: 12, bottom: 5, left: 0 }}><CartesianGrid strokeDasharray="3 3" stroke="#ffffff18" /><XAxis dataKey="run" stroke="#94a3b8" /><YAxis yAxisId="pps" stroke="#22d3ee" /><YAxis yAxisId="mbps" orientation="right" stroke="#a78bfa" /><Tooltip contentStyle={{ background: '#0b1220', border: '1px solid #334155' }} /><Line yAxisId="pps" type="monotone" dataKey="pps" name="Processing packets/s" stroke="#22d3ee" connectNulls={false} /><Line yAxisId="mbps" type="monotone" dataKey="mbps" name="Processing Mbps" stroke="#a78bfa" connectNulls={false} /></LineChart></ResponsiveContainer></div> : <p className="mt-3 text-sm text-white/40">NO_PERFORMANCE_DATA — no completed runs have numeric throughput measurements.</p>}
+            <p className="mt-2 text-[11px] text-white/35">Synthetic fixtures are visibly identified in history and must not be interpreted as deployment capacity.</p>
+          </div>
+          <div className="rounded-xl border border-white/10 bg-slate-950/60 p-4">
+            <h2 className="text-lg font-semibold">Latest actual measurements</h2>
+            {latestResults ? <div className="mt-3 grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+              <Metric label="Processing throughput" value={measureValue(latestResults.packet_processing?.processing_packets_per_second)} detail="Benchmark worker processing time" />
+              <Metric label="Processing bandwidth" value={measureValue(latestResults.packet_processing?.processing_megabits_per_second)} detail="Unavailable if processed bytes are not counted" />
+              <Metric label="Capture-time rate" value={measureValue(latestResults.capture_time_rate?.packets_per_second)} detail={latestResults.capture_time_rate?.timestamp_source || 'Observed timestamps only'} />
+              <Metric label="Feature extraction p50" value={measureValue(latestResults.latency?.feature2_extraction?.median)} detail={`${latestResults.latency?.feature2_extraction?.sample_count ?? 0} measured samples`} />
+              <Metric label="Worker CPU" value={measureValue(latestResults.resources?.cpu_utilization)} detail={latestResults.resources?.cpu_scope || 'Measurement scope unavailable'} />
+              <Metric label="Sampled peak process memory" value={measureValue(latestResults.resources?.process_memory_peak_sampled)} detail={latestResults.resources?.peak_memory_semantics || 'Sampling semantics unavailable'} />
+              <Metric label="Queue depth" value={measureValue(latestResults.queue?.current_depth)} detail={`Observed drops: ${measureValue(latestResults.dropped_packets)}`} />
+              <Metric label="Capture lookup" value={measureValue(latestResults.database?.capture_lookup_duration)} detail="Measured database query duration" />
+              <Metric label="Feature snapshot query" value={measureValue(latestResults.database?.feature_metric_snapshot_duration)} detail="Measured database query duration" />
+              <Metric label="Final result commit" value={measureValue(latestResults.database?.final_result_commit_duration)} detail="Initial full summary commit; timing value is saved in a follow-up update" />
+            </div> : <p className="mt-3 text-sm text-white/40">No persisted benchmark result is available.</p>}
+          </div>
+        </section>
+
+        <section className="rounded-xl border border-white/10 bg-slate-950/60 p-4">
+          <h2 className="text-lg font-semibold">Feature-wise performance</h2>
+          {latestResults?.feature_wise ? <div className="mt-3 overflow-x-auto"><table className="w-full min-w-[700px] text-left text-xs"><thead className="text-white/40"><tr><th className="p-2">Feature</th><th className="p-2">Availability</th><th className="p-2">Persisted or measured values</th></tr></thead><tbody>
+            {Object.entries(latestResults.feature_wise).map(([feature, metrics]) => <tr key={feature} className="border-t border-white/5 align-top"><td className="p-2 font-semibold">{feature}</td><td className="p-2">{metrics.state || 'UNAVAILABLE'}</td><td className="p-2 text-white/55">{Object.entries(metrics).filter(([key, value]) => key !== 'state' && key !== 'reason' && (typeof value !== 'object' || value?.availability)).map(([key, value]) => <span key={key} className="mr-3 inline-block">{key.replaceAll('_', ' ')}: {typeof value === 'object' ? measureValue(value) : typeof value === 'string' ? value : fmt(value, 0)}</span>)}{metrics.reason && <span className="text-white/35">{metrics.reason}</span>}</td></tr>)}
+          </tbody></table></div> : <p className="mt-3 text-sm text-white/40">Feature-specific measurements are unavailable until a completed run exists.</p>}
+        </section>
+
+        <section className="rounded-xl border border-white/10 bg-slate-950/60 p-4">
+          <div className="flex flex-wrap items-center justify-between gap-3"><h2 className="text-lg font-semibold">Benchmark history <span className="text-sm font-normal text-white/40">({totalRuns})</span></h2><span className="text-xs text-white/40">Page 1 · 50 most recent</span></div>
+          <div className="mt-3 overflow-x-auto"><table className="w-full min-w-[850px] text-left text-xs"><thead className="text-white/40"><tr><th className="p-2">Source</th><th className="p-2">Feature / stages</th><th className="p-2">State</th><th className="p-2">Records</th><th className="p-2">Processing PPS</th><th className="p-2">Started</th><th className="p-2">Report</th></tr></thead><tbody>
+            {history.map((run) => <tr key={run.run_id} className="border-t border-white/5"><td className="p-2"><span className={run.source_classification === 'SYNTHETIC_FIXTURE' ? 'text-amber-200' : 'text-cyan-100'}>{run.source_classification}</span><p className="mt-1 text-[10px] text-white/35">{run.capture_id || run.run_id.slice(0, 8)}</p></td><td className="p-2">{run.feature_code}<p className="mt-1 text-[10px] text-white/35">{(run.stages || []).join(', ')}</p></td><td className="p-2">{run.state}</td><td className="p-2">{fmt(run.results?.source_measurement?.records_processed ?? run.progress?.records_processed, 0)}</td><td className="p-2">{measureValue(run.results?.packet_processing?.processing_packets_per_second)}</td><td className="p-2">{time(run.started_at || run.created_at)}</td><td className="p-2">{run.state === 'COMPLETED' ? <div className="flex gap-2">{['json', 'csv', 'pdf'].map((format) => <button key={format} onClick={() => downloadReport(run.run_id, format)} title={`Export ${format}`} className="inline-flex items-center gap-1 rounded border border-white/10 px-2 py-1 text-cyan"><Download size={11} />{format.toUpperCase()}</button>)}</div> : '—'}</td></tr>)}
+          </tbody></table>{!history.length && <p className="p-4 text-center text-sm text-white/40">NO_PERFORMANCE_DATA</p>}</div>
+        </section>
+
+        <section className="rounded-xl border border-white/10 bg-slate-950/60 p-4">
+          <h2 className="text-lg font-semibold">Compatible run comparison</h2>
+          <div className="mt-3 flex flex-wrap items-end gap-3">
+            <label className="min-w-56 flex-1 text-xs text-white/50">Baseline<select value={baselineId} onChange={(event) => setBaselineId(event.target.value)} className="mt-1 w-full rounded border border-white/15 bg-black/40 px-3 py-2 text-sm text-white"><option value="">Select completed run</option>{completed.map((run) => <option key={run.run_id} value={run.run_id}>{run.source_classification} · {run.run_id.slice(0, 8)}</option>)}</select></label>
+            <label className="min-w-56 flex-1 text-xs text-white/50">Candidate<select value={candidateId} onChange={(event) => setCandidateId(event.target.value)} className="mt-1 w-full rounded border border-white/15 bg-black/40 px-3 py-2 text-sm text-white"><option value="">Select completed run</option>{completed.map((run) => <option key={run.run_id} value={run.run_id}>{run.source_classification} · {run.run_id.slice(0, 8)}</option>)}</select></label>
+            <button disabled={busy || !baselineId || !candidateId} onClick={compareRuns} className="rounded-lg border border-cyan/30 px-4 py-2 text-sm text-cyan disabled:opacity-40">Compare</button>
+          </div>
+          {comparison && <div className="mt-4"><p className={`text-sm ${comparison.compatible ? 'text-emerald-200' : 'text-amber-200'}`}>{comparison.compatible ? 'Compatible workloads' : `Incompatible: ${(comparison.incompatibilities || []).join(', ')}`}</p><div className="mt-2 grid gap-2 md:grid-cols-3">{Object.entries(comparison.comparisons || {}).map(([name, item]) => <Metric key={name} label={name.replaceAll('_', ' ')} value={item.difference === null ? 'Unavailable' : fmt(item.difference)} detail={item.improvement_percent === null ? item.reason : `${fmt(item.improvement_percent)}% change`} />)}</div></div>}
+        </section>
+
+        <section className="rounded-xl border border-white/10 bg-slate-950/60 p-4 text-xs leading-relaxed text-white/45">
+          <h2 className="mb-2 text-sm font-semibold text-white/75">Measurement provenance and limitations</h2>
+          <p>Offline capture runs read Feature 1 retained packet metadata; Feature 1 does not retain the original PCAP file, so parser/upload duration is unavailable. Feature 2 extraction runs are isolated. Feature 3–11 are read from persisted capture-correlated records and only expose latency where that module stored an actual timing. LIVE_CAPTURE samples existing counters and does not start a sensor. Receive bytes are not reported as processed bytes.</p>
+          <p className="mt-2">Capture-time rate uses the observed packet timestamp span. Processing throughput uses a monotonic benchmark clock. Test fixture throughput is not a production capacity result. Queue wait time, some detector timings, database query breakdowns, and measurement overhead remain unavailable when existing instrumentation does not expose them.</p>
+        </section>
+      </div>
+    </div>
+  </AppShell>;
+}

@@ -1,13 +1,16 @@
 import hashlib
 from pathlib import Path
 from uuid import uuid4
-from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel, Field
+from sqlalchemy.orm import Session
 
-from app.api.deps import get_current_user
+from app.api.deps import get_current_user, require_role
+from app.db.session import get_db
+from app.models.traffic_capture import LiveCaptureInterfaceApproval, LiveCaptureSession
 from app.models.user import User
 from app.services.unidirectional.engine import SCENARIOS, traffic_engine
-from app.schemas.unidirectional import NormalizedFlow, ReplayRequest
+from app.schemas.unidirectional import LiveCaptureInterfaceApprovalRequest, NormalizedFlow, ReplayRequest
 from app.core.config import settings
 from app.services.realtime.manager import live_capture
 from app.services.unidirectional import ingestion
@@ -19,10 +22,45 @@ from app.services.unidirectional.dns_detection import dns_detection_engine
 from app.services.unidirectional.encrypted_traffic import encrypted_traffic_engine
 from app.services.unidirectional.exfiltration_detection import exfiltration_detection_engine
 from app.services.unidirectional.ai_ml_engine import hybrid_ai_ml_engine
+from app.services.realtime.interface_approvals import interface_approval_sets
 
 
 router = APIRouter()
 live_capture.set_packet_sink(ddos_detection_engine.submit_packet_threadsafe)
+require_live_capture_admin = require_role({"admin"})
+
+
+def _load_live_interface_approvals(db: Session) -> dict:
+    approvals = interface_approval_sets(db)
+    live_capture.set_approved_interface_ids(approvals["approved"], approvals["deployment"])
+    return approvals
+
+
+def _live_session_payload(session: LiveCaptureSession, include_features: bool = False) -> dict:
+    feature_records = session.feature_records or []
+    payload = {
+        "capture_session_id": session.capture_session_id,
+        "source_provenance": session.source_provenance,
+        "interface_id": session.interface_id,
+        "interface_name": session.interface_name,
+        "status": session.status,
+        "started_at": session.started_at.isoformat() if session.started_at else None,
+        "stopped_at": session.stopped_at.isoformat() if session.stopped_at else None,
+        "packets_received": session.packets_received,
+        "bytes_received": session.bytes_received,
+        "packets_processed": session.packets_processed,
+        "packets_validated": session.packets_validated,
+        "queue_drops": session.queue_drops,
+        "processing_errors": session.processing_errors,
+        "provider_drops": session.provider_drops,
+        "last_packet_timestamp": session.last_packet_timestamp,
+        "last_error": session.last_error,
+        "feature_records_count": len(feature_records),
+        "feature_records_truncated": session.feature_records_truncated,
+    }
+    if include_features:
+        payload["feature_records"] = feature_records
+    return payload
 
 
 class DemoRequest(BaseModel):
@@ -77,71 +115,123 @@ class FlowBatch(BaseModel):
     flows: list[NormalizedFlow] = Field(min_length=1, max_length=1000)
 
 @router.get("/live/status")
-def live_status(_: User = Depends(get_current_user)):
-    return live_capture.overview()
+def live_status(_: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    approvals = _load_live_interface_approvals(db)
+    return live_capture.overview(approvals["approved"])
 
 @router.get("/live/interfaces")
-def live_interfaces(_: User = Depends(get_current_user)):
-    return live_capture.interfaces()
+def live_interfaces(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    approvals = _load_live_interface_approvals(db)
+    is_admin = user.role == "admin"
+    result = live_capture.interfaces(
+        approvals["approved"], approvals["deployment"], include_unapproved=is_admin,
+    )
+    result["can_manage"] = is_admin
+    result["approval_database_available"] = approvals["database_available"]
+    result["capture_notice"] = (
+        "This normal Wi-Fi adapter is a local development observation point. The application cannot verify receive-only hardware or network-wide visibility."
+    )
+    return result
+
+
+@router.put("/live/interfaces/approval")
+def set_live_interface_approval(
+    payload: LiveCaptureInterfaceApprovalRequest,
+    user: User = Depends(require_live_capture_admin),
+    db: Session = Depends(get_db),
+):
+    approvals = _load_live_interface_approvals(db)
+    discovered = live_capture.interfaces(
+        approvals["approved"], approvals["deployment"], include_unapproved=True,
+    )
+    selected = next((item for item in discovered["detected_interfaces"] if item["identifier"] == payload.interface_id), None)
+    if payload.approved:
+        if selected is None:
+            raise HTTPException(status_code=404, detail="The requested interface is not currently detected by Scapy/Npcap.")
+        if selected["loopback"] or selected["connected"] is not True or not selected["eligible"]:
+            raise HTTPException(status_code=409, detail="Only connected, non-loopback interfaces with a verified active provider can be approved.")
+        if selected["approval_source"] == "DEPLOYMENT":
+            return {"interface_id": payload.interface_id, "approved": True, "approval_source": "DEPLOYMENT"}
+        row = db.get(LiveCaptureInterfaceApproval, payload.interface_id)
+        if row is None:
+            db.add(LiveCaptureInterfaceApproval(interface_id=payload.interface_id, approved_by_user_id=user.id))
+        else:
+            row.approved_by_user_id = user.id
+        db.commit()
+    else:
+        if selected and selected["approval_source"] == "DEPLOYMENT":
+            raise HTTPException(status_code=409, detail="This interface remains approved by deployment configuration; remove it from UNIDIRECTIONAL_ALLOWED_INTERFACES to revoke that approval.")
+        row = db.get(LiveCaptureInterfaceApproval, payload.interface_id)
+        if row is not None:
+            db.delete(row)
+            db.commit()
+
+    approvals = _load_live_interface_approvals(db)
+    refreshed = live_capture.interfaces(
+        approvals["approved"], approvals["deployment"], include_unapproved=True,
+    )
+    selected = next((item for item in refreshed["detected_interfaces"] if item["identifier"] == payload.interface_id), None)
+    return {
+        "interface_id": payload.interface_id,
+        "approved": bool(selected and selected["approved"]),
+        "approval_source": selected.get("approval_source") if selected else None,
+        "approved_by_user_id": user.id if payload.approved and selected and selected["approval_source"] == "ADMIN" else None,
+    }
 
 @router.post("/live/start")
-async def live_start(payload: LiveFeedRequest, _: User = Depends(get_current_user)):
-    """Start observation on a local TAP/data-diode ingest NIC only."""
-    interface_status = live_capture.interfaces()
-    if not interface_status.get("available") or payload.interface not in interface_status.get("approved_interfaces", []):
-        return await live_capture.start(payload.interface)
-    ddos_start = await ddos_detection_engine.start_source("LIVE_SENSOR")
-    recon_start = await recon_detection_engine.start_source("LIVE_SENSOR")
-    botnet_start = await botnet_detection_engine.start_source("LIVE_SENSOR")
-    dns_start = await dns_detection_engine.start_source("LIVE_SENSOR")
-    encrypted_start = await encrypted_traffic_engine.start_source("LIVE_SENSOR")
-    exfiltration_start = await exfiltration_detection_engine.start_source("LIVE_SENSOR")
-    await traffic_engine.start_workers("live_sensor")
-    result = await live_capture.start(payload.interface)
-    feature9_start = await hybrid_ai_ml_engine.start_source(
-        "LIVE_SENSOR", source_run_id=str(live_capture.capture_session_id or "live-sensor"),
-        capture_id=live_capture.capture_session_id,
+async def live_start(
+    payload: LiveFeedRequest,
+    user: User = Depends(require_live_capture_admin),
+    db: Session = Depends(get_db),
+):
+    """Start an explicitly approved passive capture; no capture begins at startup."""
+    approvals = _load_live_interface_approvals(db)
+    pipeline: dict[str, Any] = {"attempted": False}
+
+    async def prepare_pipeline() -> None:
+        pipeline["attempted"] = True
+        pipeline["ddos"] = await ddos_detection_engine.start_source("LIVE_SENSOR")
+        pipeline["recon"] = await recon_detection_engine.start_source("LIVE_SENSOR")
+        pipeline["botnet"] = await botnet_detection_engine.start_source("LIVE_SENSOR")
+        pipeline["dns"] = await dns_detection_engine.start_source("LIVE_SENSOR")
+        pipeline["encrypted"] = await encrypted_traffic_engine.start_source("LIVE_SENSOR")
+        pipeline["exfiltration"] = await exfiltration_detection_engine.start_source("LIVE_SENSOR")
+        await traffic_engine.start_workers("live_sensor")
+        pipeline["feature9"] = await hybrid_ai_ml_engine.start_source(
+            "LIVE_SENSOR", source_run_id=str(live_capture.capture_session_id),
+            capture_id=live_capture.capture_session_id,
+        )
+
+    result = await live_capture.start(
+        payload.interface, approvals["approved"], before_capture_start=prepare_pipeline,
     )
-    if result.get("status") not in {"STARTING", "WAITING_FOR_TRAFFIC", "RECEIVING", "LIVE"}:
-        if feature9_start.get("started"):
-            await hybrid_ai_ml_engine.stop_source("LIVE_SENSOR", source_run_id=feature9_start["source_run_id"])
+    if result.get("request_status") == "INTERFACE_IN_USE":
+        raise HTTPException(status_code=409, detail=result.get("request_error"))
+    if result.get("session_started") and not result.get("capture_active") and pipeline["attempted"]:
+        run_id = str(live_capture.capture_session_id or "live-sensor")
+        await hybrid_ai_ml_engine.stop_source("LIVE_SENSOR", source_run_id=run_id)
         await traffic_engine.stop_workers("live_sensor")
-        if ddos_start.get("started"):
-            await ddos_detection_engine.stop_source("LIVE_SENSOR")
-        if recon_start.get("started"):
-            await recon_detection_engine.stop_source("LIVE_SENSOR")
-        if botnet_start.get("started"):
-            await botnet_detection_engine.stop_source("LIVE_SENSOR")
-        if dns_start.get("started"):
-            await dns_detection_engine.stop_source("LIVE_SENSOR")
-        if encrypted_start.get("started"):
-            await encrypted_traffic_engine.stop_source("LIVE_SENSOR")
-        if exfiltration_start.get("started"):
-            await exfiltration_detection_engine.stop_source("LIVE_SENSOR", cancelled=True)
-    result["reconnaissance"] = {
-        "started": recon_start.get("started", False),
-        "reason": recon_start.get("reason"),
-        "status": recon_detection_engine.status(),
-    }
-    result["botnet_c2"] = {
-        "started": botnet_start.get("started", False),
-        "reason": botnet_start.get("reason"),
-        "status": botnet_detection_engine.status(),
-    }
-    result["dns_detection"] = {
-        "started": dns_start.get("started", False),
-        "reason": dns_start.get("reason"),
-        "status": dns_detection_engine.status(),
-    }
-    result["encrypted_traffic"] = {"started": encrypted_start.get("started", False), "reason": encrypted_start.get("reason")}
-    result["data_exfiltration_detection"] = {
-        "started": exfiltration_start.get("started", False), "reason": exfiltration_start.get("reason"),
-    }
-    result["ai_ml_detection"] = feature9_start
+        await ddos_detection_engine.stop_source("LIVE_SENSOR")
+        await recon_detection_engine.stop_source("LIVE_SENSOR")
+        await botnet_detection_engine.stop_source("LIVE_SENSOR")
+        await dns_detection_engine.stop_source("LIVE_SENSOR")
+        await encrypted_traffic_engine.stop_source("LIVE_SENSOR")
+        await exfiltration_detection_engine.stop_source("LIVE_SENSOR", cancelled=True)
+    if pipeline["attempted"] and result.get("capture_active"):
+        result["reconnaissance"] = {
+            "started": pipeline["recon"].get("started", False),
+            "reason": pipeline["recon"].get("reason"),
+            "status": recon_detection_engine.status(),
+        }
+        result["botnet_c2"] = {"started": pipeline["botnet"].get("started", False), "reason": pipeline["botnet"].get("reason"), "status": botnet_detection_engine.status()}
+        result["dns_detection"] = {"started": pipeline["dns"].get("started", False), "reason": pipeline["dns"].get("reason"), "status": dns_detection_engine.status()}
+        result["encrypted_traffic"] = {"started": pipeline["encrypted"].get("started", False), "reason": pipeline["encrypted"].get("reason")}
+        result["data_exfiltration_detection"] = {"started": pipeline["exfiltration"].get("started", False), "reason": pipeline["exfiltration"].get("reason")}
+        result["ai_ml_detection"] = pipeline["feature9"]
     return result
 
 @router.post("/live/stop")
-async def live_stop(_: User = Depends(get_current_user)):
+async def live_stop(_: User = Depends(require_live_capture_admin)):
     feature9_run_id = str(live_capture.capture_session_id or "live-sensor")
     result = await live_capture.stop()
     await hybrid_ai_ml_engine.stop_source("LIVE_SENSOR", source_run_id=feature9_run_id)
@@ -153,6 +243,35 @@ async def live_stop(_: User = Depends(get_current_user)):
     await encrypted_traffic_engine.stop_source("LIVE_SENSOR")
     await exfiltration_detection_engine.stop_source("LIVE_SENSOR")
     return result
+
+
+@router.get("/live/sessions")
+def live_capture_sessions(
+    limit: int = Query(20, ge=1, le=100),
+    _: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    rows = db.query(LiveCaptureSession).order_by(LiveCaptureSession.started_at.desc()).limit(limit).all()
+    return {"items": [_live_session_payload(row) for row in rows], "limit": limit}
+
+
+@router.get("/live/sessions/{capture_session_id}/features")
+def live_capture_features(
+    capture_session_id: str,
+    _: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    session = db.get(LiveCaptureSession, capture_session_id)
+    if session is None:
+        raise HTTPException(status_code=404, detail="Live capture session not found")
+    return {
+        "capture_session_id": session.capture_session_id,
+        "source_provenance": session.source_provenance,
+        "feature_schema_version": ingestion.FEATURE_SCHEMA_VERSION,
+        "items": session.feature_records or [],
+        "total_items": len(session.feature_records or []),
+        "truncated": session.feature_records_truncated,
+    }
 
 @router.post("/analyze-flow")
 async def analyze_flow(payload: NormalizedFlow, _: User = Depends(get_current_user)):

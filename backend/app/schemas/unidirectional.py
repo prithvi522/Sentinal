@@ -54,3 +54,8 @@ class StandardAlert(BaseModel):
 class ReplayRequest(BaseModel):
     scenarios: list[str] = Field(default_factory=lambda: ["ddos", "c2", "dga", "dns-tunnel", "port-scan", "exfiltration"])
     speed: float = Field(1, ge=.5, le=100)
+
+
+class LiveCaptureInterfaceApprovalRequest(BaseModel):
+    interface_id: str = Field(min_length=1, max_length=512)
+    approved: bool

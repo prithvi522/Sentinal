@@ -130,7 +130,7 @@ def update_protected_network_configuration(
         raise HTTPException(status_code=409, detail="Stop active data exfiltration analysis before changing protected networks.")
     if ingestion.processing_active():
         raise HTTPException(status_code=409, detail="Wait for the active Feature 1 capture to finish before changing protected networks.")
-    if str(live_capture.status).upper() in {"STARTING", "WAITING_FOR_TRAFFIC", "RECEIVING", "LIVE"}:
+    if str(live_capture.status).upper() in {"STARTING", "WAITING_FOR_TRAFFIC", "RECEIVING", "LIVE", "DEGRADED"}:
         raise HTTPException(status_code=409, detail="Stop the live sensor before changing protected networks.")
     if pcap_replay.task and not pcap_replay.task.done():
         raise HTTPException(status_code=409, detail="Stop PCAP replay before changing protected networks.")

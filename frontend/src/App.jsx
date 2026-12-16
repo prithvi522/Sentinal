@@ -41,6 +41,8 @@ const ExfiltrationDetection = lazy(() => import('./pages/ExfiltrationDetection')
 const AiMlEngine = lazy(() => import('./pages/AiMlEngine'));
 const SihThreatIntelligence = lazy(() => import('./pages/SihThreatIntelligence'));
 const IncidentManagement = lazy(() => import('./pages/IncidentManagement'));
+const PerformanceEvaluation = lazy(() => import('./pages/PerformanceEvaluation'));
+const OneWaySafety = lazy(() => import('./pages/OneWaySafety'));
 
 function RouteFallback() {
   return (
@@ -96,6 +98,8 @@ export default function App() {
       { path: '/unidirectional-defense/ai-ml-engine', element: <ProtectedRoute><AiMlEngine /></ProtectedRoute>, errorElement: <RouteError /> },
       { path: '/unidirectional-defense/threat-intelligence', element: <ProtectedRoute><SihThreatIntelligence /></ProtectedRoute>, errorElement: <RouteError /> },
       { path: '/unidirectional-defense/incident-management', element: <ProtectedRoute><IncidentManagement /></ProtectedRoute>, errorElement: <RouteError /> },
+      { path: '/unidirectional-defense/performance-evaluation', element: <ProtectedRoute><PerformanceEvaluation /></ProtectedRoute>, errorElement: <RouteError /> },
+      { path: '/unidirectional-defense/one-way-safety', element: <ProtectedRoute><OneWaySafety /></ProtectedRoute>, errorElement: <RouteError /> },
       { path: '/voice-assistant', element: <ProtectedRoute><VoiceAssistant /></ProtectedRoute>, errorElement: <RouteError /> },
       { path: '/soc-activity-feed', element: <ProtectedRoute><SocActivityFeed /></ProtectedRoute>, errorElement: <RouteError /> },
       { path: '/integrity-monitor', element: <ProtectedRoute><IntegrityMonitor /></ProtectedRoute>, errorElement: <RouteError /> },

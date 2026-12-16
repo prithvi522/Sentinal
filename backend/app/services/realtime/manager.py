@@ -3,9 +3,11 @@ from __future__ import annotations
 import asyncio
 import ctypes
 import ctypes.util
+import hashlib
 import os
 import platform
 import queue
+import re
 import threading
 import time
 import uuid
@@ -15,6 +17,7 @@ from typing import Any
 
 from app.services.websocket_manager import ConnectionManager
 from app.services.realtime.baseline import AdaptiveBaseline
+from app.services.realtime.interface_approvals import deployment_interface_tokens
 from app.core.config import settings
 
 
@@ -23,15 +26,25 @@ class LiveCaptureManager:
 
     def __init__(self) -> None:
         self.status = "STOPPED"
+        self.error_code: str | None = None
         self.interface: str | None = None
+        self.interface_name: str | None = None
         self.capture_session_id: str | None = None
         self.error: str | None = None
         self.permission_status = "unverified"
         self.last_received_packet_timestamp: str | None = None
         self.started_at: float | None = None
+        self.stopped_at_monotonic: float | None = None
+        self.started_at_utc: datetime | None = None
+        self.stopped_at_utc: datetime | None = None
         self.captured = self.processed = self.validated = self.dropped = 0
         self.bytes_captured = 0
+        self.processing_errors = 0
+        self.last_processing_error: str | None = None
+        self.provider_dropped_packets: int | None = None
         self.flows: dict[tuple[str, str, int, int, str], dict[str, Any]] = {}
+        self._feature_records: dict[str, dict[str, Any]] = {}
+        self._feature_records_truncated = False
         self.recent_packets: deque[dict[str, Any]] = deque(maxlen=100)
         self.protocols: Counter[str] = Counter()
         self.baseline = AdaptiveBaseline()
@@ -45,7 +58,11 @@ class LiveCaptureManager:
         self._publisher: asyncio.Task | None = None
         self._flow_sink: Any = None
         self._packet_sink: Any = None
+        self._session_sink: Any = None
         self._last_emitted_packets: dict[tuple[str, str, int, int, str], dict[str, float]] = {}
+        self._lifecycle_lock = asyncio.Lock()
+        self._approved_interface_ids = deployment_interface_tokens()
+        self._deployment_interface_ids = deployment_interface_tokens()
 
     def set_flow_sink(self, sink: Any) -> None:
         """Register the passive SIH flow consumer. The sink receives metadata only."""
@@ -54,6 +71,69 @@ class LiveCaptureManager:
     def set_packet_sink(self, sink: Any) -> None:
         """Register a non-blocking passive packet-metadata consumer."""
         self._packet_sink = sink
+
+    def set_session_sink(self, sink: Any) -> None:
+        """Register persistence for payload-free live-capture lifecycle snapshots."""
+        self._session_sink = sink
+
+    def set_approved_interface_ids(
+        self, approved_interface_ids: set[str], deployment_interface_ids: set[str] | None = None,
+    ) -> None:
+        self._approved_interface_ids = set(approved_interface_ids)
+        if deployment_interface_ids is not None:
+            self._deployment_interface_ids = set(deployment_interface_ids)
+
+    def record_feature_record(self, record: dict[str, Any]) -> None:
+        """Keep bounded, payload-free Feature 2 snapshots for the active live session."""
+        flow_id = str(record.get("flow_id") or record.get("feature_id") or "")
+        if not flow_id:
+            return
+        limit = max(1, int(settings.pcap_feature_record_limit))
+        with self._lock:
+            if flow_id not in self._feature_records and len(self._feature_records) >= limit:
+                self._feature_records_truncated = True
+                return
+            self._feature_records[flow_id] = dict(record)
+
+    def _session_snapshot(self) -> dict[str, Any] | None:
+        with self._lock:
+            if not self.capture_session_id or not self.started_at_utc:
+                return None
+            return {
+                "capture_session_id": self.capture_session_id,
+                "source_provenance": "LIVE_CAPTURE",
+                "interface_id": self.interface or "",
+                "interface_name": self.interface_name or self.interface or "",
+                "status": self.status,
+                "started_at": self.started_at_utc.isoformat(),
+                "stopped_at": self.stopped_at_utc.isoformat() if self.stopped_at_utc else None,
+                "packets_received": self.captured,
+                "bytes_received": self.bytes_captured,
+                "packets_processed": self.processed,
+                "packets_validated": self.validated,
+                "queue_drops": self.dropped,
+                "processing_errors": self.processing_errors,
+                "provider_drops": self.provider_dropped_packets,
+                "last_packet_timestamp": self.last_received_packet_timestamp,
+                "last_error": self.error or self.last_processing_error,
+                "feature_records": list(self._feature_records.values()),
+                "feature_records_truncated": self._feature_records_truncated,
+            }
+
+    async def _persist_session_snapshot(self) -> bool:
+        if self._session_sink is None:
+            return True
+        snapshot = self._session_snapshot()
+        if snapshot is None:
+            return True
+        try:
+            await asyncio.to_thread(self._session_sink, snapshot)
+            return True
+        except Exception as exc:
+            self.error = f"Live capture session metadata persistence failed: {type(exc).__name__}"
+            if self.status in {"WAITING_FOR_TRAFFIC", "RECEIVING", "LIVE"}:
+                self.status = "DEGRADED"
+            return False
 
     def active_worker_counts(self) -> dict[str, int]:
         sniffer_running = bool(self._sniffer and getattr(self._sniffer, "running", False))
@@ -64,6 +144,23 @@ class LiveCaptureManager:
             "packet_processor_thread": int(processor_running),
             "capture_publisher_task": int(publisher_running),
         }
+
+    def performance_snapshot(self) -> dict[str, Any]:
+        """Return a read-only counter snapshot for explicitly requested measurement."""
+        with self._lock:
+            return {
+                "status": self.status,
+                "capture_session_id": self.capture_session_id,
+                "captured": self.captured,
+                "processed": self.processed,
+                "validated": self.validated,
+                "dropped": self.dropped,
+                "bytes_captured": self.bytes_captured,
+                "queue_depth": self._queue.qsize(),
+                "queue_capacity": self._queue.maxsize or None,
+                "last_received_packet_timestamp": self.last_received_packet_timestamp,
+                "started_monotonic": self.started_at,
+            }
 
     @staticmethod
     def capture_provider_status(permission_status: str = "unverified") -> dict[str, Any]:
@@ -140,127 +237,364 @@ class LiveCaptureManager:
             }
 
     @staticmethod
-    def interfaces() -> dict[str, Any]:
-        allowed = {name.strip() for name in settings.unidirectional_allowed_interfaces.split(",") if name.strip()}
+    def interfaces(
+        approved_interface_ids: set[str] | None = None,
+        deployment_interface_ids: set[str] | None = None,
+        *, include_unapproved: bool = False,
+    ) -> dict[str, Any]:
+        deployment = deployment_interface_ids if deployment_interface_ids is not None else deployment_interface_tokens()
+        allowed = approved_interface_ids if approved_interface_ids is not None else set(deployment)
+        allowed_folded = {value.casefold() for value in allowed}
+        deployment_folded = {value.casefold() for value in deployment}
         provider = LiveCaptureManager.capture_provider_status()
         detected: list[str] = []
+        details: list[dict[str, Any]] = []
         interface_error = None
         try:
-            from scapy.all import get_if_list
+            from scapy.all import conf, get_if_list
             detected = get_if_list()
+            devices = list(conf.ifaces.values())
+            for identifier in detected:
+                identifier_folded = identifier.casefold()
+                device = next((item for item in devices if str(getattr(item, "network_name", "")).casefold() == identifier_folded), None)
+                if device is None:
+                    device = next((item for item in devices if str(getattr(item, "name", "")).casefold() == identifier_folded), None)
+                scapy_name = str(getattr(device, "name", "") or "") if device is not None else ""
+                description = str(getattr(device, "description", "") or "") if device is not None else ""
+                display_name = description or scapy_name or identifier
+                raw_flags = str(getattr(device, "flags", "") or "").upper() if device is not None else ""
+                flags = {token for token in re.split(r"[^A-Z0-9]+", raw_flags) if token}
+                is_loopback = any(
+                    "LOOPBACK" in str(value).upper()
+                    for value in (identifier, scapy_name, description)
+                )
+                if device is None:
+                    connected: bool | None = None
+                elif isinstance(getattr(device, "is_up", None), bool):
+                    connected = bool(device.is_up) and ("RUNNING" in flags if flags else True)
+                elif flags:
+                    connected = "UP" in flags and "RUNNING" in flags
+                else:
+                    connected = None
+                deployment_match = identifier_folded in deployment_folded
+                database_match = identifier_folded in allowed_folded and not deployment_match
+                approved = deployment_match or database_match
+                details.append({
+                    "identifier": identifier,
+                    "display_name": display_name,
+                    "scapy_name": scapy_name or None,
+                    "connected": connected,
+                    "loopback": is_loopback,
+                    "approved": approved,
+                    "approval_source": "DEPLOYMENT" if deployment_match else "ADMIN" if database_match else None,
+                    "eligible": bool(provider.get("available") and connected is True and not is_loopback),
+                })
         except Exception as exc:
             interface_error = f"Unable to enumerate local interfaces: {type(exc).__name__}: {exc}"
-        approved = [name for name in detected if name in allowed]
-        if not allowed:
-            configuration_reason = "No passive capture interfaces are configured in UNIDIRECTIONAL_ALLOWED_INTERFACES"
+        eligible = [item for item in details if item["eligible"]]
+        approved = [item for item in eligible if item["approved"]]
+        if not provider.get("available"):
+            configuration_reason = provider.get("reason") or "No supported passive capture provider is available."
+        elif not details:
+            configuration_reason = interface_error or "Scapy did not detect a local capture interface."
+        elif not eligible:
+            configuration_reason = "No connected, non-loopback interfaces are eligible for passive capture."
         elif not approved:
-            configuration_reason = "Configured interfaces were not found on this host"
+            configuration_reason = "An administrator must explicitly approve a connected, non-loopback interface before capture."
         else:
             configuration_reason = None
-        reason = provider.get("reason") or interface_error or configuration_reason
+        reason = interface_error or configuration_reason
+        visible_details = details if include_unapproved else approved
         return {
             **provider,
-            "interfaces": approved,
-            "approved_interfaces": approved,
+            # `interfaces` remains the legacy list of selectable, approved ids.
+            "interfaces": [item["identifier"] for item in approved],
+            "approved_interfaces": [item["identifier"] for item in approved],
+            "interface_details": visible_details,
+            "detected_interfaces": visible_details,
+            "unapproved_interface_count": sum(not item["approved"] for item in details) if include_unapproved else None,
             "detected_interface_count": len(detected),
             "allowlist_configured": bool(allowed),
+            "approval_database_configured": bool(approved_interface_ids and not set(approved_interface_ids).issubset(deployment)),
             "configuration_reason": configuration_reason,
             "reason": reason,
         }
 
-    def overview(self) -> dict[str, Any]:
-        with self._lock:
-            active = self.status in {"STARTING", "WAITING_FOR_TRAFFIC", "RECEIVING", "LIVE"}
-            elapsed = max(time.monotonic() - self.started_at, 0.001) if self.started_at and active else 0
-            active_flows = list(self.flows.values())[-40:]
-            provider = self.capture_provider_status(self.permission_status)
-            approved = self.interfaces()["approved_interfaces"]
-            return {"source": "LIVE_SENSOR", "status": self.status, "interface": self.interface, "error": self.error, "provider": provider, "approved_interfaces": approved, "last_received_packet_timestamp": self.last_received_packet_timestamp, "passive": {"read_only": True, "outbound_application_connections": 0, "active_probes": 0, "packet_injection": 0, "payload_decryption": "NOT_PERFORMED", "physical_one_way_isolation": "NOT_VERIFIED_BY_SOFTWARE"}, "metrics": {"packets_captured": self.captured, "packets_processed": self.processed, "packets_validated": self.validated, "bytes_captured": self.bytes_captured, "packets_per_second": round(self.captured / elapsed, 2) if elapsed else None, "bytes_per_second": round(self.bytes_captured / elapsed, 2) if elapsed else None, "measurement_window_seconds": round(elapsed, 1) if elapsed else None, "active_flows": len(self.flows), "dropped_packets": self.dropped, "queue_depth": self._queue.qsize(), "duration_seconds": round(elapsed, 1), "protocols": dict(self.protocols)}, "baseline": {"method": "EWMA", "minimum_samples": self.baseline.minimum_samples, "protocol_deviations": self.protocol_deviations, "profiles": self.baseline.snapshot()}, "flows": active_flows, "packets": list(self.recent_packets)[-30:][::-1]}
+    @staticmethod
+    def _ui_state(status: str, error_code: str | None, provider_available: bool) -> str:
+        if status == "UNAVAILABLE" or not provider_available:
+            return "PROVIDER_UNAVAILABLE"
+        if error_code == "INTERFACE_UNAPPROVED":
+            return "INTERFACE_UNAPPROVED"
+        if status in {"WAITING_FOR_TRAFFIC", "STARTING"}:
+            return "WAITING_FOR_TRAFFIC"
+        if status in {"RECEIVING", "LIVE"}:
+            return "CAPTURING"
+        if status == "DEGRADED":
+            return "DEGRADED"
+        if status in {"ERROR", "FAILED"}:
+            return "FAILED"
+        return "STOPPED"
 
-    async def start(self, interface: str) -> dict[str, Any]:
-        if self.status in {"STARTING", "WAITING_FOR_TRAFFIC", "RECEIVING", "LIVE"}:
-            return self.overview()
-        self.permission_status = "unverified"
-        provider = self.capture_provider_status()
-        if not provider["available"]:
-            self.status, self.interface, self.error = "UNAVAILABLE", None, provider["reason"]
-            return self.overview()
-        try:
-            from scapy.all import AsyncSniffer
-        except Exception as exc:
-            self.status, self.error = "ERROR", f"Scapy is unavailable: {exc}"
-            return self.overview()
-        allowed = {name.strip() for name in settings.unidirectional_allowed_interfaces.split(",") if name.strip()}
-        if not allowed:
-            self.status, self.interface, self.error = "ERROR", None, "No passive capture interfaces are configured in UNIDIRECTIONAL_ALLOWED_INTERFACES"
-            return self.overview()
-        if interface not in self.interfaces().get("approved_interfaces", []):
-            self.status, self.interface, self.error = "ERROR", None, "Interface is not in the configured allow-list of interfaces present on this host"
-            return self.overview()
-        self.status, self.interface, self.error = "STARTING", interface, None
-        self.capture_session_id = uuid.uuid4().hex
-        self.permission_status = "unverified"
-        self.captured = self.processed = self.validated = self.dropped = self.bytes_captured = 0
-        self.flows.clear()
-        self.recent_packets.clear()
-        self.protocols.clear()
-        self.protocol_deviations.clear()
-        self._last_emitted_packets.clear()
-        self.last_received_packet_timestamp = None
-        self._stop.clear()
-        self.started_at = time.monotonic()
-        try:
-            self._sniffer = AsyncSniffer(iface=interface, prn=self._capture_callback, store=False)
-            self._sniffer.start()
-            self.permission_status = "granted"
-            self._worker = threading.Thread(target=self._process_loop, name="sentinel-passive-processor", daemon=True)
-            self._worker.start()
-            self._publisher = asyncio.create_task(self._publish_loop())
-            self.status = "WAITING_FOR_TRAFFIC"
-        except Exception as exc:
-            message = f"Unable to start passive capture on {interface}: {type(exc).__name__}: {exc}"
-            denied = any(token in str(exc).lower() for token in ("permission", "access is denied", "operation not permitted", "winerror 5"))
-            self.status, self.permission_status, self.error = "ERROR", "denied" if denied else "unverified", message
-            if self._sniffer is not None:
-                try:
-                    self._sniffer.stop()
-                except Exception:
-                    pass
+    def overview(self, approved_interface_ids: set[str] | None = None) -> dict[str, Any]:
+        provider = self.capture_provider_status(self.permission_status)
+        interface_status = self.interfaces(
+            approved_interface_ids if approved_interface_ids is not None else self._approved_interface_ids,
+            self._deployment_interface_ids,
+        )
+        with self._lock:
+            active = self.status in {"STARTING", "WAITING_FOR_TRAFFIC", "RECEIVING", "LIVE", "DEGRADED"}
+            end_monotonic = time.monotonic() if active else self.stopped_at_monotonic
+            elapsed = max(end_monotonic - self.started_at, 0.0) if self.started_at and end_monotonic else None
+            flows = list(self.flows.values())[-40:]
+            captured, processed, validated = self.captured, self.processed, self.validated
+            received_bytes, drops = self.bytes_captured, self.dropped
+            processing_errors = self.processing_errors
+            active_flows = len(self.flows)
+            protocols = dict(self.protocols)
+            timestamp = self.last_received_packet_timestamp
+            feature_count = len(self._feature_records)
+            feature_truncated = self._feature_records_truncated
+            status = self.status
+            interface = self.interface
+            interface_name = self.interface_name
+            error = self.error or self.last_processing_error
+            error_code = self.error_code
+            session_id = self.capture_session_id
+            started_at = self.started_at_utc.isoformat() if self.started_at_utc else None
+            stopped_at = self.stopped_at_utc.isoformat() if self.stopped_at_utc else None
+        duration = round(elapsed, 3) if elapsed is not None else None
+        ui_state = self._ui_state(status, error_code, bool(provider.get("available")))
+        if (
+            ui_state == "STOPPED"
+            and provider.get("available")
+            and not interface_status.get("approved_interfaces")
+            and "administrator must explicitly approve" in str(interface_status.get("configuration_reason") or "").lower()
+        ):
+            ui_state = "INTERFACE_UNAPPROVED"
+        return {
+            "source": "LIVE_CAPTURE", "source_provenance": "LIVE_CAPTURE",
+            "status": status,
+            "ui_state": ui_state,
+            "error_code": error_code, "interface": interface, "interface_name": interface_name,
+            "capture_session_id": session_id, "session_started_at": started_at,
+            "session_stopped_at": stopped_at, "capture_active": active, "error": error,
+            "provider": provider, "approved_interfaces": interface_status["approved_interfaces"],
+            "last_received_packet_timestamp": timestamp,
+            "feature_records_count": feature_count, "feature_records_truncated": feature_truncated,
+            "passive": {"read_only": True, "outbound_application_connections": 0,
+                        "active_probes": 0, "packet_injection": 0, "payload_decryption": "NOT_PERFORMED",
+                        "physical_one_way_isolation": "NOT_VERIFIED_BY_SOFTWARE"},
+            "metrics": {
+                "packets_captured": captured, "packets_received": captured,
+                "packets_processed": processed, "packets_validated": validated,
+                "bytes_captured": received_bytes, "bytes_received": received_bytes,
+                "packets_per_second": round(captured / elapsed, 2) if elapsed and elapsed > 0 else None,
+                "bytes_per_second": round(received_bytes / elapsed, 2) if elapsed and elapsed > 0 else None,
+                "measurement_window_seconds": duration, "active_flows": active_flows,
+                "dropped_packets": drops, "queue_drops": drops,
+                "provider_dropped_packets": self.provider_dropped_packets,
+                "processing_errors": processing_errors, "queue_depth": self._queue.qsize(),
+                "duration_seconds": duration, "protocols": protocols,
+            },
+            "baseline": {"method": "EWMA", "minimum_samples": self.baseline.minimum_samples,
+                         "protocol_deviations": self.protocol_deviations, "profiles": self.baseline.snapshot()},
+            "flows": flows, "packets": list(self.recent_packets)[-30:][::-1],
+        }
+
+    async def start(
+        self,
+        interface: str,
+        approved_interface_ids: set[str] | None = None,
+        before_capture_start: Any = None,
+    ) -> dict[str, Any]:
+        async with self._lifecycle_lock:
+            active_states = {"STARTING", "WAITING_FOR_TRAFFIC", "RECEIVING", "LIVE", "DEGRADED"}
+            if self.status in active_states:
+                result = self.overview(approved_interface_ids)
+                if interface != self.interface:
+                    result["request_status"] = "INTERFACE_IN_USE"
+                    result["request_error"] = "Another interface already owns the single live-capture session. Stop it before selecting another."
+                else:
+                    result["request_status"] = "ALREADY_ACTIVE"
+                result["session_started"] = False
+                return result
+            if self._worker is not None and self._worker.is_alive():
+                self.status, self.error_code = "DEGRADED", "WORKER_STILL_RUNNING"
+                self.error = "A previous packet-processing worker has not stopped; refusing to create a second worker."
+                result = self.overview(approved_interface_ids)
+                result["session_started"] = False
+                return result
+
+            approved = set(approved_interface_ids if approved_interface_ids is not None else self._approved_interface_ids)
+            self._approved_interface_ids = approved
+            provider = self.capture_provider_status()
+            self.permission_status = provider.get("permission_status", "unverified")
+            self.error = None
+            self.error_code = None
+            interface_status = self.interfaces(approved, self._deployment_interface_ids, include_unapproved=True)
+            if not provider.get("available"):
+                self.status, self.error_code = "UNAVAILABLE", "PROVIDER_UNAVAILABLE"
+                self.error = provider.get("reason") or "No supported passive capture provider is available."
+                result = self.overview(approved)
+                result["session_started"] = False
+                return result
+            selected = next((item for item in interface_status["detected_interfaces"] if item["identifier"] == interface), None)
+            if selected is None:
+                self.status, self.error_code = "ERROR", "INTERFACE_NOT_FOUND"
+                self.error = "The requested interface is not currently visible to Scapy/Npcap."
+                result = self.overview(approved)
+                result["session_started"] = False
+                return result
+            if not selected["approved"]:
+                self.status, self.error_code = "ERROR", "INTERFACE_UNAPPROVED"
+                self.error = "Administrator approval is required before this interface can be captured."
+                self.interface, self.interface_name = interface, selected["display_name"]
+                result = self.overview(approved)
+                result["session_started"] = False
+                return result
+            if selected["loopback"] or selected["connected"] is not True:
+                self.status, self.error_code = "ERROR", "INTERFACE_NOT_ELIGIBLE"
+                self.error = "Capture requires a connected, non-loopback interface; current link state is unavailable or disconnected."
+                self.interface, self.interface_name = interface, selected["display_name"]
+                result = self.overview(approved)
+                result["session_started"] = False
+                return result
+
+            try:
+                from scapy.all import AsyncSniffer
+            except Exception:
+                self.status, self.error_code = "ERROR", "PROVIDER_UNAVAILABLE"
+                self.error = "Scapy could not initialize its capture provider."
+                result = self.overview(approved)
+                result["session_started"] = False
+                return result
+
+            self.status, self.interface, self.interface_name = "STARTING", interface, selected["display_name"]
+            self.error = None
+            self.error_code = None
+            self.capture_session_id = uuid.uuid4().hex
+            self.permission_status = "unverified"
+            self.captured = self.processed = self.validated = self.dropped = self.bytes_captured = 0
+            self.processing_errors = 0
+            self.last_processing_error = None
+            self.provider_dropped_packets = None
+            self._feature_records.clear()
+            self._feature_records_truncated = False
+            self.flows.clear()
+            self.recent_packets.clear()
+            self.protocols.clear()
+            self.protocol_deviations.clear()
+            self._last_emitted_packets.clear()
+            self.last_received_packet_timestamp = None
+            self._stop.clear()
+            self.started_at = time.monotonic()
+            self.stopped_at_monotonic = None
+            self.started_at_utc = datetime.now(timezone.utc)
+            self.stopped_at_utc = None
+            if not await self._persist_session_snapshot():
+                self.status, self.error_code = "ERROR", "SESSION_PERSISTENCE_FAILED"
+                self.stopped_at_utc = datetime.now(timezone.utc)
+                self.stopped_at_monotonic = time.monotonic()
+                result = self.overview(approved)
+                result["session_started"] = True
+                return result
+
+            prepared = False
+            try:
+                if before_capture_start is not None:
+                    await before_capture_start()
+                    prepared = True
+                self._worker = threading.Thread(target=self._process_loop, name="sentinel-live-packet-processor", daemon=True)
+                self._worker.start()
+                self._sniffer = AsyncSniffer(iface=interface, prn=self._capture_callback, store=False)
+                self._sniffer.start()
+                self.permission_status = "granted"
+                self.status = "WAITING_FOR_TRAFFIC"
+                self._publisher = asyncio.create_task(self._publish_loop())
+                await self._persist_session_snapshot()
+                result = self.overview(approved)
+                result["session_started"] = True
+                result["pipeline_prepared"] = prepared
+                return result
+            except Exception as exc:
+                self._stop.set()
+                if self._sniffer is not None:
+                    try:
+                        await asyncio.to_thread(self._sniffer.stop)
+                    except Exception:
+                        pass
                 self._sniffer = None
-        return self.overview()
+                if self._worker and self._worker.is_alive():
+                    await asyncio.to_thread(self._worker.join, 5.0)
+                if self._worker and not self._worker.is_alive():
+                    self._worker = None
+                denied = any(token in str(exc).lower() for token in (
+                    "permission", "access is denied", "operation not permitted", "winerror 5",
+                ))
+                self.status = "ERROR"
+                self.error_code = "CAPTURE_PERMISSION_DENIED" if denied else "CAPTURE_START_FAILED"
+                self.permission_status = "denied" if denied else "unverified"
+                self.error = f"Unable to start passive capture: {type(exc).__name__}: {exc}"[:512]
+                self.stopped_at_utc = datetime.now(timezone.utc)
+                self.stopped_at_monotonic = time.monotonic()
+                await self._persist_session_snapshot()
+                result = self.overview(approved)
+                result["session_started"] = True
+                result["pipeline_prepared"] = prepared
+                return result
 
     async def pause(self) -> dict[str, Any]:
         # Capture is stopped rather than buffered while paused, preserving bounded memory.
         return await self.stop(status="PAUSED")
 
     async def stop(self, status: str = "STOPPED") -> dict[str, Any]:
-        self._stop.set()
-        if self._sniffer:
-            try:
-                self._sniffer.stop()
-            except Exception:
-                pass
-        self._sniffer = None
-        if self._worker and self._worker.is_alive():
-            self._worker.join(timeout=2)
-        self._worker = None
-        if self._publisher:
-            self._publisher.cancel()
-            await asyncio.gather(self._publisher, return_exceptions=True)
-            self._publisher = None
-        self.status = status
-        if status == "STOPPED":
-            self.interface = None
-        return self.overview()
+        async with self._lifecycle_lock:
+            self._stop.set()
+            stop_error = None
+            sniffer = self._sniffer
+            if sniffer is not None:
+                try:
+                    await asyncio.to_thread(sniffer.stop)
+                except Exception as exc:
+                    stop_error = f"Capture provider stop failed: {type(exc).__name__}: {exc}"[:512]
+            if self._worker and self._worker.is_alive():
+                await asyncio.to_thread(self._worker.join, 5.0)
+            worker_alive = bool(self._worker and self._worker.is_alive())
+            sniffer_alive = bool(self._sniffer and getattr(self._sniffer, "running", False))
+            if not sniffer_alive:
+                self._sniffer = None
+            if self._publisher:
+                self._publisher.cancel()
+                await asyncio.gather(self._publisher, return_exceptions=True)
+                self._publisher = None
+            if stop_error:
+                self.error = stop_error
+                self.error_code = "CAPTURE_STOP_FAILED"
+            if worker_alive or sniffer_alive or stop_error:
+                self.status = "DEGRADED"
+                self.error = self.error or "Capture cancellation is pending; a worker is still active."
+            else:
+                self.status = status
+                self.error_code = None
+                self.stopped_at_utc = datetime.now(timezone.utc)
+                self.stopped_at_monotonic = time.monotonic()
+            await self._persist_session_snapshot()
+            return self.overview(self._approved_interface_ids)
 
     def _capture_callback(self, packet: Any) -> None:
+        try:
+            packet_size = len(packet)
+        except Exception as exc:
+            self._record_processing_error(exc)
+            return
         try:
             received_timestamp = datetime.fromtimestamp(float(packet.time), timezone.utc).isoformat()
         except (AttributeError, TypeError, ValueError, OverflowError):
             received_timestamp = None
         with self._lock:
             self.captured += 1
-            self.bytes_captured += len(packet)
+            self.bytes_captured += packet_size
             if received_timestamp is not None:
                 self.last_received_packet_timestamp = received_timestamp
         try:
@@ -269,26 +603,38 @@ class LiveCaptureManager:
             with self._lock:
                 self.dropped += 1
 
+    def _record_processing_error(self, error: Exception) -> None:
+        with self._lock:
+            self.processing_errors += 1
+            self.last_processing_error = f"{type(error).__name__}: {error}"[:512]
+            if self.status in {"WAITING_FOR_TRAFFIC", "RECEIVING", "LIVE"}:
+                self.status = "DEGRADED"
+
     def _process_loop(self) -> None:
         while not self._stop.is_set() or not self._queue.empty():
             try:
                 packet = self._queue.get(timeout=0.2)
             except queue.Empty:
                 continue
-            normalized = self._normalize(packet)
-            if normalized:
-                normalized["capture_id"] = self.capture_session_id
+            try:
+                normalized = self._normalize(packet)
+                if normalized:
+                    normalized["capture_id"] = self.capture_session_id
+                    normalized["source_provenance"] = "LIVE_CAPTURE"
+                    with self._lock:
+                        self.validated += 1
+                    self._update_flow(normalized)
+                    if self._packet_sink is not None:
+                        try:
+                            self._packet_sink(normalized)
+                        except Exception as exc:
+                            self._record_processing_error(exc)
                 with self._lock:
-                    self.validated += 1
-                self._update_flow(normalized)
-                if self._packet_sink is not None:
-                    try:
-                        self._packet_sink(normalized)
-                    except Exception:
-                        # Detection backpressure or an unavailable worker must not stop passive capture.
-                        pass
-            with self._lock:
-                self.processed += 1
+                    self.processed += 1
+            except Exception as exc:
+                self._record_processing_error(exc)
+                with self._lock:
+                    self.processed += 1
 
     def _normalize(self, packet: Any) -> dict[str, Any] | None:
         try:
@@ -301,31 +647,38 @@ class LiveCaptureManager:
             protocol = transport_protocol
             source_port = int(getattr(transport, "sport", 0) or 0)
             destination_port = int(getattr(transport, "dport", 0) or 0)
-            if destination_port == 53 or source_port == 53: protocol = "DNS"
-            elif destination_port == 443 or source_port == 443: protocol = "TLS"
+            if destination_port == 53 or source_port == 53:
+                protocol = "DNS"
+            elif transport_protocol == "UDP" and (destination_port == 443 or source_port == 443):
+                protocol = "QUIC"
+            elif transport_protocol == "TCP" and (destination_port == 443 or source_port == 443):
+                protocol = "TLS"
             from app.services.unidirectional import ingestion
             from app.services.unidirectional.encrypted_protocols import PassiveEncryptedPacketParser
             dns_packet_metadata = ingestion._dns_packet_metadata(packet)
             dns_queries = ingestion._dns_query_questions(dns_packet_metadata)
             dns_query = dns_queries[0]["name"][:255] if dns_queries else None
             try:
-                timestamp = datetime.fromtimestamp(float(packet.time), timezone.utc).isoformat()
+                capture_timestamp = datetime.fromtimestamp(float(packet.time), timezone.utc).isoformat()
                 capture_timestamp_available = True
             except (AttributeError, TypeError, ValueError, OverflowError):
-                timestamp = datetime.now(timezone.utc).isoformat()
+                capture_timestamp = None
                 capture_timestamp_available = False
-            return {"time": timestamp, "timestamp": timestamp, "source": network.src, "destination": network.dst,
+            display_time = capture_timestamp or datetime.now(timezone.utc).isoformat()
+            return {"time": display_time, "timestamp": capture_timestamp, "source": network.src, "destination": network.dst,
                     "source_ip": network.src, "destination_ip": network.dst,
                     "source_port": source_port, "destination_port": destination_port,
                     "flow_id": "-".join(map(str, (network.src, network.dst, source_port, destination_port, protocol))),
                     "protocol": protocol, "transport_protocol": transport_protocol,
+                    "source_type": "LIVE_CAPTURE", "source_provenance": "LIVE_CAPTURE",
                     "size": len(packet), "packet_size_bytes": len(packet),
                     "tcp_flags": str(getattr(transport, "flags", "")), "dns_query": dns_query,
                     "dns_queries": dns_queries, "dns_packet_metadata": dns_packet_metadata,
                     "encrypted_dns_candidate": dns_packet_metadata.get("encrypted_candidate"),
                     "capture_timestamp_available": capture_timestamp_available,
                     "_encrypted_transport_segment": PassiveEncryptedPacketParser.packet_segment(packet)}
-        except Exception:
+        except Exception as exc:
+            self._record_processing_error(exc)
             return None
 
     def _update_flow(self, packet: dict[str, Any]) -> None:
@@ -354,9 +707,10 @@ class LiveCaptureManager:
             self.flows = {flow_key: value for flow_key, value in self.flows.items() if value["started"] >= cutoff}
 
     async def _publish_loop(self) -> None:
-        while self.status in {"WAITING_FOR_TRAFFIC", "RECEIVING"}:
+        while self.status in {"WAITING_FOR_TRAFFIC", "RECEIVING", "DEGRADED"}:
             await self._emit_sih_flows()
             await self.ws.broadcast_json({"type": "traffic_update", "timestamp": datetime.now(timezone.utc).isoformat(), "payload": self.overview()})
+            await self._persist_session_snapshot()
             await asyncio.sleep(settings.unidirectional_live_emit_interval_seconds)
 
     async def _emit_sih_flows(self) -> None:
@@ -377,7 +731,9 @@ class LiveCaptureManager:
                 "timestamp": flow["last_seen"],
                 "source_ip": flow["source"], "destination_ip": flow["destination"], "source_port": flow["source_port"],
                 "destination_port": flow["port"], "protocol": flow["protocol"],
-                "flow_id": "-".join(map(str, key)),
+                "flow_id": hashlib.sha256(f"{self.capture_session_id}|{'|'.join(map(str, key))}".encode()).hexdigest()[:48],
+                "capture_id": self.capture_session_id,
+                "source_provenance": "LIVE_CAPTURE",
                 "packet_count": packet_delta, "byte_count": byte_delta,
                 "duration_seconds": duration, "iat_mean": sum(flow["iat_values"]) / len(flow["iat_values"]) if flow["iat_values"] else 0.0,
                 "iat_std": (sum((x - (sum(flow["iat_values"]) / len(flow["iat_values"]))) ** 2 for x in flow["iat_values"]) / len(flow["iat_values"])) ** .5 if flow["iat_values"] else 0.0,

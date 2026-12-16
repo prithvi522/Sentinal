@@ -1,0 +1,373 @@
+from __future__ import annotations
+
+import time
+import inspect as pyinspect
+from datetime import datetime, timezone
+
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from scapy.all import Ether, IP, TCP, wrpcap
+from sqlalchemy import create_engine, inspect
+from sqlalchemy.orm import sessionmaker
+
+from app.api.deps import get_current_user
+from app.api.v1.endpoints import performance_evaluation as performance_api
+from app.api.v1.endpoints import traffic_ingestion
+from app.db.session import Base, get_db
+from app.models.performance_evaluation import PerformanceBenchmarkRun
+from app.models.traffic_capture import TrafficCapture
+from app.models.user import User
+from app.models.user import User
+from app.schemas.performance_evaluation import BenchmarkConfigurationPayload, BenchmarkStartRequest
+from app.services import performance_evaluation as performance_service
+from app.services.performance_evaluation import _measure, _unavailable, capture_rate_metrics, latency_summary, throughput_metrics
+from app.services.unidirectional import ingestion
+
+
+PREFIX = "/api/v1/unidirectional/performance"
+CONFIG = {
+    "maximum_records_per_run": 128,
+    "maximum_duration_seconds": 10,
+    "progress_update_interval_records": 4,
+    "resource_sample_interval_ms": 100,
+}
+
+
+@pytest.fixture
+def performance_client(tmp_path, monkeypatch):
+    database_engine = create_engine(
+        f"sqlite:///{tmp_path / 'feature12.sqlite'}", connect_args={"check_same_thread": False},
+    )
+    Base.metadata.create_all(database_engine)
+    factory = sessionmaker(autocommit=False, autoflush=False, bind=database_engine)
+    monkeypatch.setattr(performance_service, "SessionLocal", factory)
+    monkeypatch.setattr(ingestion, "SessionLocal", factory)
+    monkeypatch.setattr(ingestion, "CAPTURE_STORAGE_DIR", tmp_path / "capture-metadata")
+    monkeypatch.setattr(ingestion, "processing_active", lambda: False)
+    monkeypatch.setattr(performance_service.pcap_replay, "task", None)
+    monkeypatch.setattr(performance_service.live_capture, "performance_snapshot", lambda: {
+        "status": "STOPPED", "capture_session_id": None, "captured": 0, "processed": 0,
+        "validated": 0, "dropped": 0, "bytes_captured": 0, "queue_depth": 0,
+        "queue_capacity": 10_000,
+    })
+
+    db = factory()
+    existing_user = User(email="preserved@example.test", full_name="Existing", password_hash="unused", role="analyst")
+    db.add(existing_user)
+    db.commit()
+    db.close()
+
+    app = FastAPI()
+    app.include_router(performance_api.router, prefix=PREFIX)
+    app.include_router(traffic_ingestion.router, prefix="/api/v1/unidirectional")
+    current_user = {"value": User(
+        id=1, email="benchmark-admin@example.test", full_name="Benchmark Admin",
+        password_hash="unused", role="admin", is_active=True,
+    )}
+    app.dependency_overrides[get_current_user] = lambda: current_user["value"]
+
+    def get_test_db():
+        test_db = factory()
+        try:
+            yield test_db
+        finally:
+            test_db.close()
+
+    app.dependency_overrides[get_db] = get_test_db
+    try:
+        with TestClient(app) as client:
+            yield client, factory, current_user, database_engine, tmp_path
+    finally:
+        database_engine.dispose()
+
+
+def _configure(client: TestClient):
+    response = client.put(f"{PREFIX}/configuration", json=CONFIG)
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def _wait_for_run(client: TestClient, run_id: str, timeout: float = 10):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        response = client.get(f"{PREFIX}/benchmarks/{run_id}")
+        assert response.status_code == 200
+        run = response.json()
+        if run["state"] not in {"QUEUED", "RUNNING"}:
+            return run
+        time.sleep(0.01)
+    raise AssertionError("Feature 12 benchmark did not finish before the timeout")
+
+
+def test_throughput_capture_rate_and_latency_statistics_are_actual_and_distinct():
+    throughput = throughput_metrics(25, 2500, 2.0)
+    assert throughput["processing_packets_per_second"]["value"] == 12.5
+    assert throughput["processing_bytes_per_second"]["value"] == 1250
+    assert throughput["processing_megabits_per_second"]["value"] == 0.01
+    unavailable_bytes = throughput_metrics(25, None, 2.0)
+    assert unavailable_bytes["processing_packets_per_second"]["value"] == 12.5
+    assert unavailable_bytes["processing_bytes_per_second"]["availability"] == "UNAVAILABLE"
+    zero_duration = throughput_metrics(25, 2500, 0)
+    assert zero_duration["processing_packets_per_second"]["availability"] == "UNAVAILABLE"
+
+    capture_rate = capture_rate_metrics(3, 300, [100.0, 100.2, 100.4], "packet timestamps")
+    assert capture_rate["packets_per_second"]["value"] == pytest.approx(7.5)
+    assert capture_rate["bytes_per_second"]["value"] == pytest.approx(750)
+    assert capture_rate_metrics(1, 100, [100.0], "packet timestamps")["packets_per_second"]["availability"] == "UNAVAILABLE"
+    assert capture_rate_metrics(2, 200, [100.0, 100.0], "packet timestamps")["duration_seconds"]["availability"] == "UNAVAILABLE"
+
+    summary = latency_summary(range(20))
+    assert summary["sample_count"] == 20
+    assert summary["mean"]["value"] == 9.5
+    assert summary["median"]["value"] == 9.5
+    assert summary["p95"]["value"] == pytest.approx(18.05)
+    assert summary["p99"]["value"] == pytest.approx(18.81)
+    assert latency_summary([1, 2])["p95"]["availability"] == "INSUFFICIENT_SAMPLES"
+    assert latency_summary([])["mean"]["availability"] == "UNAVAILABLE"
+
+
+def test_unavailable_measurement_is_distinct_from_a_measured_zero():
+    unavailable = _unavailable("ms", "No commit timing was provided.")
+    measured_zero = _measure(0, "ms")
+
+    assert unavailable["value"] is None
+    assert unavailable["availability"] == "UNAVAILABLE"
+    assert unavailable["reason"] == "No commit timing was provided."
+    assert measured_zero["value"] == 0
+    assert measured_zero["availability"] == "AVAILABLE"
+    assert measured_zero["reason"] is None
+
+
+def test_configuration_permissions_additive_schema_and_deterministic_synthetic_benchmark(performance_client):
+    client, factory, current, db_engine, _ = performance_client
+    assert "users" in inspect(db_engine).get_table_names()
+    assert {"sih_performance_configuration", "sih_performance_runs"}.issubset(inspect(db_engine).get_table_names())
+
+    unconfigured = client.get(f"{PREFIX}/configuration")
+    assert unconfigured.status_code == 200
+    assert unconfigured.json()["state"] == "UNCONFIGURED"
+    assert client.get(f"{PREFIX}/status").json()["history"]["state"] == "NO_PERFORMANCE_DATA"
+
+    current["value"].role = "analyst"
+    assert client.get(f"{PREFIX}/configuration").status_code == 403
+    assert client.put(f"{PREFIX}/configuration", json=CONFIG).status_code == 403
+    assert client.post(f"{PREFIX}/benchmarks", json={}).status_code == 403
+    current["value"].role = "admin"
+
+    invalid = {**CONFIG, "maximum_records_per_run": 0}
+    assert client.put(f"{PREFIX}/configuration", json=invalid).status_code == 422
+    assert _configure(client)["version"] == 1
+    saved = client.get(f"{PREFIX}/configuration").json()
+    assert saved["configuration"] == CONFIG
+    current["value"].role = "analyst"
+    assert client.get(f"{PREFIX}/status").json()["configuration"]["values"] is None
+    current["value"].role = "admin"
+    db = factory()
+    try:
+        assert db.query(User).filter(User.email == "preserved@example.test").one().role == "analyst"
+    finally:
+        db.close()
+
+    worker_source = pyinspect.getsource(performance_service.PerformanceCoordinator._execute)
+    assert "socket" not in worker_source.lower()
+    assert "requests." not in worker_source.lower()
+    request = {
+        "source_classification": "SYNTHETIC_FIXTURE", "feature_code": "FEATURE2",
+        "stages": ["FEATURE2_EXTRACTION"], "record_limit": 32, "duration_seconds": 2,
+    }
+    started = client.post(f"{PREFIX}/benchmarks", json=request)
+    assert started.status_code == 202, started.text
+    run = _wait_for_run(client, started.json()["run_id"])
+    assert run["state"] == "COMPLETED", run["errors"]
+    assert run["source_classification"] == "SYNTHETIC_FIXTURE"
+    assert run["results"]["source_measurement"]["records_processed"] == 32
+    assert run["results"]["packet_processing"]["successfully_processed_bytes"]["value"] > 0
+    assert run["results"]["capture_time_rate"]["packets_per_second"]["availability"] == "UNAVAILABLE"
+    assert run["results"]["queue"]["dropped"]["availability"] == "UNAVAILABLE"
+    assert run["results"]["feature_wise"]["FEATURE3"]["state"] == "UNAVAILABLE"
+    final_commit_duration = run["results"]["database"]["final_result_commit_duration"]
+    if final_commit_duration["availability"] == "UNAVAILABLE":
+        assert final_commit_duration["value"] is None
+        assert final_commit_duration["reason"]
+    else:
+        assert final_commit_duration["availability"] == "AVAILABLE"
+        assert isinstance(final_commit_duration["value"], (int, float))
+        assert final_commit_duration["value"] >= 0
+    assert run["results"]["database"]["benchmark_run_insert_duration"]["value"] >= 0
+    assert run["results"]["measurement_overhead"] == "NOT_EVALUATED"
+    assert run["provenance"]["network_access"] == "none"
+
+    page = client.get(f"{PREFIX}/benchmarks?source=SYNTHETIC_FIXTURE&feature=FEATURE2&limit=1&offset=0")
+    assert page.status_code == 200
+    assert page.json()["total"] == 1
+    assert page.json()["items"][0]["run_id"] == run["run_id"]
+    assert client.get(f"{PREFIX}/benchmarks?source=not-a-source").status_code == 422
+    assert client.post(f"{PREFIX}/benchmarks/compare", json={
+        "baseline_run_id": run["run_id"], "candidate_run_id": run["run_id"],
+    }).status_code == 422
+
+    for fmt in ("json", "csv", "pdf"):
+        exported = client.get(f"{PREFIX}/benchmarks/{run['run_id']}/export/{fmt}")
+        assert exported.status_code == 200, exported.text[:500]
+        assert len(exported.content) > 0
+
+
+def test_real_pcap_provenance_uses_completed_upload_metadata(performance_client):
+    client, _, _, _, tmp_path = performance_client
+    _configure(client)
+    packet_file = tmp_path / "small-real-test.pcap"
+    packets = [
+        Ether() / IP(src="192.0.2.10", dst="198.51.100.20") / TCP(sport=40001, dport=443, flags="S"),
+        Ether() / IP(src="192.0.2.11", dst="198.51.100.20") / TCP(sport=40002, dport=443, flags="A"),
+    ]
+    packets[0].time = 1_700_000_000.0
+    packets[1].time = 1_700_000_001.0
+    wrpcap(str(packet_file), packets)
+    uploaded = client.post(
+        "/api/v1/unidirectional/captures",
+        files={"file": (packet_file.name, packet_file.read_bytes(), "application/vnd.tcpdump.pcap")},
+    )
+    assert uploaded.status_code == 202, uploaded.text
+    capture_id = uploaded.json()["capture_id"]
+    deadline = time.monotonic() + 10
+    capture_result = None
+    while time.monotonic() < deadline:
+        response = client.get(f"/api/v1/unidirectional/captures/{capture_id}")
+        assert response.status_code == 200
+        capture_result = response.json()
+        if capture_result["status"] not in {"QUEUED", "PROCESSING"}:
+            break
+        time.sleep(0.02)
+    assert capture_result and capture_result["status"] == "COMPLETED", capture_result
+    assert capture_result["packet_metadata_count"] == 2
+    assert (ingestion.CAPTURE_STORAGE_DIR / f"{capture_id}.packets.jsonl").is_file()
+
+    request = {
+        "source_classification": "REAL_PCAP", "capture_id": capture_id, "feature_code": "FEATURE2",
+        "stages": ["METADATA_SCAN", "FEATURE2_EXTRACTION"], "record_limit": 2, "duration_seconds": 3,
+    }
+    started = client.post(f"{PREFIX}/benchmarks", json=request)
+    assert started.status_code == 202, started.text
+    run = _wait_for_run(client, started.json()["run_id"])
+    assert run["state"] == "COMPLETED", run["errors"]
+    assert run["source_classification"] == "REAL_PCAP"
+    assert run["provenance"]["capture_status"] == "COMPLETED"
+    assert run["provenance"]["packet_metadata_count"] == 2
+    assert run["results"]["source_measurement"]["capture_id"] == capture_id
+    assert run["results"]["capture_time_rate"]["packets_per_second"]["availability"] == "AVAILABLE"
+    assert run["results"]["latency"]["feature2_extraction"]["sample_count"] == 2
+    assert "not parser throughput" in " ".join(run["warnings"])
+
+    feature3_snapshot = client.post(f"{PREFIX}/benchmarks", json={
+        "source_classification": "REAL_PCAP", "capture_id": capture_id, "feature_code": "FEATURE3",
+        "stages": ["EXISTING_RUNTIME_METRICS"], "record_limit": 2, "duration_seconds": 3,
+    })
+    assert feature3_snapshot.status_code == 202, feature3_snapshot.text
+    snapshot = _wait_for_run(client, feature3_snapshot.json()["run_id"])
+    assert snapshot["state"] == "COMPLETED"
+    assert snapshot["results"]["source_measurement"]["records_processed"] == 0
+    assert snapshot["results"]["packet_processing"]["processing_packets_per_second"]["availability"] == "UNAVAILABLE"
+    assert snapshot["results"]["feature_wise"]["FEATURE1"]["packets_parsed"] == 2
+
+
+def test_comparison_requires_compatible_runs_and_omits_zero_baseline_percentage(performance_client):
+    client, factory, _, _, _ = performance_client
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    request = {"record_limit": 1, "duration_seconds": 1, "configuration": CONFIG}
+    environment = {"system": "Windows", "machine": "test", "python": "3.12", "logical_cpu_count": 8,
+                   "application_revision": "revision"}
+    def result(pps):
+        return {"packet_processing": {
+            "processing_packets_per_second": {"value": pps, "unit": "packets/s", "availability": "AVAILABLE", "reason": None},
+            "processing_megabits_per_second": {"value": None, "unit": "Mbps", "availability": "UNAVAILABLE", "reason": "not measured"},
+        }, "latency": {}, "resources": {}}
+
+    db = factory()
+    try:
+        db.add_all([
+            PerformanceBenchmarkRun(
+                run_id="baseline-zero", source_classification="SYNTHETIC_FIXTURE", capture_id=None,
+                feature_code="FEATURE2", stages=["FEATURE2_EXTRACTION"], state="COMPLETED",
+                requested_by="admin@example.test", request_json=request, provenance={}, environment=environment,
+                progress={}, results=result(0), errors=[], warnings=[], cancelled=False,
+                started_at=now, completed_at=now,
+            ),
+            PerformanceBenchmarkRun(
+                run_id="candidate-one", source_classification="SYNTHETIC_FIXTURE", capture_id=None,
+                feature_code="FEATURE2", stages=["FEATURE2_EXTRACTION"], state="COMPLETED",
+                requested_by="admin@example.test", request_json=request, provenance={}, environment=environment,
+                progress={}, results=result(1), errors=[], warnings=[], cancelled=False,
+                started_at=now, completed_at=now,
+            ),
+        ])
+        db.commit()
+        compared = performance_service.PerformanceCoordinator.compare(db, "baseline-zero", "candidate-one")
+        assert compared["compatible"] is True
+        metric = compared["comparisons"]["processing_packets_per_second"]
+        assert metric["difference"] == 1
+        assert metric["improvement_percent"] is None
+        candidate = db.get(PerformanceBenchmarkRun, "candidate-one")
+        candidate.source_classification = "LIVE_CAPTURE"
+        candidate.capture_id = "live-session"
+        db.commit()
+        incompatible = performance_service.PerformanceCoordinator.compare(db, "baseline-zero", "candidate-one")
+        assert incompatible["compatible"] is False
+        assert "source_classification" in incompatible["incompatibilities"]
+    finally:
+        db.close()
+
+
+def test_cancellation_stops_the_benchmark_worker(performance_client, monkeypatch):
+    client, _, _, _, _ = performance_client
+    _configure(client)
+    entered = __import__("threading").Event()
+    release = __import__("threading").Event()
+    original = performance_service.StreamingFeatureExtractor.consume
+
+    def wait_then_consume(extractor, packet):
+        entered.set()
+        assert release.wait(5)
+        return original(extractor, packet)
+
+    monkeypatch.setattr(performance_service.StreamingFeatureExtractor, "consume", wait_then_consume)
+    response = client.post(f"{PREFIX}/benchmarks", json={
+        "source_classification": "SYNTHETIC_FIXTURE", "feature_code": "FEATURE2",
+        "stages": ["FEATURE2_EXTRACTION"], "record_limit": 128, "duration_seconds": 5,
+    })
+    assert response.status_code == 202, response.text
+    run_id = response.json()["run_id"]
+    assert entered.wait(3)
+    cancel_response = client.post(f"{PREFIX}/benchmarks/{run_id}/cancel")
+    assert cancel_response.status_code == 200
+    release.set()
+    run = _wait_for_run(client, run_id)
+    assert run["state"] == "CANCELLED"
+    assert run["cancelled"] is True
+
+
+def test_source_classification_schema_requires_real_capture_provenance():
+    with pytest.raises(Exception):
+        BenchmarkStartRequest.model_validate({
+            "source_classification": "REAL_PCAP", "feature_code": "FEATURE1",
+            "stages": ["METADATA_SCAN"], "record_limit": 1, "duration_seconds": 1,
+        })
+    with pytest.raises(Exception):
+        BenchmarkStartRequest.model_validate({
+            "source_classification": "ISOLATED_TEST", "feature_code": "FEATURE2",
+            "stages": ["FEATURE2_EXTRACTION"], "record_limit": 1, "duration_seconds": 1,
+        })
+
+
+@pytest.mark.parametrize("invalid_value", [0, -1, 1.25, "10", None, 100_001])
+def test_configuration_requires_positive_bounded_strict_integers(invalid_value):
+    payload = {**CONFIG, "maximum_records_per_run": invalid_value}
+    with pytest.raises(Exception):
+        BenchmarkConfigurationPayload.model_validate(payload)
+
+
+def test_configuration_missing_fields_and_inconsistent_progress_limit_are_rejected():
+    with pytest.raises(Exception):
+        BenchmarkConfigurationPayload.model_validate({"maximum_records_per_run": 10})
+    with pytest.raises(Exception):
+        BenchmarkConfigurationPayload.model_validate({**CONFIG, "progress_update_interval_records": 129})

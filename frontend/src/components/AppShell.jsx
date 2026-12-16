@@ -1,6 +1,6 @@
 import { motion } from 'framer-motion';
 import { Link, NavLink, useLocation, useNavigate } from 'react-router-dom';
-import { Shield, Radar, FlaskConical, Siren, Bot, LogOut, Mic, CircleCheckBig, TriangleAlert, CircleSlash2, RefreshCw, ArrowUpRight, Database, ShieldAlert, ScrollText, Biohazard, Globe2, Bell, Zap, Radio, ScanLine, Waypoints, FileUp, Activity, UploadCloud, BrainCircuit } from 'lucide-react';
+import { Shield, Radar, FlaskConical, Siren, Bot, LogOut, Mic, CircleCheckBig, TriangleAlert, CircleSlash2, RefreshCw, ArrowUpRight, Database, ShieldAlert, ScrollText, Biohazard, Globe2, Bell, Zap, Radio, ScanLine, Waypoints, FileUp, Activity, UploadCloud, BrainCircuit, Gauge, Cable } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { api } from '../lib/api';
 import { useState, useEffect, useRef } from 'react';
@@ -29,6 +29,8 @@ const navItems = [
   { to: '/unidirectional-defense/ai-ml-engine', label: 'Hybrid AI/ML Engine', icon: BrainCircuit },
   { to: '/unidirectional-defense/threat-intelligence', label: 'SIH Threat Intelligence', icon: Database },
   { to: '/unidirectional-defense/incident-management', label: 'Incident Management', icon: ScrollText },
+  { to: '/unidirectional-defense/performance-evaluation', label: 'Performance Evaluation', icon: Gauge },
+  { to: '/unidirectional-defense/one-way-safety', label: 'One-Way Safety Verification', icon: Cable },
   { to: '/phishing-detector', label: 'Phishing', icon: ShieldAlert },
   { to: '/log-analyzer', label: 'Log Analyzer', icon: ScrollText },
   { to: '/malware-analyzer', label: 'Malware', icon: Biohazard },

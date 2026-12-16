@@ -1,46 +1,48 @@
 from fastapi import APIRouter, Depends, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel
+from sqlalchemy.orm import Session
 
-from app.api.deps import get_current_user
+from app.api.deps import get_current_user, require_role
+from app.db.session import get_db
 from app.models.user import User
 from app.services.realtime.manager import live_capture
-from app.services.unidirectional.engine import traffic_engine
+from app.services.realtime.interface_approvals import interface_approval_sets
 
 router = APIRouter()
+require_live_capture_admin = require_role({"admin"})
 
 class CaptureRequest(BaseModel):
     interface: str
 
 @router.get("/interfaces")
-def interfaces(_: User = Depends(get_current_user)):
-    return live_capture.interfaces()
+def interfaces(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    approvals = interface_approval_sets(db)
+    live_capture.set_approved_interface_ids(approvals["approved"], approvals["deployment"])
+    result = live_capture.interfaces(approvals["approved"], approvals["deployment"], include_unapproved=user.role == "admin")
+    result["can_manage"] = user.role == "admin"
+    return result
 
 @router.get("/overview")
-def overview(_: User = Depends(get_current_user)):
-    return live_capture.overview()
+def overview(_: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    approvals = interface_approval_sets(db)
+    live_capture.set_approved_interface_ids(approvals["approved"], approvals["deployment"])
+    return live_capture.overview(approvals["approved"])
 
 @router.post("/start")
-async def start(payload: CaptureRequest, _: User = Depends(get_current_user)):
-    interfaces = live_capture.interfaces()
-    if not interfaces.get("available") or payload.interface not in interfaces.get("approved_interfaces", []):
-        return await live_capture.start(payload.interface)
-    await traffic_engine.start_workers("live_sensor")
-    result = await live_capture.start(payload.interface)
-    if result.get("status") not in {"STARTING", "WAITING_FOR_TRAFFIC", "RECEIVING", "LIVE"}:
-        await traffic_engine.stop_workers("live_sensor")
-    return result
+async def start(payload: CaptureRequest, user: User = Depends(require_live_capture_admin), db: Session = Depends(get_db)):
+    # Keep the legacy route, but use Feature 1's single authenticated pipeline.
+    from app.api.v1.endpoints.unidirectional import LiveFeedRequest, live_start
+    return await live_start(LiveFeedRequest(interface=payload.interface), user, db)
 
 @router.post("/pause")
-async def pause(_: User = Depends(get_current_user)):
-    result = await live_capture.pause()
-    await traffic_engine.stop_workers("live_sensor")
-    return result
+async def pause(user: User = Depends(require_live_capture_admin)):
+    from app.api.v1.endpoints.unidirectional import live_stop
+    return await live_stop(user)
 
 @router.post("/stop")
-async def stop(_: User = Depends(get_current_user)):
-    result = await live_capture.stop()
-    await traffic_engine.stop_workers("live_sensor")
-    return result
+async def stop(user: User = Depends(require_live_capture_admin)):
+    from app.api.v1.endpoints.unidirectional import live_stop
+    return await live_stop(user)
 
 @router.websocket("/ws")
 async def websocket(websocket: WebSocket):
