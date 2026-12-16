@@ -8,7 +8,7 @@ from app.services.websocket_manager import ws_manager
 from app.services.unidirectional.engine import traffic_engine
 from app.services.websocket_tickets import (
     WEBSOCKET_TICKET_TTL_SECONDS,
-    active_user_exists,
+    active_user_roles,
     is_allowed_browser_origin,
     websocket_ticket_store,
 )
@@ -34,11 +34,12 @@ async def alerts_socket(websocket: WebSocket):
         await websocket.close(code=1008, reason="Origin is not allowed")
         return
     user_id = websocket_ticket_store.consume(websocket.query_params.get("ticket"))
-    if user_id is None or not await asyncio.to_thread(active_user_exists, user_id):
+    roles = await asyncio.to_thread(active_user_roles, [user_id] if user_id is not None else [])
+    if user_id is None or user_id not in roles:
         await websocket.close(code=1008, reason="Authentication ticket is invalid or expired")
         return
 
-    await ws_manager.connect(websocket)
+    await ws_manager.connect(websocket, user_id=user_id)
     try:
         while True:
             await websocket.receive_text()

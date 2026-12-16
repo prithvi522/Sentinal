@@ -75,3 +75,16 @@ def active_user_exists(user_id: int) -> bool:
         return db.query(User.id).filter(User.id == user_id, User.is_active.is_(True)).first() is not None
     finally:
         db.close()
+
+
+def active_user_roles(user_ids: list[int]) -> dict[int, str]:
+    """Resolve currently active roles from the database for scoped broadcasts."""
+    if not user_ids:
+        return {}
+    db = SessionLocal()
+    try:
+        return {int(user_id): str(role) for user_id, role in db.query(User.id, User.role).filter(
+            User.id.in_(set(user_ids)), User.is_active.is_(True),
+        ).all()}
+    finally:
+        db.close()

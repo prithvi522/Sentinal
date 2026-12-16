@@ -28,6 +28,7 @@ const navItems = [
   { to: '/unidirectional-defense/exfiltration-detection', label: 'Data Exfiltration', icon: UploadCloud },
   { to: '/unidirectional-defense/ai-ml-engine', label: 'Hybrid AI/ML Engine', icon: BrainCircuit },
   { to: '/unidirectional-defense/threat-intelligence', label: 'SIH Threat Intelligence', icon: Database },
+  { to: '/unidirectional-defense/incident-management', label: 'Incident Management', icon: ScrollText },
   { to: '/phishing-detector', label: 'Phishing', icon: ShieldAlert },
   { to: '/log-analyzer', label: 'Log Analyzer', icon: ScrollText },
   { to: '/malware-analyzer', label: 'Malware', icon: Biohazard },

@@ -1,6 +1,6 @@
 from fastapi import APIRouter
 
-from app.api.v1.endpoints import ai_ml_engine, attack_simulator, auth, botnet_detection, copilot, dashboard, ddos_detection, demo, dns_detection, encrypted_traffic, exfiltration_detection, incidents, intelligence, log_analyzer, malware_analyzer, phishing_detector, prompts, realtime, recon_detection, reports, security, security_center, threats, threat_intelligence_ioc, traffic_ingestion, unidirectional, websocket, terminal
+from app.api.v1.endpoints import ai_ml_engine, attack_simulator, auth, botnet_detection, copilot, dashboard, ddos_detection, demo, dns_detection, encrypted_traffic, exfiltration_detection, incident_management, incidents, intelligence, log_analyzer, malware_analyzer, phishing_detector, prompts, realtime, recon_detection, reports, security, security_center, threats, threat_intelligence_ioc, traffic_ingestion, unidirectional, websocket, terminal
 
 
 api_router = APIRouter()
@@ -31,4 +31,5 @@ api_router.include_router(encrypted_traffic.router, prefix="/unidirectional/encr
 api_router.include_router(exfiltration_detection.router, prefix="/unidirectional/exfiltration", tags=["sih26145-data-exfiltration"])
 api_router.include_router(ai_ml_engine.router, prefix="/unidirectional/ai-ml", tags=["sih26145-hybrid-ai-ml"])
 api_router.include_router(threat_intelligence_ioc.router, prefix="/unidirectional/threat-intelligence", tags=["sih26145-threat-intelligence"])
+api_router.include_router(incident_management.router, prefix="/unidirectional/incidents", tags=["sih26145-incident-management"])
 api_router.include_router(realtime.router, prefix="/realtime", tags=["realtime"])
