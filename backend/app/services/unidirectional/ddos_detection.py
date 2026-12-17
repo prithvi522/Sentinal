@@ -555,9 +555,11 @@ class DdosDetectionEngine:
         metrics["queue_depth_peak_sampled"] = max(metrics["queue_depth_peak_sampled"], self.queue.qsize())
         return True
 
-    def submit_packet_threadsafe(self, packet: dict[str, Any]) -> bool:
+    def submit_packet_threadsafe(
+        self, packet: dict[str, Any], feature_record: dict[str, Any] | None = None,
+    ) -> bool:
         """Non-blocking live-capture handoff. Queue overflow is counted and visible."""
-        item = self._queue_item(packet, "LIVE_SENSOR", None, packet.get("capture_id"))
+        item = self._queue_item(packet, "LIVE_SENSOR", feature_record, packet.get("capture_id"))
         if item is None:
             return False
         metrics = self._metrics["LIVE_SENSOR"]
@@ -1424,6 +1426,9 @@ class DdosDetectionEngine:
             },
             "errors": public_errors,
             "active_sources": sorted(self._active_sources),
+            "source_capture_ids": {
+                source: state.capture_id for source, state in self._source_states.items()
+            },
             "active_worker_count": int(bool(self._worker_task and not self._worker_task.done())),
             "queue": {"depth": self.queue.qsize(), "capacity": self.queue_capacity},
             "source_metrics": {source: dict(values) for source, values in self._metrics.items()},

@@ -30,9 +30,14 @@ from app.services.unidirectional.botnet_detection import botnet_detection_engine
 from app.services.unidirectional.dns_detection import dns_detection_engine
 from app.services.unidirectional.encrypted_traffic import encrypted_traffic_engine
 from app.services.unidirectional.exfiltration_detection import exfiltration_detection_engine
+from app.services.unidirectional.live_detection_dispatch import live_detection_dispatcher
 from app.services.unidirectional.ai_ml_engine import hybrid_ai_ml_engine
 from app.services.unidirectional.features import StreamingFeatureExtractor
-from app.services.unidirectional.protected_networks import classify_packet_direction, load_database_protected_networks
+from app.services.unidirectional.protected_networks import (
+    classify_packet_direction,
+    get_protected_network_configuration,
+    load_database_protected_networks,
+)
 from app.services.realtime.manager import live_capture
 from app.services.realtime.interface_approvals import interface_approval_sets
 from app.services.performance_evaluation import performance_coordinator
@@ -43,24 +48,28 @@ _live_feature_capture_id: str | None = None
 
 
 def _submit_live_packet_to_sih(packet: dict) -> bool:
-    """Fan observed metadata into active passive detectors without packet transmission."""
+    """Build Feature 2 once and hand its live record to bounded passive detector queues."""
     global _live_feature_extractor, _live_feature_capture_id
     packet = dict(packet)
     capture_id = str(packet.get("capture_id") or "")
+    feature_record = None
     if capture_id and capture_id != _live_feature_capture_id:
         _live_feature_capture_id = capture_id
         _live_feature_extractor = StreamingFeatureExtractor(
             capture_id=capture_id, window_seconds=settings.pcap_feature_window_seconds,
             max_flows=settings.pcap_feature_flow_state_limit,
             max_window_packets=settings.pcap_feature_window_packet_limit,
+            direction_classification_status=get_protected_network_configuration().status,
         )
     if _live_feature_extractor is not None and capture_id == _live_feature_capture_id:
         packet.setdefault("direction", classify_packet_direction(packet.get("source_ip"), packet.get("destination_ip")))
         try:
             feature_record = _live_feature_extractor.consume(packet)
             if feature_record is not None:
+                feature_record["capture_id"] = capture_id
                 feature_record["source_type"] = "LIVE_CAPTURE"
                 feature_record["source_provenance"] = "LIVE_CAPTURE"
+                feature_record["observation_classification"] = "LIVE_CAPTURE"
                 live_capture.record_feature_record(feature_record)
                 hybrid_ai_ml_engine.submit_record_threadsafe(
                     feature_record, source_type="LIVE_SENSOR", source_run_id=capture_id, capture_id=capture_id,
@@ -68,19 +77,18 @@ def _submit_live_packet_to_sih(packet: dict) -> bool:
         except (TypeError, ValueError):
             # Feature 9 vectorization must not block or disrupt passive capture.
             pass
+    if feature_record is None:
+        return False
     segment = packet.pop("_encrypted_transport_segment", None)
-    ddos_accepted = ddos_detection_engine.submit_packet_threadsafe(packet)
-    recon_accepted = recon_detection_engine.submit_packet_threadsafe(packet, "LIVE_SENSOR")
-    botnet_accepted = botnet_detection_engine.submit_packet_threadsafe(packet, "LIVE_SENSOR")
-    dns_accepted = dns_detection_engine.submit_packet_threadsafe(packet, "LIVE_SENSOR")
     encrypted_packet = {**packet, "_encrypted_transport_segment": segment} if segment is not None else packet
     if packet.get("capture_timestamp_available") is False:
         # General live telemetry keeps its display fallback, but SIH rates and
         # alerts must only use a timestamp actually supplied by the capture.
         encrypted_packet["timestamp"] = None
-    encrypted_accepted = encrypted_traffic_engine.submit_packet_threadsafe(encrypted_packet, "LIVE_SENSOR")
-    exfiltration_accepted = exfiltration_detection_engine.submit_packet_threadsafe(packet, "LIVE_SENSOR")
-    return ddos_accepted or recon_accepted or botnet_accepted or dns_accepted or encrypted_accepted or exfiltration_accepted
+    dispatch = live_detection_dispatcher.dispatch(
+        packet, feature_record, engine_packets={"feature_7": encrypted_packet},
+    )
+    return bool(dispatch.get("accepted"))
 
 
 def _session_datetime(value: str | None) -> datetime | None:
@@ -227,6 +235,8 @@ def health():
     except Exception:
         approvals = {"approved": set(), "deployment": set()}
     provider_status = live_capture.interfaces(approvals["approved"], approvals["deployment"])
+    provider_status["permission_status"] = live_capture.permission_status
+    provider_status["permission_interface"] = live_capture.permission_interface
     live_sensor_available = bool(
         provider_status.get("available")
         and provider_status.get("allowlist_configured")
@@ -237,6 +247,7 @@ def health():
         live_sensor_reason = "No approved passive interface is available."
     replay_available = pcap_status["status"] == "healthy"
     ddos_status = ddos_detection_engine.status()
+    recon_status = recon_detection_engine.status()
     botnet_status = botnet_detection_engine.status()
     dns_status = dns_detection_engine.status()
     encrypted_traffic_status = encrypted_traffic_engine.status()
@@ -248,6 +259,7 @@ def health():
         "feature_1_pcap_ingestion": int(ingestion.processing_active()),
         "pcap_replay_task": int(bool(pcap_replay.task and not pcap_replay.task.done())),
         "sih_ddos_detection": ddos_status["active_worker_count"],
+        "sih_recon_detection": recon_status["active_worker_count"],
         "sih_botnet_detection": botnet_status["active_worker_count"],
         "sih_dns_detection": dns_status["active_worker_count"],
         "sih_encrypted_traffic_detection": encrypted_traffic_status["active_worker_count"],
@@ -306,10 +318,12 @@ def health():
         "pcap_parser": pcap_status["parser"],
         "pcap_parser_reason": pcap_status.get("parser_reason"),
         "ddos_detection": ddos_status,
+        "recon_detection": recon_status,
         "botnet_detection": botnet_status,
         "dns_detection": dns_status,
         "encrypted_traffic_detection": encrypted_traffic_status,
         "data_exfiltration_detection": exfiltration_status,
+        "live_detection_dispatch": live_detection_dispatcher.status(),
         "hybrid_ai_ml_engine": ai_ml_status,
         "metadata_storage": pcap_status["metadata_storage"],
         "metadata_storage_reason": pcap_status.get("metadata_storage_reason"),

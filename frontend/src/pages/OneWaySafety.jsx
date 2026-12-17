@@ -268,7 +268,7 @@ export default function OneWaySafety() {
           <div className="mb-3 grid gap-3 sm:grid-cols-2">{[
             ['Capture provider', captureConfig.provider_name || 'Unavailable', captureConfig.available === true ? 'AVAILABLE' : captureConfig.available === false ? 'UNAVAILABLE' : 'NOT_TESTED'],
             ['Approved interfaces', captureConfig.approved_interfaces?.length ? captureConfig.approved_interfaces.join(', ') : 'None configured', captureConfig.allowlist_configured ? 'CONFIGURED' : 'UNCONFIGURED'],
-            ['Capture permissions', captureConfig.permission_status || 'Unavailable', captureConfig.permission_status === 'granted' ? 'PASS' : captureConfig.permission_status === 'denied' ? 'INCONCLUSIVE' : 'NOT_TESTED'],
+            ['Capture permissions', captureConfig.permission_status || 'Unavailable', captureConfig.permission_status === 'CAPTURE_ACCESS_VERIFIED' ? 'PASS' : captureConfig.permission_status === 'CAPTURE_ACCESS_DENIED' ? 'INCONCLUSIVE' : 'NOT_TESTED'],
             ['Protected networks', `${protectedConfig.network_count ?? '—'} (${protectedConfig.ipv4_network_count ?? 0} IPv4 / ${protectedConfig.ipv6_network_count ?? 0} IPv6)`, protectedConfig.state || 'NOT_TESTED'],
             ['Management listener declarations', `${runtime.management_listeners?.published_ports?.length ?? 0} published ports`, runtime.management_listeners?.actual_reachability || 'NOT_TESTED'],
           ].map(([label, value, state]) => <div key={label} className="rounded-lg border border-white/10 bg-black/20 p-3"><div className="flex items-center justify-between gap-2"><span className="text-xs text-white/55">{label}</span><Badge value={state} /></div><p className="mt-2 break-words text-sm font-semibold text-white/80">{value}</p></div>)}</div>

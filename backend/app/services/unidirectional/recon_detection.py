@@ -1155,6 +1155,9 @@ class ReconnaissanceDetectionEngine:
             "configuration_errors": errors,
             "detector_version": DETECTOR_VERSION,
             "implemented_categories": ["PORT_SCAN_INDICATOR", "HORIZONTAL_SCAN_INDICATOR", "VERTICAL_SCAN_INDICATOR", "UDP_SCAN_INDICATOR", "HOST_DISCOVERY_INDICATOR"],
+            "enabled_detectors": [name for name in (
+                "tcp_port_scan", "horizontal_scan", "vertical_scan", "udp_scan", "host_discovery",
+            ) if config is not None and getattr(config, name) is not None and getattr(config, name).enabled],
             "source_provenance_separated": True,
             "simulated_events_included": False,
             "direction_classification_status": protected.status,

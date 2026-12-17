@@ -552,7 +552,11 @@ class PcapReplayManager:
                 "protocol": flow["protocol"],
                 "packet_count": volume["packet_count"],
                 "byte_count": volume["byte_count"],
-                "duration_seconds": volume["duration_seconds"] if volume["duration_seconds"] > 0 else None,
+                "duration_seconds": (
+                    volume["duration_seconds"]
+                    if volume.get("duration_seconds") is not None and volume["duration_seconds"] > 0
+                    else None
+                ),
                 "iat_mean": timing.get("mean_seconds"),
                 "iat_std": timing.get("stddev_seconds"),
                 "syn_rate": groups["tcp"].get("syn_rate_per_second"),

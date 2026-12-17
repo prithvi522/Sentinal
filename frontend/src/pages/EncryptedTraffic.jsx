@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useReducer, useState } from 'react';
 import { Activity, AlertTriangle, Database, Fingerprint, Globe2, RefreshCw, ShieldAlert, Waypoints } from 'lucide-react';
 import AppShell from '../components/AppShell';
+import DetectorThresholdGuide from '../components/DetectorThresholdGuide';
 import { useAuth } from '../context/AuthContext';
 import { api } from '../lib/api';
 import { createAlertsSocket } from '../lib/socket';
@@ -355,6 +356,7 @@ export default function EncryptedTraffic() {
         {configurationAccess === 'analyst' && <p className="text-xs text-white/50">Analysts may view authorized status and evidence. Configuration values and updates are administrator-only.</p>}
         {configurationAccess === 'unauthenticated' && <p className="text-xs text-rose-200">HTTP 401: sign in again to access administrator settings.</p>}
         {isAdmin && configurationAccess === 'admin' && <form onSubmit={saveConfiguration} className="space-y-3">
+          <DetectorThresholdGuide feature="encrypted" />
           {draft.stale && <p role="status" className="text-xs text-amber-200">A newer saved configuration exists. Your unsaved draft is preserved; Reset Draft loads the current backend version.</p>}
           <p className="text-xs text-white/50">The server schema requires explicit switches, windows, retention bounds, deduplication scope, packet publishing interval, and thresholds for each enabled analyzer. No operational values are prefilled.</p>
           <label className="block text-xs text-white/70" htmlFor="encrypted-traffic-configuration">Complete Feature 7 configuration JSON

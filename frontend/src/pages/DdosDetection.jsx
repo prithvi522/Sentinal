@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Activity, AlertTriangle, Clock3, Database, RefreshCw, ShieldAlert } from 'lucide-react';
 import AppShell from '../components/AppShell';
+import DetectorThresholdGuide from '../components/DetectorThresholdGuide';
 import { useAuth } from '../context/AuthContext';
 import { api } from '../lib/api';
 import {
@@ -315,6 +316,7 @@ export default function DdosDetection() {
         {configurationAccess === 'not_found' && <p role="alert" className="text-xs text-warning">HTTP 404: the DDoS configuration endpoint is missing from the backend deployment. This is not an authorization denial.</p>}
         {configurationAccess === 'unavailable' && <p role="alert" className="text-xs text-warning">DDoS configuration could not be loaded. Check backend availability and the returned API error.</p>}
         {configurationAccess === 'admin' && <form noValidate onSubmit={saveConfiguration} className="space-y-3">
+          <DetectorThresholdGuide feature="ddos" />
           {configurationState === 'UNCONFIGURED' && <p className="text-xs text-amber-200">Threshold configuration is UNCONFIGURED. No detector thresholds are stored.</p>}
           {configurationState === 'INVALID' && <p role="alert" className="text-xs text-rose-200">A stored configuration failed validation. Enter a valid configuration and save it to replace that record.</p>}
           <p className="text-xs text-white/50">Use the API field names: <code>observation_windows_seconds</code> (array), <code>alert_cooldown_seconds</code>, and <code>deduplication_scope</code>. Detector sections such as <code>volumetric</code> are top-level. Earlier editor names for observation window, cooldown, and nested detectors are normalized on save. All enabled detector thresholds and severity levels must be supplied. Supported windows: 1, 5, 10, and 60 seconds. No operational threshold defaults are supplied.</p>

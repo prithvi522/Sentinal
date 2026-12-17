@@ -290,6 +290,8 @@ def extract_retained_feature_snapshot(
             "protocol": packet.get("protocol") or "OTHER",
             "packet_size_bytes": packet.get("packet_size_bytes", 0),
             "tcp_flags": packet.get("tcp_flags"),
+            "dns_queries": packet.get("dns_queries") or [],
+            "encrypted_metadata": packet.get("encrypted_transport_metadata") or {},
             "direction": classify_packet_direction(
                 packet.get("source_ip"), packet.get("destination_ip"), configuration,
             ),
@@ -463,6 +465,7 @@ def _process_capture(capture_id: str, upload_path: Path, cancel_event: threading
                             "packet_size_bytes": captured_size,
                             "tcp_flags": tcp_flags,
                             "dns_queries": dns_queries,
+                            "encrypted_metadata": encrypted_transport_metadata,
                             "direction": classify_packet_direction(
                                 source_ip, destination_ip, protected_network_configuration,
                             ),

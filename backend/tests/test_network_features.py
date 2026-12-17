@@ -2,7 +2,11 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from app.services.unidirectional.features import FEATURE_SCHEMA_VERSION, StreamingFeatureExtractor
+from app.services.unidirectional.features import (
+    FEATURE_SCHEMA_VERSION,
+    StreamingFeatureExtractor,
+    normalize_feature_record_availability,
+)
 
 
 BASE = datetime(2026, 1, 1, tzinfo=timezone.utc)
@@ -95,11 +99,89 @@ def test_unknown_direction_and_missing_protocol_evidence_are_explicit():
     assert groups["encrypted_transport"]["transport_hint"] == "TLS_CANDIDATE"
     assert groups["encrypted_transport"]["metadata_available"] is False
     assert groups["encrypted_transport"]["payload_decryption"] == "DISABLED"
-    assert groups["traffic_volume"]["cumulative"]["duration_seconds"] == 0
+    assert groups["traffic_volume"]["cumulative"]["duration_seconds"] is None
+    assert groups["traffic_volume"]["cumulative"]["duration_available"] is False
+    assert groups["traffic_volume"]["cumulative"]["duration_unavailable_reason"]
     assert groups["traffic_volume"]["cumulative"]["packets_per_second"] is None
     assert groups["traffic_volume"]["window"]["packets_per_second"] is None
     assert groups["timing"]["cumulative_interarrival"]["available"] is False
     assert groups["timing"]["cumulative_interarrival"]["mean_seconds"] is None
+
+
+def test_missing_capture_timestamp_is_counted_without_fabricating_time_metrics():
+    extractor = StreamingFeatureExtractor("live-session-1", direction_classification_status="enabled")
+    record = extractor.consume(_packet(0, timestamp=None, direction="OUTBOUND", packet_size_bytes=54))
+
+    assert record is not None
+    cumulative = record["feature_groups"]["traffic_volume"]["cumulative"]
+    window = record["feature_groups"]["traffic_volume"]["window"]
+    assert cumulative["packet_count"] == 1
+    assert cumulative["byte_count"] == 54
+    assert cumulative["timestamped_packet_count"] == 0
+    assert cumulative["missing_timestamp_count"] == 1
+    assert cumulative["duration_seconds"] is None
+    assert cumulative["packets_per_second"] is None
+    assert cumulative["rate_available"] is False
+    assert "missing" in cumulative["rate_unavailable_reason"].lower()
+    assert window["packet_count"] == 0
+    assert window["duration_seconds"] is None
+    assert window["packets_per_second"] is None
+    assert record["window_start"] is None
+    assert record["window_end"] is None
+    assert record["feature_groups"]["directional_volume"]["byte_counts"]["OUTBOUND"] == 54
+    assert extractor.snapshot()["capture_directional_statistics"]["missing_timestamp_count"] == 1
+
+
+def test_missing_timestamp_breaks_interarrival_chain_and_invalidates_flow_rate():
+    extractor = StreamingFeatureExtractor()
+    extractor.consume(_packet(0))
+    extractor.consume(_packet(1, timestamp=None))
+    record = extractor.consume(_packet(2))
+
+    cumulative = record["feature_groups"]["traffic_volume"]["cumulative"]
+    interarrival = record["feature_groups"]["timing"]["cumulative_interarrival"]
+    assert cumulative["packet_count"] == 3
+    assert cumulative["duration_seconds"] is None
+    assert cumulative["packets_per_second"] is None
+    assert cumulative["missing_timestamp_count"] == 1
+    assert interarrival["sample_count"] == 0
+    assert interarrival["mean_seconds"] is None
+    assert interarrival["available"] is False
+
+
+def test_zero_capture_time_span_is_measured_but_rate_remains_unavailable():
+    extractor = StreamingFeatureExtractor()
+    extractor.consume(_packet(1))
+    record = extractor.consume(_packet(1, packet_size_bytes=100))
+
+    cumulative = record["feature_groups"]["traffic_volume"]["cumulative"]
+    assert cumulative["duration_available"] is True
+    assert cumulative["duration_seconds"] == 0
+    assert cumulative["rate_available"] is False
+    assert cumulative["packets_per_second"] is None
+    assert "zero" in cumulative["rate_unavailable_reason"].lower()
+
+
+def test_legacy_single_packet_snapshot_normalizes_zero_duration_to_unavailable():
+    legacy = {
+        "feature_groups": {
+            "traffic_volume": {
+                "cumulative": {"packet_count": 1, "duration_seconds": 0, "rate_available": False},
+                "window": {"packet_count": 1, "duration_seconds": 0, "rate_available": False},
+            },
+            "timing": {
+                "cumulative_interarrival": {"sample_count": 0, "mean_seconds": None},
+                "window_interarrival": {"sample_count": 0, "mean_seconds": None},
+            },
+        },
+    }
+
+    result = normalize_feature_record_availability(legacy)
+    assert result["feature_groups"]["traffic_volume"]["cumulative"]["duration_seconds"] is None
+    assert result["feature_groups"]["traffic_volume"]["cumulative"]["duration_available"] is False
+    assert result["feature_groups"]["traffic_volume"]["window"]["duration_seconds"] is None
+    assert result["feature_groups"]["timing"]["cumulative_interarrival"]["available"] is False
+    assert legacy["feature_groups"]["traffic_volume"]["cumulative"]["duration_seconds"] == 0
 
 def test_direction_totals_are_unavailable_when_any_packet_direction_is_unknown():
     extractor = StreamingFeatureExtractor()

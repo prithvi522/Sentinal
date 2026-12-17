@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import math
+from copy import deepcopy
 from collections import Counter, deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -13,7 +14,10 @@ DEFAULT_WINDOW_SECONDS = 60.0
 DEFAULT_MAX_FLOWS = 10_000
 DEFAULT_MAX_WINDOW_PACKETS = 100_000
 DEFAULT_DNS_SAMPLE_LIMIT = 50
-_ENCRYPTED_METADATA_KEYS = frozenset({"tls_version", "ja3", "ja3s", "ja4", "sni", "alpn", "cipher", "quic_version"})
+_ENCRYPTED_METADATA_KEYS = frozenset({
+    "tls_version", "ja3", "ja3s", "ja4", "sni", "alpn", "cipher", "cipher_suites",
+    "quic_version", "packet_type", "hello_type",
+})
 DIRECTION_BUCKETS = ("INBOUND", "OUTBOUND", "INTERNAL", "EXTERNAL", "UNKNOWN")
 
 
@@ -31,6 +35,61 @@ def ngram_score(label: str) -> float:
         return 0.0
     uncommon = sum(1 for char in label.lower() if char.isdigit() or char in "qzxjkv")
     return min(1.0, uncommon / len(label) * 2)
+
+
+def normalize_feature_record_availability(record: dict[str, Any]) -> dict[str, Any]:
+    """Normalize legacy snapshots so single-packet zero spans are not shown as measurements."""
+    result = deepcopy(record)
+    groups = result.get("feature_groups") or {}
+    volume = groups.get("traffic_volume") or {}
+    for key, count_key, rate_reason in (
+        ("cumulative", "packet_count", "At least two packet capture timestamps are required to establish a flow span."),
+        ("window", "packet_count", "At least two timestamped packets are required in the current window."),
+    ):
+        metrics = volume.get(key)
+        if not isinstance(metrics, dict):
+            continue
+        packet_count = int(metrics.get(count_key) or 0)
+        missing_count = int(metrics.get("missing_timestamp_count") or 0)
+        duration = metrics.get("duration_seconds")
+        unavailable_span = (
+            packet_count < 2 or missing_count > 0 or duration is None
+            or metrics.get("duration_available") is False
+        )
+        if unavailable_span:
+            metrics["duration_seconds"] = None
+            metrics["duration_available"] = False
+            metrics["duration_unavailable_reason"] = (
+                "Capture timestamps are missing for one or more packets in this flow."
+                if missing_count else rate_reason
+            )
+        else:
+            metrics.setdefault("duration_available", True)
+        if not metrics.get("duration_available") or duration == 0:
+            metrics["rate_available"] = False
+            metrics["packets_per_second"] = None
+            metrics["bytes_per_second"] = None
+            metrics.setdefault("rate_unavailable_reason", (
+                "The observed capture-time span is zero; a rate cannot be calculated."
+                if duration == 0 and packet_count >= 2
+                else rate_reason
+            ))
+
+    timing = groups.get("timing") or {}
+    if isinstance(timing, dict):
+        for key in ("cumulative_interarrival", "window_interarrival"):
+            metric = timing.get(key)
+            if isinstance(metric, dict) and int(metric.get("sample_count") or 0) == 0:
+                metric.update({
+                    "available": False,
+                    "mean_seconds": None,
+                    "stddev_seconds": None,
+                    "min_seconds": None,
+                    "max_seconds": None,
+                    "coefficient_of_variation": None,
+                })
+                metric.setdefault("unavailable_reason", "At least two ordered packet capture timestamps are required.")
+    return result
 
 
 def _timestamp(value: Any) -> tuple[float, str]:
@@ -75,6 +134,8 @@ class _FlowState:
     protocol: str
     packet_count: int = 0
     byte_count: int = 0
+    timestamped_packet_count: int = 0
+    missing_timestamp_count: int = 0
     first_timestamp: str | None = None
     last_timestamp: str | None = None
     first_epoch: float | None = None
@@ -161,6 +222,8 @@ class StreamingFeatureExtractor:
         self._destinations_by_source: dict[str, set[str]] = {}
         self._ports_by_source: dict[str, set[int]] = {}
         self._watermark: float | None = None
+        self._capture_timestamped_packets = 0
+        self._capture_missing_timestamp_packets = 0
         self.untracked_packet_count = 0
         self.out_of_order_window_packet_count = 0
 
@@ -180,7 +243,11 @@ class StreamingFeatureExtractor:
         source_ip = packet.get("source_ip")
         destination_ip = packet.get("destination_ip")
         try:
-            timestamp, timestamp_iso = _timestamp(packet.get("timestamp"))
+            timestamp_value = packet.get("timestamp")
+            if timestamp_value is None:
+                timestamp, timestamp_iso = None, None
+            else:
+                timestamp, timestamp_iso = _timestamp(timestamp_value)
             size = max(0, int(packet.get("packet_size_bytes", packet.get("byte_count", 0))))
             source_port = max(0, int(packet.get("source_port") or 0))
             destination_port = max(0, int(packet.get("destination_port") or 0))
@@ -188,6 +255,10 @@ class StreamingFeatureExtractor:
             raise ValueError(f"invalid packet feature input: {exc}") from exc
 
         protocol = str(packet.get("protocol") or "OTHER").upper()
+        if timestamp is None:
+            self._capture_missing_timestamp_packets += 1
+        else:
+            self._capture_timestamped_packets += 1
         has_endpoints = bool(source_ip and destination_ip)
         direction = str(packet.get("direction") or "UNKNOWN").upper()
         if not has_endpoints or direction not in DIRECTION_BUCKETS:
@@ -211,24 +282,30 @@ class StreamingFeatureExtractor:
         if state is not None:
             state.packet_count += 1
             state.byte_count += size
-            if state.first_timestamp is None:
-                state.first_timestamp, state.first_epoch = timestamp_iso, timestamp
-            state.last_timestamp, state.last_epoch = timestamp_iso, timestamp
-            state.minimum_epoch = timestamp if state.minimum_epoch is None else min(state.minimum_epoch, timestamp)
-            state.maximum_epoch = timestamp if state.maximum_epoch is None else max(state.maximum_epoch, timestamp)
-            if state.previous_epoch is not None:
-                delta = timestamp - state.previous_epoch
-                if delta < 0:
-                    state.out_of_order_timestamps += 1
-                else:
-                    interval = delta
-                    has_interval = True
-                    state.interarrival_count += 1
-                    state.interarrival_sum += delta
-                    state.interarrival_sum_squares += delta * delta
-                    state.interarrival_min = delta if state.interarrival_min is None else min(state.interarrival_min, delta)
-                    state.interarrival_max = delta if state.interarrival_max is None else max(state.interarrival_max, delta)
-            state.previous_epoch = timestamp
+            if timestamp is None:
+                state.missing_timestamp_count += 1
+                # Do not bridge an inter-arrival interval across an untimestamped packet.
+                state.previous_epoch = None
+            else:
+                state.timestamped_packet_count += 1
+                if state.first_timestamp is None:
+                    state.first_timestamp, state.first_epoch = timestamp_iso, timestamp
+                state.last_timestamp, state.last_epoch = timestamp_iso, timestamp
+                state.minimum_epoch = timestamp if state.minimum_epoch is None else min(state.minimum_epoch, timestamp)
+                state.maximum_epoch = timestamp if state.maximum_epoch is None else max(state.maximum_epoch, timestamp)
+                if state.previous_epoch is not None:
+                    delta = timestamp - state.previous_epoch
+                    if delta < 0:
+                        state.out_of_order_timestamps += 1
+                    else:
+                        interval = delta
+                        has_interval = True
+                        state.interarrival_count += 1
+                        state.interarrival_sum += delta
+                        state.interarrival_sum_squares += delta * delta
+                        state.interarrival_min = delta if state.interarrival_min is None else min(state.interarrival_min, delta)
+                        state.interarrival_max = delta if state.interarrival_max is None else max(state.interarrival_max, delta)
+                state.previous_epoch = timestamp
             state.packet_size_min = size if state.packet_size_min is None else min(state.packet_size_min, size)
             state.packet_size_max = max(state.packet_size_max, size)
             flags = str(packet.get("tcp_flags") or "").upper()
@@ -257,12 +334,13 @@ class StreamingFeatureExtractor:
             elif direction == "UNKNOWN":
                 state.unknown_direction_bytes += size
 
-        self._add_window_event(timestamp, flow_id if state is not None else None,
-                               str(source_ip) if source_ip else None,
-                               str(destination_ip) if destination_ip else None,
-                               destination_port, protocol, size, interval,
-                               bool(state is not None and has_interval),
-                               dns_query_count, syn_observed, encrypted_candidate, direction)
+        if timestamp is not None:
+            self._add_window_event(timestamp, flow_id if state is not None else None,
+                                   str(source_ip) if source_ip else None,
+                                   str(destination_ip) if destination_ip else None,
+                                   destination_port, protocol, size, interval,
+                                   bool(state is not None and has_interval),
+                                   dns_query_count, syn_observed, encrypted_candidate, direction)
         if state is None:
             return None
         return self._record(state, timestamp_iso)
@@ -427,14 +505,42 @@ class StreamingFeatureExtractor:
                 "coefficient_of_variation": round(stddev / mean, 6) if mean > 0 else None,
                 "available": True, "unavailable_reason": None}
 
-    def _record(self, state: _FlowState, timestamp_iso: str) -> dict[str, Any]:
-        elapsed = max(0.0, (state.maximum_epoch or 0.0) - (state.minimum_epoch or 0.0))
-        rate_available = elapsed > 0
+    def _record(self, state: _FlowState, timestamp_iso: str | None) -> dict[str, Any]:
+        elapsed = (
+            max(0.0, state.maximum_epoch - state.minimum_epoch)
+            if state.maximum_epoch is not None and state.minimum_epoch is not None else None
+        )
+        duration_available = (
+            state.timestamped_packet_count >= 2
+            and state.missing_timestamp_count == 0
+            and elapsed is not None
+        )
+        rate_available = bool(duration_available and elapsed is not None and elapsed > 0)
+        if state.missing_timestamp_count:
+            rate_unavailable_reason = "Capture timestamps are missing for one or more packets in this flow."
+        elif state.timestamped_packet_count < 2:
+            rate_unavailable_reason = "At least two packet capture timestamps are required to establish a flow span."
+        elif elapsed == 0:
+            rate_unavailable_reason = "The observed capture-time span is zero; a rate cannot be calculated."
+        else:
+            rate_unavailable_reason = None
         window_duration = (
             max(0.0, state.window_timestamps[-1] - state.window_timestamps[0])
-            if state.window_packets > 1 else 0.0
+            if state.window_packets > 1 else None
         )
-        window_rate_available = window_duration > 0
+        window_duration_available = window_duration is not None
+        window_rate_available = bool(window_duration_available and window_duration is not None and window_duration > 0)
+        if state.missing_timestamp_count:
+            window_rate_unavailable_reason = (
+                f"{state.missing_timestamp_count} flow packet(s) have no capture timestamp and cannot be assigned to a time window; "
+                "at least two timestamped packets are required for a window rate."
+            )
+        elif state.window_packets < 2:
+            window_rate_unavailable_reason = "At least two timestamped packets are required in the current window."
+        elif window_duration == 0:
+            window_rate_unavailable_reason = "The observed window capture-time span is zero; a rate cannot be calculated."
+        else:
+            window_rate_unavailable_reason = None
         dns_available = state.dns_query_count > 0
         encrypted_hint = self._encrypted_transport_hint(state.protocol, state.source_port, state.destination_port)
         encrypted_available = bool(state.encrypted_metadata)
@@ -454,49 +560,76 @@ class StreamingFeatureExtractor:
         destinations = self._destinations_by_source.get(state.source_ip, set())
         ports = self._ports_by_source.get(state.source_ip, set())
         direction = next(iter(state.direction_counts)) if len(state.direction_counts) == 1 else "MIXED_OR_UNKNOWN"
+        cumulative_interarrival = self._iat_summary(state.interarrival_count, state.interarrival_sum,
+            state.interarrival_sum_squares, state.interarrival_min, state.interarrival_max)
+        window_interarrival = self._iat_summary(state.window_iat_count, state.window_iat_sum,
+            state.window_iat_sum_squares, None, None)
+        if state.missing_timestamp_count:
+            for metric in (cumulative_interarrival, window_interarrival):
+                metric.update({
+                    "available": False,
+                    "mean_seconds": None,
+                    "stddev_seconds": None,
+                    "min_seconds": None,
+                    "max_seconds": None,
+                    "coefficient_of_variation": None,
+                    "unavailable_reason": "At least one packet in this flow has no capture timestamp, so complete inter-arrival measurements are unavailable.",
+                })
         return {
             "feature_schema_version": FEATURE_SCHEMA_VERSION,
             "feature_id": state.flow_id,
             "timestamp": timestamp_iso,
+            "source_type": "OFFLINE_REPLAY" if self.capture_id else None,
+            "source_provenance": "OFFLINE_REPLAY" if self.capture_id else None,
+            "direction_classification_status": self.direction_classification_status,
             "source_capture": self.capture_id,
             "flow_id": state.flow_id,
             "first_observation": state.first_timestamp,
             "last_observation": state.last_timestamp,
-            "window_start": datetime.fromtimestamp(max(self._watermark or 0.0, 0.0) - self.window_seconds, timezone.utc).isoformat(),
-            "window_end": datetime.fromtimestamp(self._watermark or 0.0, timezone.utc).isoformat(),
+            "window_start": datetime.fromtimestamp(self._watermark - self.window_seconds, timezone.utc).isoformat() if self._watermark is not None else None,
+            "window_end": datetime.fromtimestamp(self._watermark, timezone.utc).isoformat() if self._watermark is not None else None,
             "flow": {"source_ip": state.source_ip, "destination_ip": state.destination_ip,
                      "source_port": state.source_port, "destination_port": state.destination_port,
                      "protocol": state.protocol, "direction": direction},
             "feature_groups": {
                 "traffic_volume": {
                     "cumulative": {"packet_count": state.packet_count, "byte_count": state.byte_count,
-                                    "duration_seconds": round(elapsed, 6),
+                                    "timestamped_packet_count": state.timestamped_packet_count,
+                                    "missing_timestamp_count": state.missing_timestamp_count,
+                                    "duration_seconds": round(elapsed, 6) if duration_available else None,
+                                    "duration_available": duration_available,
+                                    "duration_unavailable_reason": None if duration_available else (
+                                        "Capture timestamps are missing for one or more packets in this flow." if state.missing_timestamp_count
+                                        else "At least two valid packet capture timestamps are required to establish flow duration."
+                                    ),
                                     "packets_per_second": round(state.packet_count / elapsed, 6) if rate_available else None,
                                     "bytes_per_second": round(state.byte_count / elapsed, 6) if rate_available else None,
                                     "rate_available": rate_available,
-                                    "rate_unavailable_reason": None if rate_available else "Positive capture-time span is unavailable for this flow."},
-                    "window": {"duration_seconds": round(window_duration, 6),
+                                    "rate_unavailable_reason": None if rate_available else rate_unavailable_reason},
+                    "window": {"duration_seconds": round(window_duration, 6) if window_duration_available else None,
+                               "duration_available": window_duration_available,
                                "configured_window_seconds": self.window_seconds,
                                "packet_count": state.window_packets,
+                               "timestamped_packet_count": state.window_packets,
+                               "untimestamped_flow_packet_count": state.missing_timestamp_count,
                                "byte_count": state.window_bytes,
                                "packets_per_second": round(state.window_packets / window_duration, 6) if window_rate_available else None,
                                "bytes_per_second": round(state.window_bytes / window_duration, 6) if window_rate_available else None,
                                "rate_available": window_rate_available,
-                               "rate_unavailable_reason": None if window_rate_available else "Positive capture-time span is unavailable in this window."},
+                               "rate_unavailable_reason": None if window_rate_available else window_rate_unavailable_reason},
                 },
                 "timing": {
-                    "cumulative_interarrival": self._iat_summary(state.interarrival_count, state.interarrival_sum,
-                        state.interarrival_sum_squares, state.interarrival_min, state.interarrival_max),
-                    "window_interarrival": self._iat_summary(state.window_iat_count, state.window_iat_sum,
-                        state.window_iat_sum_squares, None, None),
+                    "timestamp_semantics": "Packet capture timestamps are used; no wall-clock or replay-processing timestamps substitute for missing capture times.",
+                    "cumulative_interarrival": cumulative_interarrival,
+                    "window_interarrival": window_interarrival,
                     "out_of_order_timestamp_count": state.out_of_order_timestamps,
                 "out_of_order_window_packet_count": state.window_out_of_order_packet_count,
                 },
                 "tcp": {"syn_count": state.syn_count,
                         "syn_ratio": round(state.syn_count / state.packet_count, 6) if state.packet_count else 0.0,
-                        "syn_rate_per_second": round(state.syn_count / elapsed, 6) if rate_available else None,
+                        "syn_rate_per_second": round(state.syn_count / elapsed, 6) if rate_available and elapsed is not None else None,
                         "window_syn_count": state.window_syn_count,
-                        "window_syn_rate_per_second": round(state.window_syn_count / window_duration, 6) if window_rate_available else None,
+                        "window_syn_rate_per_second": round(state.window_syn_count / window_duration, 6) if window_rate_available and window_duration is not None else None,
                         "flags_observed": dict(state.tcp_flags)},
                 "dns": {"available": dns_available,
                         "unavailable_reason": None if dns_available else "No DNS query names were observed in this flow.",
@@ -582,6 +715,10 @@ class StreamingFeatureExtractor:
                     "window_packet_limit": self.max_window_packets,
                     "cumulative": cumulative,
                     "window": window,
+                "timestamped_packet_count": self._capture_timestamped_packets,
+                "missing_timestamp_count": self._capture_missing_timestamp_packets,
+                "untimestamped_packets_excluded_from_window": self._capture_missing_timestamp_packets,
+                "window_timestamp_semantics": "Only packets with valid capture timestamps can be assigned to the sliding time window.",
                 },
                 "record_limit": limit, "records_truncated": len(self._flows) > limit or self.untracked_packet_count > 0,
                 "records": records}

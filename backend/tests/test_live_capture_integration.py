@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import queue
+from datetime import datetime
 from types import SimpleNamespace
 
 import pytest
@@ -18,6 +19,7 @@ from app.db.session import Base, get_db
 from app.models.traffic_capture import LiveCaptureInterfaceApproval, LiveCaptureSession, TrafficCapture
 from app.models.user import User
 from app.services.realtime.manager import LiveCaptureManager
+from app.services.realtime import manager as live_capture_manager_module
 from app.services.unidirectional.features import StreamingFeatureExtractor
 
 
@@ -66,6 +68,7 @@ def test_npf_identifier_maps_to_scapy_network_name_without_exposing_adapter_addr
         "approved": True,
         "approval_source": "ADMIN",
         "eligible": True,
+        "capture_access_status": "ACCESS_NOT_TESTED",
     }]
     assert "mac" not in result["interface_details"][0]
     assert "ip" not in result["interface_details"][0]
@@ -105,6 +108,71 @@ def test_capture_rejects_unapproved_interface_without_starting_sniffer(monkeypat
     }
 
 
+def test_windows_provider_does_not_confuse_process_elevation_with_interface_access(monkeypatch):
+    class VersionFunction:
+        restype = None
+
+        def __call__(self):
+            return b"Npcap version 1.90, based on libpcap version 1.10.7"
+
+    class PcapLibrary:
+        pcap_lib_version = VersionFunction()
+
+    monkeypatch.setattr(live_capture_manager_module.platform, "system", lambda: "Windows")
+    monkeypatch.setattr("scapy.all.conf.use_pcap", True)
+    monkeypatch.setattr(live_capture_manager_module.ctypes, "WinDLL", lambda _name: PcapLibrary(), raising=False)
+    monkeypatch.setattr(live_capture_manager_module, "_npcap_admin_only_setting", lambda: False)
+
+    status = LiveCaptureManager.capture_provider_status()
+    assert status["available"] is True
+    assert status["permission_status"] == "ACCESS_NOT_TESTED"
+    assert status["npcap_admin_only"] is False
+    assert "IsUserAnAdmin" not in status
+
+
+def test_interface_access_preflight_opens_non_promiscuous_socket_and_closes_it(monkeypatch):
+    manager = LiveCaptureManager()
+    candidate = _candidate(NPF_INTERFACE, approved=True)
+    monkeypatch.setattr(LiveCaptureManager, "capture_provider_status", staticmethod(
+        lambda _permission_status="ACCESS_NOT_TESTED": {"available": True, "provider": "Npcap"},
+    ))
+    monkeypatch.setattr(manager, "interfaces", lambda _approved, _deployment, *, include_unapproved=False: {
+        "detected_interfaces": [candidate], "approved_interfaces": [NPF_INTERFACE],
+    })
+    calls = []
+
+    class ReadOnlyListenSocket:
+        def close(self):
+            calls.append("closed")
+
+    def open_listen_socket(*, iface, promisc):
+        calls.append((iface, promisc))
+        return ReadOnlyListenSocket()
+
+    monkeypatch.setattr("scapy.all.conf", SimpleNamespace(L2listen=open_listen_socket))
+    result = manager.check_interface_capture_access(NPF_INTERFACE, {NPF_INTERFACE}, set())
+    assert result["status"] == "CAPTURE_ACCESS_VERIFIED"
+    assert calls == [(NPF_INTERFACE, False), "closed"]
+    assert manager.permission_status == "CAPTURE_ACCESS_VERIFIED"
+
+
+def test_interface_access_preflight_reports_denied_without_starting_capture(monkeypatch):
+    manager = LiveCaptureManager()
+    candidate = _candidate(NPF_INTERFACE, approved=True)
+    monkeypatch.setattr(LiveCaptureManager, "capture_provider_status", staticmethod(
+        lambda _permission_status="ACCESS_NOT_TESTED": {"available": True, "provider": "Npcap"},
+    ))
+    monkeypatch.setattr(manager, "interfaces", lambda _approved, _deployment, *, include_unapproved=False: {
+        "detected_interfaces": [candidate], "approved_interfaces": [NPF_INTERFACE],
+    })
+    monkeypatch.setattr("scapy.all.conf", SimpleNamespace(
+        L2listen=lambda **_kwargs: (_ for _ in ()).throw(PermissionError("Access is denied")),
+    ))
+    result = manager.check_interface_capture_access(NPF_INTERFACE, {NPF_INTERFACE}, set())
+    assert result["status"] == "CAPTURE_ACCESS_DENIED"
+    assert manager.permission_status == "CAPTURE_ACCESS_DENIED"
+
+
 def test_live_capture_normalizes_ipv4_ipv6_persists_feature_records_and_cancels(monkeypatch):
     manager = LiveCaptureManager()
     monkeypatch.setattr(
@@ -124,12 +192,16 @@ def test_live_capture_normalizes_ipv4_ipv6_persists_feature_records_and_cancels(
             "configuration_reason": None,
         }),
     )
+    monkeypatch.setattr(manager, "check_interface_capture_access", lambda _interface, _approved, _deployment=None: {
+        "status": "CAPTURE_ACCESS_VERIFIED", "reason": "test socket preflight passed",
+    })
     constructed = []
 
     class FakeSniffer:
-        def __init__(self, *, iface, prn, store):
+        def __init__(self, *, iface, prn, store, promisc):
             assert iface == NPF_INTERFACE
             assert store is False
+            assert promisc is False
             self.prn = prn
             self.running = False
             constructed.append(self)
@@ -319,6 +391,103 @@ def test_admin_interface_approval_persists_and_analyst_cannot_manage_or_start(li
     assert client.post("/api/v1/unidirectional/live/start", json={"interface": "if-test"}).status_code == 403
     assert client.post("/api/v1/realtime/start", json={"interface": "if-test"}).status_code == 403
     assert client.post("/api/v1/unidirectional/live/stop").status_code == 403
+
+
+def test_capture_preflight_is_admin_only_and_does_not_open_unapproved_interface(live_api):
+    client, current_user, _factory, _engine = live_api
+    result = client.post("/api/v1/unidirectional/live/preflight", json={"interface": "if-test"})
+    assert result.status_code == 200
+    assert result.json()["status"] == "INTERFACE_UNAPPROVED"
+
+    current_user["value"] = User(
+        id=2, email="live-analyst@example.test", full_name="Live Analyst",
+        password_hash="unused", role="analyst", is_active=True,
+    )
+    denied = client.post("/api/v1/unidirectional/live/preflight", json={"interface": "if-test"})
+    assert denied.status_code == 403
+
+
+def test_live_feature_endpoint_preserves_live_provenance_and_paginates(live_api):
+    client, _current_user, factory, _engine = live_api
+    session_id = "live-session-feature-provenance"
+    records = [
+        {"feature_id": f"flow-{index}", "source_type": "LIVE_CAPTURE", "source_provenance": "LIVE_CAPTURE"}
+        for index in range(2)
+    ]
+    with factory() as db:
+        db.add(LiveCaptureSession(
+            capture_session_id=session_id,
+            source_provenance="LIVE_CAPTURE",
+            interface_id="if-test",
+            interface_name="Test passive adapter",
+            status="STOPPED",
+            started_at=datetime(2026, 1, 1),
+            packets_received=2,
+            packets_processed=2,
+            feature_records=records,
+        ))
+        db.commit()
+
+    response = client.get(
+        f"/api/v1/unidirectional/live/sessions/{session_id}/features?page=2&page_size=1",
+    )
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["source_type"] == "LIVE_CAPTURE"
+    assert payload["source_provenance"] == "LIVE_CAPTURE"
+    assert payload["observation_classification"] == "LIVE_CAPTURE"
+    assert payload["capture_status"] == "STOPPED"
+    assert payload["total_items"] == 2
+    assert payload["page"] == 2
+    assert len(payload["items"]) == 1
+    assert payload["items"][0]["source_type"] == "LIVE_CAPTURE"
+
+
+def test_live_operations_status_is_admin_only_and_reports_unconfigured_modules(live_api, monkeypatch):
+    client, current_user, _factory, _engine = live_api
+    status = {"state": "UNCONFIGURED", "configuration_state": "UNCONFIGURED",
+              "configuration_valid": False, "configuration_errors": ["Administrator configuration is missing."],
+              "active_sources": [], "active_worker_count": 0, "sources": {}}
+    for service_name in (
+        "ddos_detection_engine", "recon_detection_engine", "botnet_detection_engine",
+        "dns_detection_engine", "encrypted_traffic_engine", "exfiltration_detection_engine",
+    ):
+        monkeypatch.setattr(getattr(unidirectional_endpoint, service_name), "status", lambda: status)
+    monkeypatch.setattr(unidirectional_endpoint.hybrid_ai_ml_engine, "status", lambda: {
+        **status, "readiness": "MODEL_NOT_READY",
+    })
+    monkeypatch.setattr(unidirectional_endpoint.sih_threat_intelligence, "status", lambda: {
+        "state": "NO_INTELLIGENCE_IMPORTED", "configuration_state": "UNCONFIGURED",
+        "active_correlation_job_count": 0, "correlation_count": 0,
+    })
+
+    response = client.get("/api/v1/unidirectional/live/operations/status")
+    assert response.status_code == 200, response.text
+    payload = response.json()
+    assert payload["backend"] == "RESPONDING"
+    assert payload["database"]["state"] == "AVAILABLE"
+    assert payload["automatic_startup"] == "DISABLED"
+    assert payload["capture"]["active"] is False
+    assert payload["components"]["feature_3"]["state"] == "UNCONFIGURED"
+    for number in range(3, 9):
+        component = payload["components"][f"feature_{number}"]
+        assert component["state"] == "UNCONFIGURED"
+        assert component["records_received"] is None
+        assert component["records_processed"] is None
+        assert component["processing_errors"] is None
+        assert component["alerts_generated"] is None
+    assert payload["components"]["feature_9"]["state"] == "MODEL_NOT_READY"
+    assert payload["components"]["feature_10"]["state"] == "NO_INTELLIGENCE_IMPORTED"
+    assert payload["components"]["feature_10"]["live_integration"] == "HISTORICAL_CAPTURE_BATCH_ONLY"
+    assert payload["components"]["feature_11"]["automatic_live_correlation"] == "MANUAL_RUN_ONLY"
+    assert payload["components"]["feature_13"]["assessment"] is None
+
+    current_user["value"] = User(
+        id=2, email="live-analyst@example.test", full_name="Live Analyst",
+        password_hash="unused", role="analyst", is_active=True,
+    )
+    denied = client.get("/api/v1/unidirectional/live/operations/status")
+    assert denied.status_code == 403
 
 
 def test_additive_live_capture_tables_preserve_existing_capture_rows(tmp_path):

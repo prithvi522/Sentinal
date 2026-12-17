@@ -267,8 +267,9 @@ class DataExfiltrationDetectionEngine:
         return self._enqueue(packet, source_type, capture_id, feature_record)
 
     def submit_packet_threadsafe(self, packet: dict[str, Any], source_type: str = "LIVE_SENSOR",
-                                 *, capture_id: str | None = None) -> bool:
-        return self._enqueue(packet, source_type, capture_id)
+                                 *, capture_id: str | None = None,
+                                 feature_record: dict[str, Any] | None = None) -> bool:
+        return self._enqueue(packet, source_type, capture_id, feature_record)
 
     async def _worker(self) -> None:
         assert self._wake is not None
@@ -1280,6 +1281,12 @@ class DataExfiltrationDetectionEngine:
         return {
             "service": "SIH26145 Data Exfiltration Detection Engine", "detector_version": DETECTOR_VERSION,
             "state": state, "configuration_valid": configuration is not None,
+            "configuration_enabled": configuration.enabled if configuration is not None else None,
+            "enabled_detectors": [name for name in (
+                "outbound_volume", "outbound_byte_rate", "outbound_inbound_asymmetry",
+                "repeated_large_transfers", "destination_concentration",
+                "baseline_transfer_deviation", "transfer_burst",
+            )] if configuration is not None and configuration.enabled else [],
             "configuration_version": version, "configuration_errors": errors,
             "metadata_storage": storage, "direction_classification": self._direction_status(protected),
             "retention_limits": {

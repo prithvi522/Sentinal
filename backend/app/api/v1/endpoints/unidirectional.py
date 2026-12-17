@@ -3,10 +3,14 @@ from pathlib import Path
 from uuid import uuid4
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel, Field
+from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_user, require_role
 from app.db.session import get_db
+from app.models.incident_management import IncidentCorrelationRun, ManagedIncident
+from app.models.one_way_safety import SafetyVerificationRun
+from app.models.performance_evaluation import PerformanceBenchmarkConfiguration, PerformanceBenchmarkRun
 from app.models.traffic_capture import LiveCaptureInterfaceApproval, LiveCaptureSession
 from app.models.user import User
 from app.services.unidirectional.engine import SCENARIOS, traffic_engine
@@ -14,6 +18,7 @@ from app.schemas.unidirectional import LiveCaptureInterfaceApprovalRequest, Norm
 from app.core.config import settings
 from app.services.realtime.manager import live_capture
 from app.services.unidirectional import ingestion
+from app.services.unidirectional.features import normalize_feature_record_availability
 from app.services.unidirectional.replay import pcap_replay
 from app.services.unidirectional.ddos_detection import ddos_detection_engine
 from app.services.unidirectional.recon_detection import recon_detection_engine
@@ -21,13 +26,15 @@ from app.services.unidirectional.botnet_detection import botnet_detection_engine
 from app.services.unidirectional.dns_detection import dns_detection_engine
 from app.services.unidirectional.encrypted_traffic import encrypted_traffic_engine
 from app.services.unidirectional.exfiltration_detection import exfiltration_detection_engine
+from app.services.unidirectional.live_detection_dispatch import live_detection_dispatcher
 from app.services.unidirectional.ai_ml_engine import hybrid_ai_ml_engine
 from app.services.realtime.interface_approvals import interface_approval_sets
 from app.services.websocket_tickets import accept_ticketed_websocket
+from app.services.incident_management import IncidentService
+from app.services.sih_threat_intelligence import sih_threat_intelligence
 
 
 router = APIRouter()
-live_capture.set_packet_sink(ddos_detection_engine.submit_packet_threadsafe)
 require_live_capture_admin = require_role({"admin"})
 require_simulation_admin = require_role({"admin"})
 
@@ -121,6 +128,481 @@ def live_status(_: User = Depends(get_current_user), db: Session = Depends(get_d
     approvals = _load_live_interface_approvals(db)
     return live_capture.overview(approvals["approved"])
 
+
+def _live_module_state(status: dict, *, active_source: bool, observed_count: int | None) -> str:
+    """Map existing service facts into the shared live-operations state vocabulary."""
+    declared_readiness = str(status.get("readiness") or "").upper()
+    if declared_readiness == "MODEL_NOT_READY":
+        return declared_readiness
+    config_state = str(status.get("configuration_state") or "").upper()
+    if config_state in {"UNCONFIGURED", "INVALID", "UNAVAILABLE"}:
+        return config_state
+    if status.get("configuration_valid") is False and config_state:
+        return config_state
+    if active_source:
+        return "ACTIVE" if observed_count and observed_count > 0 else "WAITING_FOR_TRAFFIC"
+    raw = str(status.get("readiness") or status.get("state") or status.get("status") or status.get("health") or "UNAVAILABLE").upper()
+    if raw in {"OBSERVING", "RUNNING", "CAPTURING"}:
+        return "ACTIVE"
+    if raw in {"READY", "AVAILABLE", "CONFIGURED"}:
+        return "READY"
+    if raw in {"WAITING_FOR_TRAFFIC", "WAITING_FOR_DNS_TRAFFIC"}:
+        return "WAITING_FOR_TRAFFIC"
+    if raw in {"STOPPED", "DISABLED"}:
+        return "STOPPED"
+    if raw in {"DEGRADED", "FAILED", "UNAVAILABLE", "MODEL_NOT_READY", "NO_INTELLIGENCE_IMPORTED"}:
+        return raw
+    return "UNAVAILABLE"
+
+
+def _live_source_details(status: dict) -> tuple[bool, int | None, int | None]:
+    """Return live-source activity and only counters actually provided by an engine."""
+    active_sources = status.get("active_sources") or []
+    if not active_sources and isinstance(status.get("source_status"), dict):
+        active_sources = status["source_status"].get("active_sources") or []
+    active_names = {
+        item.get("source_type") if isinstance(item, dict) else item
+        for item in active_sources
+    }
+    active = bool({"LIVE_SENSOR", "LIVE_CAPTURE"}.intersection(active_names))
+    source = status.get("sources", {}).get("LIVE_SENSOR") if isinstance(status.get("sources"), dict) else None
+    source = source if isinstance(source, dict) else {}
+    source_metrics = status.get("source_metrics", {}).get("LIVE_SENSOR") if isinstance(status.get("source_metrics"), dict) else None
+    metrics = source.get("metrics") if isinstance(source.get("metrics"), dict) else source_metrics if isinstance(source_metrics, dict) else source
+    observed = next((metrics.get(key) for key in (
+        "packets_processed", "observations_processed", "records_processed", "flows_processed",
+    ) if isinstance(metrics.get(key), int)), None)
+    workers = status.get("active_worker_count")
+    if workers is None and isinstance(status.get("source_status"), dict):
+        workers = status["source_status"].get("active_worker_count")
+    return active, observed, workers if isinstance(workers, int) else None
+
+
+def _live_detector_component(
+    key: str, name: str, status: dict, capture_id: str | None, *, capture_active: bool = False,
+    capture_prerequisites: dict | None = None,
+) -> dict:
+    """Expose saved configuration readiness and matching LIVE_SENSOR work only."""
+    config_state = str(
+        status.get("configuration_state") or status.get("state")
+        or status.get("health") or status.get("status") or "UNAVAILABLE"
+    ).upper()
+    configuration_valid = status.get("configuration_valid") is True
+    configuration_saved = bool(
+        status.get("configured") is True
+        or status.get("configuration_version") is not None
+        or configuration_valid
+    )
+    if key == "feature_3":
+        enabled = bool(status.get("enabled_detectors"))
+        if configuration_valid:
+            config_state = "CONFIGURED" if enabled else "DISABLED"
+    elif key == "feature_4":
+        # The strict Feature 4 schema requires at least one enabled rule.
+        enabled = configuration_valid
+    else:
+        enabled = status.get("configuration_enabled")
+        if not isinstance(enabled, bool):
+            enabled = config_state in {"CONFIGURED", "READY", "AVAILABLE"}
+    if configuration_valid and config_state in {"READY", "AVAILABLE", "WAITING_FOR_TRAFFIC", "RUNNING", "OBSERVING"}:
+        config_state = "CONFIGURED" if enabled else "DISABLED"
+
+    sources = status.get("sources") if isinstance(status.get("sources"), dict) else {}
+    source = sources.get("LIVE_SENSOR") if isinstance(sources.get("LIVE_SENSOR"), dict) else {}
+    if key == "feature_3":
+        source = status.get("source_metrics", {}).get("LIVE_SENSOR", {})
+        source_capture_id = status.get("source_capture_ids", {}).get("LIVE_SENSOR")
+    else:
+        source_capture_id = source.get("capture_id")
+    metrics = source.get("metrics") if isinstance(source.get("metrics"), dict) else source
+
+    def actual_counter(*names):
+        return next((metrics[item] for item in names if isinstance(metrics.get(item), int)), None)
+
+    received = actual_counter("packets_received", "records_received", "observations_received")
+    processed = actual_counter("packets_processed", "records_processed", "observations_processed")
+    errors = actual_counter("processing_errors")
+    drops = actual_counter("queue_drops", "dropped_records")
+    alerts = actual_counter("alerts_generated")
+    last_observation = next((metrics.get(item) for item in (
+        "last_packet_timestamp", "last_observation_timestamp", "last_processed_observation_timestamp",
+    ) if metrics.get(item) is not None), None)
+    if last_observation is None:
+        latest = source.get("latest_observations")
+        if isinstance(latest, list) and latest:
+            last_observation = next((item.get("last_observation") for item in latest
+                                     if isinstance(item, dict) and item.get("last_observation") is not None), None)
+
+    active_sources = status.get("active_sources") or []
+    if isinstance(active_sources, dict):
+        active_sources = list(active_sources)
+    if not active_sources and isinstance(status.get("source_status"), dict):
+        active_sources = status["source_status"].get("active_sources") or []
+    live_declared = any(
+        (item.get("source_type") if isinstance(item, dict) else item) == "LIVE_SENSOR"
+        for item in active_sources
+    )
+    source_matches_capture = bool(capture_id and source_capture_id == capture_id)
+    live_active = bool(live_declared and source_matches_capture)
+    worker_count = status.get("active_worker_count")
+    worker_count = worker_count if isinstance(worker_count, int) else None
+    worker_status = (
+        "ACTIVE" if live_active and worker_count and worker_count > 0
+        else "FAILED" if live_active and worker_count == 0
+        else "STOPPED" if not live_active else "UNAVAILABLE"
+    )
+
+    errors_list = status.get("configuration_errors") or status.get("errors") or []
+    service_errors = [str(item) for item in errors_list if item]
+    if status.get("service_reason"):
+        service_errors.append(str(status["service_reason"]))
+    parser = status.get("parser")
+    if isinstance(parser, dict) and parser.get("available") is False and parser.get("reason"):
+        service_errors.append(str(parser["reason"]))
+    storage = status.get("metadata_storage")
+    if isinstance(storage, dict) and storage.get("available") is False:
+        service_errors.append(str(storage.get("error") or "Metadata storage is unavailable."))
+    if not configuration_valid:
+        if not configuration_saved and config_state in {"UNCONFIGURED", "NOT_CONFIGURED", "", "UNAVAILABLE"}:
+            state = "DEGRADED" if any("storage is unavailable" in error.lower() for error in service_errors) else "UNCONFIGURED"
+        elif any("storage is unavailable" in error.lower() for error in service_errors):
+            state = "DEGRADED"
+        else:
+            state = "INVALID_CONFIGURATION"
+    elif not enabled or config_state == "DISABLED":
+        state = "DISABLED"
+    elif service_errors:
+        state = "DEGRADED"
+    elif live_active and worker_count == 0:
+        state = "DEGRADED"
+    elif live_active and errors is not None and errors > 0:
+        state = "DEGRADED"
+    elif live_active and processed is not None and processed > 0:
+        state = "ACTIVE"
+    elif capture_active and configuration_valid and enabled and not live_active:
+        state = "DEGRADED"
+        service_errors.append("The active capture session has no matching LIVE_SENSOR detector run.")
+    elif live_active:
+        state = "WAITING_FOR_TRAFFIC"
+    elif not capture_active:
+        state = "READY"
+    else:
+        state = "WAITING_FOR_TRAFFIC"
+
+    if not configuration_valid or not enabled or not source_matches_capture:
+        received = processed = errors = drops = alerts = last_observation = None
+    queue = status.get("queue") if isinstance(status.get("queue"), dict) else {}
+    queue_depth = queue.get("depth", status.get("queue_depth"))
+    queue_capacity = queue.get("capacity", status.get("queue_capacity"))
+    alert_state = (
+        "NO_ALERTS_OBSERVED" if processed is not None and processed > 0 and alerts == 0
+        else "ALERTS_OBSERVED" if alerts is not None and alerts > 0
+        else "WAITING_FOR_RECORDS" if alerts is not None
+        else "UNAVAILABLE"
+    )
+    dispatch_metrics = live_detection_dispatcher.status().get("engines", {}).get(key, {})
+    enabled_detectors = status.get("enabled_detectors")
+    if not isinstance(enabled_detectors, list):
+        configured_detectors = status.get("configured_detectors")
+        enabled_detectors = (
+            [detector for detector, value in configured_detectors.items() if value is True]
+            if isinstance(configured_detectors, dict) else []
+        )
+    dependencies = [
+        "Valid enabled administrator configuration",
+        "Feature 1 active LIVE_SENSOR capture",
+        "Feature 2 LIVE_CAPTURE packet metadata with the matching capture session ID",
+        "Available passive capture provider",
+        "At least one explicitly administrator-approved passive interface",
+        "Read-only capture access verified for the selected interface",
+    ]
+    dependency_errors: list[str] = []
+    if key in {"feature_3", "feature_8"}:
+        dependencies.append("Valid, explicitly configured protected network CIDRs for direction classification")
+        protected = status.get("protected_network_configuration")
+        if not isinstance(protected, dict):
+            protected = status.get("direction_classification")
+        protected_ready = (
+            protected.get("valid") is True and protected.get("configured") is True
+            if "valid" in protected and "configured" in protected
+            else protected.get("available") is True
+        ) if isinstance(protected, dict) else False
+        if not protected_ready:
+            dependency_errors.append("Protected network CIDR configuration is missing or invalid.")
+    if key == "feature_6":
+        dependencies.append("Scapy DNS and DNS question parser components")
+        parser = status.get("parser")
+        if not isinstance(parser, dict) or parser.get("available") is not True:
+            dependency_errors.append(
+                parser.get("reason") if isinstance(parser, dict) and parser.get("reason")
+                else "DNS parser availability is not verified."
+            )
+    if key == "feature_7":
+        dependencies.append("Passive TLS/QUIC metadata parser; encrypted payloads remain unavailable")
+        parser_names = []
+        if any(item in enabled_detectors for item in ("tls_metadata", "tls_fingerprint_analysis", "tls_metadata_anomaly")):
+            parser_names.append("tls_parser")
+        if "quic_metadata" in enabled_detectors:
+            parser_names.append("quic_parser")
+        for parser_name in parser_names:
+            parser = status.get(parser_name)
+            if isinstance(parser, dict) and parser.get("available") is not True:
+                dependency_errors.append(f"{parser_name} is unavailable.")
+    if dependency_errors and state not in {"UNCONFIGURED", "INVALID_CONFIGURATION", "DISABLED"}:
+        state = "DEGRADED"
+        service_errors.extend(item for item in dependency_errors if item not in service_errors)
+    configuration_eligible = bool(
+        configuration_saved and configuration_valid and enabled and not dependency_errors
+    )
+    capture_prerequisites = capture_prerequisites or {}
+    capture_errors = []
+    if capture_prerequisites.get("provider_available") is not True:
+        capture_errors.append(str(capture_prerequisites.get("provider_reason") or "Capture provider availability is not verified."))
+    if not capture_prerequisites.get("approved_interface_available"):
+        capture_errors.append("No explicitly approved passive capture interface is available.")
+    if capture_prerequisites.get("permission_status") != "CAPTURE_ACCESS_VERIFIED":
+        capture_errors.append("Read-only capture access has not been verified for an approved interface.")
+    if capture_errors and configuration_eligible and state not in {"UNCONFIGURED", "INVALID_CONFIGURATION", "DISABLED"}:
+        state = "DEGRADED"
+        service_errors.extend(item for item in capture_errors if item not in service_errors)
+    live_sensor_eligible = configuration_eligible and not capture_errors
+    if not configuration_saved:
+        eligibility_reason = "Save an administrator configuration before starting a live detector run."
+    elif not configuration_valid:
+        eligibility_reason = "The saved configuration is invalid and cannot start a live detector run."
+    elif not enabled:
+        eligibility_reason = "The saved configuration has no enabled detector."
+    elif dependency_errors:
+        eligibility_reason = " ".join(dependency_errors)
+    elif capture_errors:
+        eligibility_reason = " ".join(capture_errors)
+    else:
+        eligibility_reason = "Configuration, feature dependencies and passive capture prerequisites are ready; an administrator must explicitly start capture."
+    return {
+        "name": name, "state": state, "configuration_status": config_state,
+        "configuration_saved": configuration_saved,
+        "configuration_valid": configuration_valid,
+        "enabled": enabled if configuration_valid else None,
+        "enabled_detectors": enabled_detectors if configuration_valid else [],
+        "required_dependencies": dependencies,
+        "configuration_eligible_for_live_sensor": configuration_eligible,
+        "live_sensor_eligible": live_sensor_eligible,
+        "capture_prerequisites": {
+            "provider_available": capture_prerequisites.get("provider_available"),
+            "approved_interface_available": capture_prerequisites.get("approved_interface_available"),
+            "permission_status": capture_prerequisites.get("permission_status"),
+        },
+        "eligibility_reason": eligibility_reason,
+        "worker_status": worker_status, "worker_count": worker_count if live_active else 0,
+        "source": "LIVE_CAPTURE" if live_active else None,
+        "capture_session_id": source_capture_id,
+        "records_received": received, "records_processed": processed,
+        "queue_depth": queue_depth, "queue_capacity": queue_capacity,
+        "queue_scope": "SHARED_ENGINE_QUEUE_ACROSS_ACTIVE_SOURCES",
+        "queue_drops": drops, "processing_errors": errors,
+        "last_processed_observation_timestamp": last_observation,
+        "last_processed_live_record": last_observation if processed is not None and processed > 0 else None,
+        "alerts_generated": alerts, "alert_state": alert_state,
+        "dispatch": dispatch_metrics,
+        "reason": service_errors[0] if service_errors else None,
+    }
+
+
+@router.get("/live/operations/status")
+def live_operations_status(
+    _: User = Depends(require_live_capture_admin),
+    db: Session = Depends(get_db),
+):
+    """Admin-only readiness snapshot for existing live services; it starts no workers."""
+    try:
+        db.execute(text("SELECT 1"))
+        database = {"state": "AVAILABLE", "error": None}
+    except Exception as exc:
+        database = {"state": "UNAVAILABLE", "error": f"{type(exc).__name__}: {exc}"}
+
+    approvals = _load_live_interface_approvals(db)
+    capture = live_capture.overview(approvals["approved"])
+    interfaces = live_capture.interfaces(
+        approvals["approved"], approvals["deployment"], include_unapproved=False,
+    )
+    provider = capture.get("provider") or {}
+    capture_prerequisites = {
+        "provider_available": provider.get("available") is True,
+        "provider_reason": provider.get("reason"),
+        "approved_interface_available": bool(capture.get("approved_interfaces")),
+        "permission_status": provider.get("permission_status"),
+    }
+    capture_active = bool(capture.get("capture_active"))
+    capture_metrics = capture.get("metrics") or {}
+    feature1_state = (
+        "ACTIVE" if capture_active else "UNAVAILABLE" if not provider.get("available")
+        else "READY" if interfaces.get("approved_interfaces") else "STOPPED"
+    )
+    feature1_reason = None
+    if not provider.get("available"):
+        feature1_reason = provider.get("reason")
+    elif not interfaces.get("approved_interfaces"):
+        feature1_reason = "No explicitly approved passive interface is available in the active database."
+    elif provider.get("permission_status") != "CAPTURE_ACCESS_VERIFIED" and not capture_active:
+        feature1_state = "DEGRADED"
+        feature1_reason = "Capture permission has not been verified by a successful session; provider availability alone does not prove capture permission."
+
+    feature_records = capture.get("feature_records_count")
+    feature2_state = (
+        "STOPPED" if not capture_active else
+        "ACTIVE" if isinstance(feature_records, int) and feature_records > 0 else "WAITING_FOR_TRAFFIC"
+    )
+    components: dict[str, dict] = {
+        "feature_1": {
+            "name": "Feature 1 · Passive ingestion",
+            "state": feature1_state,
+            "source": "LIVE_CAPTURE",
+            "worker_count": sum(live_capture.active_worker_counts().values()),
+            "processed_packets": capture_metrics.get("packets_processed"),
+            "received_packets": capture_metrics.get("packets_received"),
+            "received_bytes": capture_metrics.get("bytes_received"),
+            "reason": feature1_reason,
+        },
+        "feature_2": {
+            "name": "Feature 2 · Streaming extraction",
+            "state": feature2_state,
+            "source": "LIVE_CAPTURE" if capture_active else None,
+            "worker_count": 0,
+            "records_processed": feature_records,
+            "capture_session_id": capture.get("capture_session_id"),
+            "reason": None if capture_active else "No active live capture session.",
+        },
+    }
+
+    detector_services = (
+        ("feature_3", "Feature 3 · DDoS", ddos_detection_engine.status()),
+        ("feature_4", "Feature 4 · Reconnaissance", recon_detection_engine.status()),
+        ("feature_5", "Feature 5 · Botnet C2", botnet_detection_engine.status()),
+        ("feature_6", "Feature 6 · DNS / DGA", dns_detection_engine.status()),
+        ("feature_7", "Feature 7 · Encrypted traffic", encrypted_traffic_engine.status()),
+        ("feature_8", "Feature 8 · Exfiltration", exfiltration_detection_engine.status()),
+        ("feature_9", "Feature 9 · AI/ML", hybrid_ai_ml_engine.status()),
+    )
+    for key, name, service_status in detector_services:
+        if key in {"feature_3", "feature_4", "feature_5", "feature_6", "feature_7", "feature_8"}:
+            components[key] = _live_detector_component(
+                key, name, service_status, capture.get("capture_session_id"),
+                capture_active=capture_active, capture_prerequisites=capture_prerequisites,
+            )
+            continue
+        active, observed, workers = _live_source_details(service_status)
+        state = _live_module_state(service_status, active_source=active, observed_count=observed)
+        components[key] = {
+            "name": name,
+            "state": state,
+            "source": "LIVE_CAPTURE" if active else None,
+            "worker_count": workers if workers is not None else 0,
+            "records_processed": observed,
+            "configuration_state": service_status.get("configuration_state"),
+            "reason": next(iter(service_status.get("configuration_errors") or service_status.get("errors") or []), None),
+        }
+
+    intel_status = sih_threat_intelligence.status()
+    intel_live_integration = "HISTORICAL_CAPTURE_BATCH_ONLY"
+    if intel_status.get("state") == "NO_INTELLIGENCE_IMPORTED":
+        intel_readiness = "NO_INTELLIGENCE_IMPORTED"
+    elif intel_status.get("state") in {"INTELLIGENCE_UNAVAILABLE"}:
+        intel_readiness = "UNAVAILABLE"
+    else:
+        intel_readiness = "READY"
+    components["feature_10"] = {
+        "name": "Feature 10 · Threat intelligence",
+        "state": intel_readiness,
+        "source": "HISTORICAL_CAPTURE" if intel_status.get("correlation_count", 0) else None,
+        "worker_count": intel_status.get("active_correlation_job_count") or 0,
+        "records_processed": intel_status.get("correlation_count"),
+        "live_integration": intel_live_integration,
+        "reason": "Live IOC matching is not connected to the passive packet stream.",
+    }
+
+    policy, policy_version, policy_errors = IncidentService.get_policy(db)
+    incident_count = db.query(ManagedIncident).count() if database["state"] == "AVAILABLE" else None
+    correlation_run_count = db.query(IncidentCorrelationRun).count() if database["state"] == "AVAILABLE" else None
+    components["feature_11"] = {
+        "name": "Feature 11 · Incident management",
+        "state": "READY" if policy else "UNCONFIGURED" if not policy_version else "INVALID",
+        "source": "HISTORICAL_DETECTION_RECORDS" if policy else None,
+        "worker_count": 0,
+        "records_processed": incident_count,
+        "correlation_runs": correlation_run_count,
+        "automatic_live_correlation": "MANUAL_RUN_ONLY",
+        "reason": (policy_errors[0] if policy_errors else
+                   "Live automatic incident correlation is not enabled; configured policy runs remain administrator-triggered."),
+    }
+
+    try:
+        benchmark_configuration = db.get(PerformanceBenchmarkConfiguration, 1)
+        benchmark_runs = db.query(PerformanceBenchmarkRun).count()
+        feature12_state = "READY" if database["state"] == "AVAILABLE" else "UNAVAILABLE"
+        feature12_error = None
+    except Exception as exc:
+        benchmark_configuration = None
+        benchmark_runs = None
+        feature12_state = "UNAVAILABLE"
+        feature12_error = f"{type(exc).__name__}: {exc}"
+    components["feature_12"] = {
+        "name": "Feature 12 · Performance",
+        "state": feature12_state,
+        "source": "LIVE_CAPTURE" if capture_active else None,
+        "worker_count": 0,
+        "records_processed": capture_metrics.get("packets_processed") if capture_active else None,
+        "live_measurements": live_capture.performance_snapshot() if capture_active else None,
+        "benchmark_configuration_state": "CONFIGURED" if benchmark_configuration else "UNCONFIGURED",
+        "benchmark_run_count": benchmark_runs,
+        "reason": feature12_error or "Live values are read-only sensor counter snapshots; no continuous benchmark collector is running.",
+    }
+
+    safety_run = None
+    if database["state"] == "AVAILABLE":
+        safety_run = db.query(SafetyVerificationRun).order_by(
+            SafetyVerificationRun.created_at.desc(), SafetyVerificationRun.run_id.desc(),
+        ).first()
+    safety_state = "UNAVAILABLE" if database["state"] != "AVAILABLE" else "STOPPED" if safety_run is None else (
+        "READY" if safety_run.assessment == "SOFTWARE_CHECKS_PASSED" else "DEGRADED"
+    )
+    components["feature_13"] = {
+        "name": "Feature 13 · One-way safety",
+        "state": safety_state,
+        "source": "LATEST_READ_ONLY_ASSESSMENT" if safety_run else None,
+        "worker_count": 0,
+        "assessment": safety_run.assessment if safety_run else None,
+        "hardware_status": safety_run.hardware_status if safety_run else "NOT_VERIFIED",
+        "last_run_at": safety_run.created_at.isoformat() + "Z" if safety_run else None,
+        "reason": "Checks are explicit and read-only; hardware isolation is not verified by software." if safety_run else "No saved safety verification run is available.",
+    }
+
+    return {
+        "backend": "RESPONDING",
+        "database": database,
+        "capture": {
+            "state": capture.get("ui_state"),
+            "provider": provider,
+            "approved_interfaces": interfaces.get("approved_interfaces", []),
+            "approved_interface_count": len(interfaces.get("approved_interfaces", [])),
+            "capture_session_id": capture.get("capture_session_id"),
+            "source_provenance": "LIVE_CAPTURE",
+            "active": capture_active,
+            "metrics": capture_metrics,
+            "last_received_packet_timestamp": capture.get("last_received_packet_timestamp"),
+            "error": capture.get("error") or feature1_reason,
+        },
+        "components": components,
+        "live_detection_dispatch": live_detection_dispatcher.status(),
+        "active_worker_count": sum(live_capture.active_worker_counts().values()) + sum(
+            components[key].get("worker_count", 0)
+            for key in ("feature_3", "feature_4", "feature_5", "feature_6", "feature_7", "feature_8", "feature_9", "feature_10")
+            if isinstance(components[key].get("worker_count"), int)
+        ),
+        "automatic_startup": "DISABLED",
+        "operations_start_action": "EXISTING_ADMIN_LIVE_CAPTURE_ENDPOINT",
+        "physical_one_way_isolation": "NOT_VERIFIED_BY_SOFTWARE",
+    }
+
 @router.get("/live/interfaces")
 def live_interfaces(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     approvals = _load_live_interface_approvals(db)
@@ -134,6 +616,24 @@ def live_interfaces(user: User = Depends(get_current_user), db: Session = Depend
         "This normal Wi-Fi adapter is a local development observation point. The application cannot verify receive-only hardware or network-wide visibility."
     )
     return result
+
+
+@router.post("/live/preflight")
+def live_capture_preflight(
+    payload: LiveFeedRequest,
+    _: User = Depends(require_live_capture_admin),
+    db: Session = Depends(get_db),
+):
+    """Check one approved interface by opening and closing a non-promiscuous capture handle."""
+    approvals = _load_live_interface_approvals(db)
+    result = live_capture.check_interface_capture_access(
+        payload.interface, approvals["approved"], approvals["deployment"],
+    )
+    return {
+        "interface": payload.interface,
+        "provider": live_capture.capture_provider_status(live_capture.permission_status),
+        **result,
+    }
 
 
 @router.put("/live/interfaces/approval")
@@ -192,12 +692,20 @@ async def live_start(
 
     async def prepare_pipeline() -> None:
         pipeline["attempted"] = True
-        pipeline["ddos"] = await ddos_detection_engine.start_source("LIVE_SENSOR")
-        pipeline["recon"] = await recon_detection_engine.start_source("LIVE_SENSOR")
-        pipeline["botnet"] = await botnet_detection_engine.start_source("LIVE_SENSOR")
-        pipeline["dns"] = await dns_detection_engine.start_source("LIVE_SENSOR")
-        pipeline["encrypted"] = await encrypted_traffic_engine.start_source("LIVE_SENSOR")
-        pipeline["exfiltration"] = await exfiltration_detection_engine.start_source("LIVE_SENSOR")
+        capture_id = live_capture.capture_session_id
+        live_detection_dispatcher.begin_capture(capture_id)
+        pipeline["ddos"] = await ddos_detection_engine.start_source("LIVE_SENSOR", capture_id=capture_id)
+        pipeline["recon"] = await recon_detection_engine.start_source("LIVE_SENSOR", capture_id=capture_id)
+        pipeline["botnet"] = await botnet_detection_engine.start_source("LIVE_SENSOR", capture_id=capture_id)
+        pipeline["dns"] = await dns_detection_engine.start_source(
+            "LIVE_SENSOR", source_run_id=capture_id, capture_id=capture_id,
+        )
+        pipeline["encrypted"] = await encrypted_traffic_engine.start_source(
+            "LIVE_SENSOR", source_run_id=capture_id, capture_id=capture_id,
+        )
+        pipeline["exfiltration"] = await exfiltration_detection_engine.start_source(
+            "LIVE_SENSOR", source_run_id=capture_id, capture_id=capture_id,
+        )
         await traffic_engine.start_workers("live_sensor")
         pipeline["feature9"] = await hybrid_ai_ml_engine.start_source(
             "LIVE_SENSOR", source_run_id=str(live_capture.capture_session_id),
@@ -219,7 +727,16 @@ async def live_start(
         await dns_detection_engine.stop_source("LIVE_SENSOR")
         await encrypted_traffic_engine.stop_source("LIVE_SENSOR")
         await exfiltration_detection_engine.stop_source("LIVE_SENSOR", cancelled=True)
+        live_detection_dispatcher.end_capture(live_capture.capture_session_id)
     if pipeline["attempted"] and result.get("capture_active"):
+        result["live_detection"] = {
+            "feature_3": pipeline["ddos"],
+            "feature_4": pipeline["recon"],
+            "feature_5": pipeline["botnet"],
+            "feature_6": pipeline["dns"],
+            "feature_7": pipeline["encrypted"],
+            "feature_8": pipeline["exfiltration"],
+        }
         result["reconnaissance"] = {
             "started": pipeline["recon"].get("started", False),
             "reason": pipeline["recon"].get("reason"),
@@ -244,6 +761,7 @@ async def live_stop(_: User = Depends(require_live_capture_admin)):
     await dns_detection_engine.stop_source("LIVE_SENSOR")
     await encrypted_traffic_engine.stop_source("LIVE_SENSOR")
     await exfiltration_detection_engine.stop_source("LIVE_SENSOR")
+    live_detection_dispatcher.end_capture(live_capture.capture_session_id)
     return result
 
 
@@ -260,18 +778,32 @@ def live_capture_sessions(
 @router.get("/live/sessions/{capture_session_id}/features")
 def live_capture_features(
     capture_session_id: str,
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=100),
     _: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
     session = db.get(LiveCaptureSession, capture_session_id)
     if session is None:
         raise HTTPException(status_code=404, detail="Live capture session not found")
+    records = [normalize_feature_record_availability(item) for item in (session.feature_records or [])]
     return {
         "capture_session_id": session.capture_session_id,
+        "source_type": "LIVE_CAPTURE",
         "source_provenance": session.source_provenance,
+        "observation_classification": "LIVE_CAPTURE",
+        "capture_status": session.status,
+        "packets_received": session.packets_received,
+        "bytes_received": session.bytes_received,
+        "packets_processed": session.packets_processed,
         "feature_schema_version": ingestion.FEATURE_SCHEMA_VERSION,
-        "items": session.feature_records or [],
-        "total_items": len(session.feature_records or []),
+        "time_metric_semantics": "Flow rates use packet capture timestamps and the observed timestamp span; live processing throughput is reported separately. Missing timestamps remain unavailable.",
+        "items": records[(page - 1) * page_size:page * page_size],
+        "page": page,
+        "page_size": page_size,
+        "total_items": len(records),
+        "total_pages": (len(records) + page_size - 1) // page_size,
+        "retained_feature_count": len(records),
         "truncated": session.feature_records_truncated,
     }
 

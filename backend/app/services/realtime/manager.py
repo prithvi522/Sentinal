@@ -3,8 +3,8 @@ from __future__ import annotations
 import asyncio
 import ctypes
 import ctypes.util
+import errno
 import hashlib
-import os
 import platform
 import queue
 import re
@@ -21,6 +21,33 @@ from app.services.realtime.interface_approvals import deployment_interface_token
 from app.core.config import settings
 
 
+CAPTURE_ACCESS_STATES = {
+    "PROVIDER_UNAVAILABLE",
+    "INTERFACE_UNAPPROVED",
+    "INTERFACE_UNAVAILABLE",
+    "CAPTURE_ACCESS_VERIFIED",
+    "CAPTURE_ACCESS_DENIED",
+    "ACCESS_NOT_TESTED",
+}
+
+
+def _npcap_admin_only_setting() -> bool | None:
+    """Read Npcap's AdminOnly install setting without changing the registry."""
+    if platform.system() != "Windows":
+        return None
+    try:
+        import winreg
+
+        key_path = r"SYSTEM\CurrentControlSet\Services\npcap\Parameters"
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, key_path, 0, winreg.KEY_READ) as key:
+            value, value_type = winreg.QueryValueEx(key, "AdminOnly")
+        if value_type != winreg.REG_DWORD or value not in (0, 1):
+            return None
+        return bool(value)
+    except (OSError, ImportError):
+        return None
+
+
 class LiveCaptureManager:
     """Captures packets passively with Scapy AsyncSniffer and publishes aggregates only."""
 
@@ -31,7 +58,8 @@ class LiveCaptureManager:
         self.interface_name: str | None = None
         self.capture_session_id: str | None = None
         self.error: str | None = None
-        self.permission_status = "unverified"
+        self.permission_status = "ACCESS_NOT_TESTED"
+        self.permission_interface: str | None = None
         self.last_received_packet_timestamp: str | None = None
         self.started_at: float | None = None
         self.stopped_at_monotonic: float | None = None
@@ -60,6 +88,7 @@ class LiveCaptureManager:
         self._packet_sink: Any = None
         self._session_sink: Any = None
         self._last_emitted_packets: dict[tuple[str, str, int, int, str], dict[str, float]] = {}
+        self._observation_sequence = 0
         self._lifecycle_lock = asyncio.Lock()
         self._approved_interface_ids = deployment_interface_tokens()
         self._deployment_interface_ids = deployment_interface_tokens()
@@ -163,8 +192,9 @@ class LiveCaptureManager:
             }
 
     @staticmethod
-    def capture_provider_status(permission_status: str = "unverified") -> dict[str, Any]:
+    def capture_provider_status(permission_status: str = "ACCESS_NOT_TESTED") -> dict[str, Any]:
         operating_system = platform.system()
+        access_status = permission_status if permission_status in CAPTURE_ACCESS_STATES else "ACCESS_NOT_TESTED"
         try:
             import scapy
             from scapy.all import conf
@@ -195,34 +225,36 @@ class LiveCaptureManager:
                     provider = "Scapy/libpcap on Windows"
                 available = pcap_active
                 reason = None if available else "Npcap's wpcap.dll is not available to Scapy; live capture cannot start on Windows."
-                try:
-                    elevated = bool(ctypes.windll.shell32.IsUserAnAdmin())
-                except Exception:
-                    elevated = False
-                process_permission = "elevated" if elevated else "not_elevated"
+                admin_only = _npcap_admin_only_setting() if "npcap" in provider.lower() else None
             elif operating_system == "Linux":
                 provider = "libpcap via Scapy" if pcap_active else "Scapy AF_PACKET"
                 available = True
                 reason = None
-                process_permission = "root_or_raw_socket_capability" if os.geteuid() == 0 else "unverified"
                 if not pcap_active and not hasattr(__import__("socket"), "AF_PACKET"):
                     available = False
                     reason = "This Linux host does not expose AF_PACKET and Scapy has no libpcap provider."
+                admin_only = None
             else:
                 provider = "Scapy libpcap" if pcap_active else "unavailable"
                 available = pcap_active
-                process_permission = "unverified"
                 reason = None if available else f"No supported Scapy packet capture provider was detected on {operating_system or 'this host'}."
+                admin_only = None
 
-            if permission_status in {"granted", "denied"}:
-                process_permission = permission_status
             return {
                 "operating_system": operating_system,
                 "provider": provider,
                 "provider_version": provider_version,
                 "scapy_version": scapy_version,
                 "available": available,
-                "permission_status": process_permission,
+                "permission_status": access_status,
+                "permission_check": "Per-interface access requires an explicit approved-interface open-and-close preflight.",
+                "npcap_admin_only": admin_only,
+                "host_security_note": (
+                    "Npcap AdminOnly=0 permits non-administrative processes to access Npcap capture and injection APIs; SentinelAI's passive ingest path only opens receive sockets and contains no packet-send path."
+                    if admin_only is False else
+                    "Npcap AdminOnly=1 restricts Npcap device access to administrators and SYSTEM."
+                    if admin_only is True else None
+                ),
                 "reason": reason,
             }
         except Exception as exc:
@@ -232,9 +264,94 @@ class LiveCaptureManager:
                 "provider_version": None,
                 "scapy_version": None,
                 "available": False,
-                "permission_status": permission_status,
+                "permission_status": "PROVIDER_UNAVAILABLE" if access_status == "PROVIDER_UNAVAILABLE" else "ACCESS_NOT_TESTED",
+                "npcap_admin_only": None,
+                "host_security_note": None,
                 "reason": f"Capture provider check failed: {type(exc).__name__}: {exc}",
             }
+
+    def check_interface_capture_access(
+        self,
+        interface: str,
+        approved_interface_ids: set[str],
+        deployment_interface_ids: set[str] | None = None,
+    ) -> dict[str, Any]:
+        """Open and close one approved passive capture socket without reading or sending packets."""
+        provider = self.capture_provider_status()
+        if not provider.get("available"):
+            result = {"status": "PROVIDER_UNAVAILABLE", "reason": provider.get("reason") or "No supported packet capture provider is available."}
+            self.permission_status = result["status"]
+            self.permission_interface = interface
+            return result
+
+        interface_status = self.interfaces(
+            approved_interface_ids, deployment_interface_ids, include_unapproved=True,
+        )
+        selected = next((item for item in interface_status["detected_interfaces"] if item["identifier"] == interface), None)
+        if selected is None:
+            result = {"status": "INTERFACE_UNAVAILABLE", "reason": "The selected interface is not currently discoverable through Scapy/Npcap."}
+            self.permission_status = result["status"]
+            self.permission_interface = interface
+            return result
+        if not selected.get("approved"):
+            result = {"status": "INTERFACE_UNAPPROVED", "reason": "The selected interface has no database or deployment approval."}
+            self.permission_status = result["status"]
+            self.permission_interface = interface
+            return result
+        if selected.get("loopback") or selected.get("connected") is not True or not selected.get("eligible"):
+            result = {"status": "INTERFACE_UNAVAILABLE", "reason": "The selected interface is disconnected, loopback, or not eligible for passive capture."}
+            self.permission_status = result["status"]
+            self.permission_interface = interface
+            return result
+
+        if self.status in {"STARTING", "WAITING_FOR_TRAFFIC", "RECEIVING", "LIVE", "DEGRADED"}:
+            if interface == self.interface:
+                result = {"status": "CAPTURE_ACCESS_VERIFIED", "reason": "The current authorized capture session is already using this interface."}
+                self.permission_status = result["status"]
+                self.permission_interface = interface
+                return result
+            result = {"status": "ACCESS_NOT_TESTED", "reason": "Another live capture session owns the provider; no second interface was opened."}
+            self.permission_status = result["status"]
+            self.permission_interface = interface
+            return result
+
+        capture_socket = None
+        try:
+            from scapy.all import conf
+
+            # L2listen opens the provider handle but does not read packets. promisc=False
+            # avoids requesting promiscuous mode during this access-only check.
+            capture_socket = conf.L2listen(iface=interface, promisc=False)
+            capture_socket.close()
+            capture_socket = None
+            result = {
+                "status": "CAPTURE_ACCESS_VERIFIED",
+                "reason": "Npcap opened and closed a non-promiscuous listen handle; no packets were read or sent.",
+            }
+        except Exception as exc:
+            denied = (
+                getattr(exc, "winerror", None) == 5
+                or getattr(exc, "errno", None) in {errno.EACCES, errno.EPERM}
+                or any(token in str(exc).lower() for token in (
+                    "access is denied", "permission denied", "operation not permitted", "winerror 5",
+                ))
+            )
+            result = {
+                "status": "CAPTURE_ACCESS_DENIED" if denied else "ACCESS_NOT_TESTED",
+                "reason": f"Capture access preflight failed: {type(exc).__name__}: {exc}"[:512],
+            }
+        finally:
+            if capture_socket is not None:
+                try:
+                    capture_socket.close()
+                except Exception as exc:
+                    result = {
+                        "status": "ACCESS_NOT_TESTED",
+                        "reason": f"Capture handle opened but close failed: {type(exc).__name__}: {exc}"[:512],
+                    }
+        self.permission_status = result["status"]
+        self.permission_interface = interface
+        return result
 
     @staticmethod
     def interfaces(
@@ -288,6 +405,12 @@ class LiveCaptureManager:
                     "approved": approved,
                     "approval_source": "DEPLOYMENT" if deployment_match else "ADMIN" if database_match else None,
                     "eligible": bool(provider.get("available") and connected is True and not is_loopback),
+                    "capture_access_status": (
+                        "PROVIDER_UNAVAILABLE" if not provider.get("available") else
+                        "INTERFACE_UNAPPROVED" if not approved else
+                        "INTERFACE_UNAVAILABLE" if connected is not True or is_loopback else
+                        "ACCESS_NOT_TESTED"
+                    ),
                 })
         except Exception as exc:
             interface_error = f"Unable to enumerate local interfaces: {type(exc).__name__}: {exc}"
@@ -338,6 +461,7 @@ class LiveCaptureManager:
 
     def overview(self, approved_interface_ids: set[str] | None = None) -> dict[str, Any]:
         provider = self.capture_provider_status(self.permission_status)
+        provider["permission_interface"] = self.permission_interface
         interface_status = self.interfaces(
             approved_interface_ids if approved_interface_ids is not None else self._approved_interface_ids,
             self._deployment_interface_ids,
@@ -429,36 +553,55 @@ class LiveCaptureManager:
             approved = set(approved_interface_ids if approved_interface_ids is not None else self._approved_interface_ids)
             self._approved_interface_ids = approved
             provider = self.capture_provider_status()
-            self.permission_status = provider.get("permission_status", "unverified")
+            self.permission_status = provider.get("permission_status", "ACCESS_NOT_TESTED")
             self.error = None
             self.error_code = None
             interface_status = self.interfaces(approved, self._deployment_interface_ids, include_unapproved=True)
             if not provider.get("available"):
                 self.status, self.error_code = "UNAVAILABLE", "PROVIDER_UNAVAILABLE"
+                self.permission_status = "PROVIDER_UNAVAILABLE"
+                self.permission_interface = interface
                 self.error = provider.get("reason") or "No supported passive capture provider is available."
                 result = self.overview(approved)
                 result["session_started"] = False
                 return result
             selected = next((item for item in interface_status["detected_interfaces"] if item["identifier"] == interface), None)
             if selected is None:
-                self.status, self.error_code = "ERROR", "INTERFACE_NOT_FOUND"
+                self.status, self.error_code = "ERROR", "INTERFACE_UNAVAILABLE"
+                self.permission_status = "INTERFACE_UNAVAILABLE"
+                self.permission_interface = interface
                 self.error = "The requested interface is not currently visible to Scapy/Npcap."
                 result = self.overview(approved)
                 result["session_started"] = False
                 return result
             if not selected["approved"]:
                 self.status, self.error_code = "ERROR", "INTERFACE_UNAPPROVED"
+                self.permission_status = "INTERFACE_UNAPPROVED"
+                self.permission_interface = interface
                 self.error = "Administrator approval is required before this interface can be captured."
                 self.interface, self.interface_name = interface, selected["display_name"]
                 result = self.overview(approved)
                 result["session_started"] = False
                 return result
             if selected["loopback"] or selected["connected"] is not True:
-                self.status, self.error_code = "ERROR", "INTERFACE_NOT_ELIGIBLE"
+                self.status, self.error_code = "ERROR", "INTERFACE_UNAVAILABLE"
+                self.permission_status = "INTERFACE_UNAVAILABLE"
+                self.permission_interface = interface
                 self.error = "Capture requires a connected, non-loopback interface; current link state is unavailable or disconnected."
                 self.interface, self.interface_name = interface, selected["display_name"]
                 result = self.overview(approved)
                 result["session_started"] = False
+                return result
+
+            access = self.check_interface_capture_access(interface, approved, self._deployment_interface_ids)
+            if access["status"] != "CAPTURE_ACCESS_VERIFIED":
+                self.status = "ERROR"
+                self.error_code = access["status"]
+                self.error = access["reason"]
+                self.interface, self.interface_name = interface, selected["display_name"]
+                result = self.overview(approved)
+                result["session_started"] = False
+                result["preflight"] = access
                 return result
 
             try:
@@ -474,13 +617,15 @@ class LiveCaptureManager:
             self.error = None
             self.error_code = None
             self.capture_session_id = uuid.uuid4().hex
-            self.permission_status = "unverified"
+            self.permission_status = "CAPTURE_ACCESS_VERIFIED"
+            self.permission_interface = interface
             self.captured = self.processed = self.validated = self.dropped = self.bytes_captured = 0
             self.processing_errors = 0
             self.last_processing_error = None
             self.provider_dropped_packets = None
             self._feature_records.clear()
             self._feature_records_truncated = False
+            self._observation_sequence = 0
             self.flows.clear()
             self.recent_packets.clear()
             self.protocols.clear()
@@ -507,9 +652,11 @@ class LiveCaptureManager:
                     prepared = True
                 self._worker = threading.Thread(target=self._process_loop, name="sentinel-live-packet-processor", daemon=True)
                 self._worker.start()
-                self._sniffer = AsyncSniffer(iface=interface, prn=self._capture_callback, store=False)
+                self._sniffer = AsyncSniffer(
+                    iface=interface, prn=self._capture_callback, store=False, promisc=False,
+                )
                 self._sniffer.start()
-                self.permission_status = "granted"
+                self.permission_status = "CAPTURE_ACCESS_VERIFIED"
                 self.status = "WAITING_FOR_TRAFFIC"
                 self._publisher = asyncio.create_task(self._publish_loop())
                 await self._persist_session_snapshot()
@@ -534,7 +681,10 @@ class LiveCaptureManager:
                 ))
                 self.status = "ERROR"
                 self.error_code = "CAPTURE_PERMISSION_DENIED" if denied else "CAPTURE_START_FAILED"
-                self.permission_status = "denied" if denied else "unverified"
+                if denied:
+                    self.permission_status = "CAPTURE_ACCESS_DENIED"
+                elif self.permission_status != "CAPTURE_ACCESS_VERIFIED":
+                    self.permission_status = "ACCESS_NOT_TESTED"
                 self.error = f"Unable to start passive capture: {type(exc).__name__}: {exc}"[:512]
                 self.stopped_at_utc = datetime.now(timezone.utc)
                 self.stopped_at_monotonic = time.monotonic()
@@ -622,7 +772,10 @@ class LiveCaptureManager:
                     normalized["capture_id"] = self.capture_session_id
                     normalized["source_provenance"] = "LIVE_CAPTURE"
                     with self._lock:
+                        self._observation_sequence += 1
+                        observation_sequence = self._observation_sequence
                         self.validated += 1
+                    normalized["live_observation_id"] = f"{self.capture_session_id}:{observation_sequence}"
                     self._update_flow(normalized)
                     if self._packet_sink is not None:
                         try:

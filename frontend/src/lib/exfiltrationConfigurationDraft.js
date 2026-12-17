@@ -1,6 +1,8 @@
 function fromSaved(envelope) {
   return {
-    text: envelope?.configuration ? JSON.stringify(envelope.configuration, null, 2) : '',
+    text: typeof envelope?.configuration_text === 'string'
+      ? envelope.configuration_text
+      : envelope?.configuration ? JSON.stringify(envelope.configuration, null, 2) : '',
     dirty: false,
     stale: false,
     baseVersion: envelope?.configuration_version ?? null,

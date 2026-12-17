@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useReducer, useState } from 'react';
 import { Activity, AlertTriangle, Database, Globe2, RefreshCw, ShieldAlert } from 'lucide-react';
 import AppShell from '../components/AppShell';
+import DetectorThresholdGuide from '../components/DetectorThresholdGuide';
 import { useAuth } from '../context/AuthContext';
 import { api } from '../lib/api';
 import { createAlertsSocket } from '../lib/socket';
@@ -268,8 +269,9 @@ export default function DnsDetection() {
         {configurationAccess === 'forbidden' && <p className="text-xs text-rose-200">The backend denied administrator configuration access (HTTP 403). Your current session is not authorized; no role checks are bypassed.</p>}
         {configurationAccess === 'unauthenticated' && <p className="text-xs text-rose-200">Your session is not authenticated. Sign in again to view administrator settings.</p>}
         {draft.stale && <p className="text-xs text-amber-200">A newer saved configuration exists. Your unsaved text remains intact; reset to load the server version.</p>}
-        <p className="text-xs text-white/50">Configure only thresholds approved by your administrator. There are no operational thresholds by default. Required keys include enabled, dga_enabled, tunnelling_enabled, query_anomaly_enabled, observation_windows_seconds, minimum_dns_queries, ngram_sizes, deduplication_scope, metrics_publish_interval_packets, alert_cooldown_seconds, maximum_retained_observations, maximum_retained_alerts, and severity values. Include explicit threshold fields for every enabled detector.</p>
+        <p className="text-xs text-white/50">Configure only thresholds approved by your administrator. There are no operational thresholds by default. Required keys include enabled, dga_enabled, tunnelling_enabled, observation_windows_seconds, minimum_dns_queries, ngram_sizes, deduplication_scope, metrics_publish_interval_packets, alert_cooldown_seconds, maximum_retained_observations, maximum_retained_alerts, and severity values. The backend defaults the optional query_anomaly_enabled switch to false when omitted. Include explicit threshold fields for every enabled detector.</p>
         <form onSubmit={saveConfiguration} className="space-y-3">
+          <DetectorThresholdGuide feature="dns" />
           <textarea value={draft.text} onChange={(event) => dispatchDraft({ type: 'edit', value: event.target.value })} rows={17} spellCheck="false" aria-label="DNS administrator configuration JSON" className="w-full rounded-lg border border-white/15 bg-[#050a12] p-3 font-mono text-xs text-cyan outline-none focus:border-cyan/50" placeholder="Enter the complete configuration JSON. Thresholds are intentionally not prefilled." />
           {formErrors.length > 0 && <div role="alert" className="space-y-1 rounded border border-rose-400/30 bg-rose-500/10 p-3">{formErrors.map((error, index) => <p key={`${error.path}-${index}`} className="text-xs text-rose-100"><span className="font-mono">{error.path}:</span> {error.message}</p>)}</div>}
           <div className="flex gap-2"><button type="submit" disabled={saving || configurationAccess !== 'admin'} className="rounded bg-cyan px-4 py-2 text-xs font-semibold text-black disabled:opacity-40">{saving ? 'Saving…' : 'Save configuration'}</button><button type="button" onClick={resetDraft} disabled={!configuration?.configuration} className="rounded border border-white/15 px-4 py-2 text-xs text-white/70 disabled:opacity-40">Reset draft</button></div>

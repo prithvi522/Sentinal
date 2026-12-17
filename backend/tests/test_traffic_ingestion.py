@@ -100,6 +100,10 @@ def test_pcap_upload_extracts_ipv4_ipv6_one_way_metadata_and_paginates(capture_c
 
     features = client.get(f"/api/v1/unidirectional/captures/{capture_id}/features?page=1&page_size=2")
     assert features.status_code == 200
+    assert features.json()["source_type"] == "OFFLINE_REPLAY"
+    assert features.json()["source_provenance"] == "OFFLINE_REPLAY"
+    assert features.json()["observation_classification"] == "HISTORICAL"
+    assert features.json()["source_origin_status"] == "NOT_RECORDED"
     assert features.json()["feature_schema_version"] == "1.0"
     assert features.json()["total_flow_count"] == 5
     assert features.json()["retained_feature_count"] == 5
@@ -108,6 +112,8 @@ def test_pcap_upload_extracts_ipv4_ipv6_one_way_metadata_and_paginates(capture_c
     assert features.json()["total_pages"] == 3
     record = features.json()["items"][0]
     assert record["source_capture"] == capture_id
+    assert record["source_type"] == "OFFLINE_REPLAY"
+    assert record["observation_classification"] == "HISTORICAL"
     assert record["feature_groups"]["traffic_volume"]["cumulative"]["packet_count"] >= 1
     assert record["feature_groups"]["encrypted_transport"]["payload_decryption"] == "DISABLED"
 
@@ -142,7 +148,7 @@ def test_pcapng_upload_is_parsed(capture_client, tmp_path):
 
 
 def test_dns_question_is_extracted_as_metadata_only_feature(capture_client, tmp_path):
-    client, _, _ = capture_client
+    client, session_factory, _ = capture_client
     pcap_path = tmp_path / "dns-feature.pcap"
     packet = IP(src="192.0.2.25", dst="198.51.100.53") / UDP(sport=53000, dport=53) / DNS(
         rd=1, qd=DNSQR(qname="telemetry.example.net", qtype="A"),
@@ -168,6 +174,20 @@ def test_dns_question_is_extracted_as_metadata_only_feature(capture_client, tmp_
     assert retained["dns_packet_metadata"]["message_type"] == "QUERY"
     assert retained["dns_packet_metadata"]["questions"][0]["name"] == "telemetry.example.net."
     assert retained["dns_packet_metadata"]["questions"][0]["qclass"] == 1
+
+    # Rebuild a Feature 2 record from retained Feature 1 packet metadata.
+    with session_factory() as db:
+        capture = db.get(TrafficCapture, capture_id)
+        capture.flow_summaries = [
+            {key: value for key, value in item.items() if key != "feature_record"}
+            for item in capture.flow_summaries
+        ]
+        capture.directional_statistics = None
+        db.commit()
+    rebuilt = client.get(f"/api/v1/unidirectional/captures/{capture_id}/features")
+    assert rebuilt.status_code == 200
+    assert rebuilt.json()["items"][0]["feature_groups"]["dns"]["available"] is True
+    assert rebuilt.json()["items"][0]["feature_groups"]["dns"]["name_samples"][0]["name"] == "telemetry.example.net"
     assert retained["transport_protocol"] == "UDP"
 
 

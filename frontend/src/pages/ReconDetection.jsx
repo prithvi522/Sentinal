@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useReducer, useState } from 'react';
 import { Activity, AlertTriangle, Database, RefreshCw, Radar, ShieldAlert } from 'lucide-react';
 import AppShell from '../components/AppShell';
+import DetectorThresholdGuide from '../components/DetectorThresholdGuide';
 import { useAuth } from '../context/AuthContext';
 import { api } from '../lib/api';
 import { createAlertsSocket } from '../lib/socket';
@@ -264,6 +265,7 @@ export default function ReconDetection() {
         {configurationAccess === 'forbidden' && <p role="alert" className="text-xs text-amber-200">HTTP 403: the current account cannot view or change administrator-only reconnaissance thresholds.</p>}
         {configurationAccess === 'analyst' && <p className="text-xs text-white/50">Analysts can view authorized detection status and history. Only administrators can view or update thresholds.</p>}
         {isAdmin && configurationAccess === 'admin' && <form noValidate onSubmit={saveConfiguration} className="space-y-3">
+          <DetectorThresholdGuide feature="recon" />
           <p className="text-xs text-white/50">Configuration state: <strong className="text-cyan">{configuration?.state || 'UNCONFIGURED'}</strong> · version {configuration?.configuration_version ?? 'Unavailable'}. Use backend field names for windows and cooldown; detector configurations are sent as top-level fields. No operational defaults are supplied.</p>
           {configuration?.errors?.map((error) => <p key={error} className="text-xs text-amber-200">{error}</p>)}
           {configurationLoadError.length > 0 && <div role="alert" className="space-y-1 rounded border border-amber-200/20 bg-amber-100/5 p-3 text-xs text-amber-100">

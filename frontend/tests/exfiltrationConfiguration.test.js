@@ -2,9 +2,11 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
+  buildExfiltrationConfigurationRequestBody,
   buildExfiltrationConfigurationPayload,
   EXFILTRATION_CONFIGURATION_FIELDS,
   ExfiltrationConfigurationError,
+  parseExfiltrationConfigurationResponse,
 } from '../src/lib/exfiltrationConfiguration.js';
 import {
   exfiltrationConfigurationDraftReducer,
@@ -60,6 +62,43 @@ test('Feature 8 payload rejects missing, unknown, and mistyped values without de
   const invalidWindow = { ...validConfiguration, observation_windows_seconds: ['30'] };
   assert.throws(() => buildExfiltrationConfigurationPayload(JSON.stringify(invalidWindow)),
     (error) => error instanceof ExfiltrationConfigurationError && error.field === 'observation_windows_seconds.0');
+});
+
+test('Feature 8 editor rejects schema-invalid windows and threshold ranges locally', () => {
+  for (const invalid of [
+    { observation_windows_seconds: [30, 30] },
+    { observation_windows_seconds: [86_401] },
+    { minimum_outbound_bytes_per_second: 0 },
+    { outbound_to_inbound_ratio_threshold: 0.5 },
+    { destination_concentration_threshold: 0 },
+    { baseline_deviation_multiplier: 0 },
+    { maximum_retained_runs: 0 },
+  ]) {
+    const candidate = { ...validConfiguration, ...invalid };
+    assert.throws(() => buildExfiltrationConfigurationPayload(JSON.stringify(candidate)), ExfiltrationConfigurationError);
+  }
+});
+
+test('Feature 8 preserves exact signed-64-bit byte thresholds through request and saved-config refresh', () => {
+  const text = JSON.stringify(validConfiguration)
+    .replace('"minimum_outbound_bytes":100000', '"minimum_outbound_bytes":9223372036854775807')
+    .replace('"burst_minimum_outbound_bytes":200000', '"burst_minimum_outbound_bytes":9223372036854775807');
+  assert.doesNotThrow(() => buildExfiltrationConfigurationPayload(text));
+  assert.equal(buildExfiltrationConfigurationRequestBody(text), text);
+
+  const responseText = `{"configuration_version":9,"configuration":${text}}`;
+  const refreshed = parseExfiltrationConfigurationResponse(responseText);
+  assert.match(refreshed.configurationText, /"minimum_outbound_bytes":9223372036854775807/);
+  assert.match(refreshed.configurationText, /"burst_minimum_outbound_bytes":9223372036854775807/);
+});
+
+test('Feature 8 rejects out-of-range, decimal, or negative exact byte tokens', () => {
+  for (const invalid of ['9223372036854775808', '1.0', '-1']) {
+    const text = JSON.stringify(validConfiguration)
+      .replace('"minimum_outbound_bytes":100000', `"minimum_outbound_bytes":${invalid}`);
+    assert.throws(() => buildExfiltrationConfigurationPayload(text),
+      (error) => error instanceof ExfiltrationConfigurationError && error.field === 'minimum_outbound_bytes');
+  }
 });
 
 test('polling and failed saves preserve the administrator draft', () => {

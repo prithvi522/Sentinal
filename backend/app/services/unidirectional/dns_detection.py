@@ -239,7 +239,8 @@ class DnsDetectionEngine:
             self._worker_task = asyncio.create_task(self._worker(), name="sih26145-dns-detection-worker")
         return {"started": True, "source_type": source_type, "source_run_id": run_id, "capture_id": capture_id, "configuration_version": version}
 
-    def _enqueue(self, packet: dict[str, Any], source_type: str, capture_id: str | None = None) -> bool:
+    def _enqueue(self, packet: dict[str, Any], source_type: str, capture_id: str | None = None,
+                 feature_record: dict[str, Any] | None = None) -> bool:
         run = self._runs.get(source_type)
         if run is None or self._worker_task is None or self._loop is None or self._wake_event is None:
             return False
@@ -248,7 +249,10 @@ class DnsDetectionEngine:
             return False
         run["metrics"]["packets_received"] += 1
         try:
-            self.queue.put_nowait({"packet": dict(packet), "source_type": source_type, "capture_id": capture_id or packet.get("capture_id"), "enqueued": time.perf_counter()})
+            self.queue.put_nowait({"packet": dict(packet),
+                                   "feature_record": dict(feature_record) if isinstance(feature_record, dict) else None,
+                                   "source_type": source_type, "capture_id": capture_id or packet.get("capture_id"),
+                                   "enqueued": time.perf_counter()})
             run["metrics"]["queue_depth_peak"] = max(run["metrics"]["queue_depth_peak"], self.queue.qsize())
             self._loop.call_soon_threadsafe(self._wake_event.set)
             return True
@@ -259,8 +263,10 @@ class DnsDetectionEngine:
     async def submit_packet(self, packet: dict[str, Any], source_type: str, *, capture_id: str | None = None) -> bool:
         return self._enqueue(packet, str(source_type).upper(), capture_id)
 
-    def submit_packet_threadsafe(self, packet: dict[str, Any], source_type: str = "LIVE_SENSOR", *, capture_id: str | None = None) -> bool:
-        return self._enqueue(packet, str(source_type).upper(), capture_id)
+    def submit_packet_threadsafe(self, packet: dict[str, Any], source_type: str = "LIVE_SENSOR", *,
+                                 capture_id: str | None = None,
+                                 feature_record: dict[str, Any] | None = None) -> bool:
+        return self._enqueue(packet, str(source_type).upper(), capture_id, feature_record)
 
     async def _worker(self) -> None:
         assert self._wake_event is not None
@@ -1049,6 +1055,7 @@ class DnsDetectionEngine:
             "configuration_state": state,
             "service_reason": parser_reason,
             "configuration_valid": config is not None, "configuration_version": version,
+            "configuration_enabled": config.enabled if config is not None else None,
             "configuration_errors": errors, "configured_detectors": {
                 "dga": bool(config and config.dga_enabled), "dns_tunnelling": bool(config and config.tunnelling_enabled),
                 "dns_query_anomaly": bool(config and config.query_anomaly_enabled),

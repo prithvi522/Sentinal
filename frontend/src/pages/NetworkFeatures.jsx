@@ -17,7 +17,7 @@ const bytes = (value) => {
   return `${scaled.toFixed(scaled >= 10 ? 1 : 2)} ${unit}`;
 };
 const timestamp = (value) => value ? new Date(value).toLocaleString() : '-';
-const ACTIVE = new Set(['QUEUED', 'PROCESSING']);
+const ACTIVE = new Set(['QUEUED', 'PROCESSING', 'STARTING', 'WAITING_FOR_TRAFFIC', 'RECEIVING', 'LIVE', 'DEGRADED']);
 
 function Metric({ label, value, note }) {
   return <div className="rounded-lg border border-white/10 bg-black/20 p-3">
@@ -30,6 +30,8 @@ function Metric({ label, value, note }) {
 export default function NetworkFeatures() {
   const { user } = useAuth();
   const [captures, setCaptures] = useState([]);
+  const [liveSessions, setLiveSessions] = useState([]);
+  const [sourceType, setSourceType] = useState('OFFLINE_REPLAY');
   const [latestCapture, setLatestCapture] = useState(null);
   const [captureId, setCaptureId] = useState('');
   const [data, setData] = useState(null);
@@ -109,24 +111,29 @@ export default function NetworkFeatures() {
   }
 
   const loadCaptures = useCallback(async () => {
-    try {
-      const { data: response } = await api.get('/unidirectional/captures?limit=100');
-      const items = response.items || [];
-      const completed = items.filter((item) => item.status === 'COMPLETED');
-      setLatestCapture(items[0] || null);
-      setCaptures(completed);
-      setPage(1);
-      setCaptureId((current) => {
-        if (completed.some((item) => item.capture_id === current)) return current;
-        return completed[0]?.capture_id || '';
-      });
-      setError('');
-    } catch (requestError) {
-      setError(requestError?.response?.data?.detail || 'Capture history is unavailable.');
-    } finally {
-      setLoading(false);
-    }
-  }, []);
+    const [captureResult, liveResult] = await Promise.allSettled([
+      api.get('/unidirectional/captures?limit=100'),
+      api.get('/unidirectional/live/sessions?limit=100'),
+    ]);
+    const completed = captureResult.status === 'fulfilled'
+      ? (captureResult.value.data.items || []).filter((item) => item.status === 'COMPLETED')
+      : [];
+    const sessions = liveResult.status === 'fulfilled' ? (liveResult.value.data.items || []) : [];
+    setLatestCapture(captureResult.status === 'fulfilled' ? (captureResult.value.data.items || [])[0] || null : null);
+    setCaptures(completed);
+    setLiveSessions(sessions);
+    setPage(1);
+    setCaptureId((current) => {
+      const available = sourceType === 'LIVE_CAPTURE' ? sessions.map((item) => item.capture_session_id) : completed.map((item) => item.capture_id);
+      if (available.includes(current)) return current;
+      return available[0] || '';
+    });
+    const errors = [];
+    if (captureResult.status === 'rejected') errors.push('Offline capture history is unavailable.');
+    if (liveResult.status === 'rejected') errors.push('Live capture session history is unavailable.');
+    setError(errors.join(' '));
+    setLoading(false);
+  }, [sourceType]);
 
   useEffect(() => { void loadCaptures(); }, [loadCaptures]);
 
@@ -137,9 +144,10 @@ export default function NetworkFeatures() {
     setData(null);
     const refresh = async () => {
       try {
-        const { data: response } = await api.get(`/unidirectional/captures/${captureId}/features`, {
-          params: { page, page_size: 20 },
-        });
+        const endpoint = sourceType === 'LIVE_CAPTURE'
+          ? `/unidirectional/live/sessions/${captureId}/features`
+          : `/unidirectional/captures/${captureId}/features`;
+        const { data: response } = await api.get(endpoint, { params: { page, page_size: 20 } });
         if (disposed) return;
         setData(response);
         setError('');
@@ -151,9 +159,11 @@ export default function NetworkFeatures() {
     };
     void refresh();
     return () => { disposed = true; window.clearTimeout(timer); };
-  }, [captureId, page, refreshKey]);
+  }, [captureId, page, refreshKey, sourceType]);
 
-  const selected = captures.find((item) => item.capture_id === captureId);
+  const selected = sourceType === 'LIVE_CAPTURE'
+    ? liveSessions.find((item) => item.capture_session_id === captureId)
+    : captures.find((item) => item.capture_id === captureId);
   const records = data?.items || [];
   return <AppShell>
     <main className="space-y-5">
@@ -207,20 +217,41 @@ export default function NetworkFeatures() {
       </section>
 
       <section className="glass-card flex flex-col gap-3 border border-white/10 p-4 sm:flex-row sm:items-end sm:justify-between">
+        <label className="min-w-0 text-xs text-white/55">Source
+          <select value={sourceType} onChange={(event) => {
+            const next = event.target.value;
+            setSourceType(next);
+            setCaptureId(next === 'LIVE_CAPTURE' ? (liveSessions[0]?.capture_session_id || '') : (captures[0]?.capture_id || ''));
+            setPage(1);
+          }} className="mt-1 block w-full rounded border border-white/20 bg-[#08101d] px-3 py-2 text-sm text-white">
+            <option value="OFFLINE_REPLAY">Completed PCAP / PCAPNG · offline replay</option>
+            <option value="LIVE_CAPTURE">Live capture sessions</option>
+          </select>
+        </label>
         <label className="min-w-0 flex-1 text-xs text-white/55">Capture
           <select value={captureId} onChange={(event) => { setCaptureId(event.target.value); setPage(1); }} className="mt-1 block w-full rounded border border-white/20 bg-[#08101d] px-3 py-2 text-sm text-white">
-            <option value="">Select a retained capture</option>
-            {captures.map((item) => <option key={item.capture_id} value={item.capture_id}>{item.file_name} | {number(item.packet_count, 0)} packets | {number(item.flow_count, 0)} flows</option>)}
+            <option value="">{sourceType === 'LIVE_CAPTURE' ? 'Select a saved live session' : 'Select a completed PCAP capture'}</option>
+            {sourceType === 'LIVE_CAPTURE'
+              ? liveSessions.map((item) => <option key={item.capture_session_id} value={item.capture_session_id}>{item.interface_name} | {item.status} | {number(item.packets_received, 0)} packets</option>)
+              : captures.map((item) => <option key={item.capture_id} value={item.capture_id}>{item.file_name} | {number(item.packet_count, 0)} packets | {number(item.flow_count, 0)} flows</option>)}
           </select>
         </label>
         <button type="button" onClick={() => { void loadCaptures(); setRefreshKey((value) => value + 1); }} className="inline-flex items-center justify-center gap-2 rounded border border-cyan/30 px-3 py-2 text-sm text-cyan hover:bg-cyan/10"><RefreshCw size={15} /> Refresh captures</button>
       </section>
 
       {captureId && <section className="glass-card flex flex-wrap items-center justify-between gap-3 border border-white/10 p-4 text-xs text-white/55">
-        <span>{selected?.file_name || captureId} | status <strong className="text-cyan">{data?.capture_status || selected?.status || 'loading'}</strong></span>
-        <span>Schema {data?.feature_schema_version || '-'} | {number(data?.window_seconds, 1)} second window | max {number(data?.window_packet_limit, 0)} window packets | publish every {number(data?.publish_interval_packets, 0)} packets</span>
-        <span>{number(data?.retained_feature_count, 0)} feature records retained of {number(data?.total_flow_count, 0)} flows | state cap {number(data?.feature_state_limit, 0)}</span>
+        <span>{sourceType === 'LIVE_CAPTURE' ? (selected?.interface_name || 'Live interface') : (selected?.file_name || captureId)} | status <strong className="text-cyan">{data?.capture_status || selected?.status || 'loading'}</strong></span>
+        <span>Source <strong className="text-cyan">{data?.source_provenance || sourceType}</strong> | class {data?.observation_classification || (sourceType === 'LIVE_CAPTURE' ? 'LIVE_CAPTURE' : 'HISTORICAL')} | ID {captureId}</span>
+        {sourceType === 'OFFLINE_REPLAY' && <span>Schema {data?.feature_schema_version || '-'} | {number(data?.window_seconds, 1)} second window | max {number(data?.window_packet_limit, 0)} window packets | publish every {number(data?.publish_interval_packets, 0)} packets</span>}
+        {sourceType === 'LIVE_CAPTURE' && <span>Received {number(data?.packets_received ?? selected?.packets_received, 0)} packets / {bytes(data?.bytes_received ?? selected?.bytes_received)} | processed {number(data?.packets_processed ?? selected?.packets_processed, 0)}</span>}
+        <span>{number(data?.retained_feature_count ?? data?.total_items, 0)} Feature 2 records retained{sourceType === 'OFFLINE_REPLAY' ? ` of ${number(data?.total_flow_count, 0)} flows | state cap ${number(data?.feature_state_limit, 0)}` : ''}</span>
+        {sourceType === 'OFFLINE_REPLAY' && <span>Source origin: {data?.source_origin_status || 'NOT_RECORDED'}; stored metadata identifies completed PCAP input, not the original acquisition method.</span>}
         {data?.records_truncated && <span className="rounded border border-warning/25 bg-warning/5 px-2 py-1 text-warning">Feature record retention/state cap reached; omitted flows are not represented.</span>}
+        {data?.truncated && <span className="rounded border border-warning/25 bg-warning/5 px-2 py-1 text-warning">Live Feature 2 record retention cap reached; omitted flows are not represented.</span>}
+      </section>}
+
+      {sourceType === 'LIVE_CAPTURE' && data?.source_type === 'LIVE_CAPTURE' && <section className="glass-card border border-cyan/15 p-3 text-xs text-white/55">
+        <p>LIVE_CAPTURE provenance is assigned by the passive capture pipeline. Packet rates below use packet capture timestamps; the sensor’s processing throughput is a separate measurement.</p>
       </section>}
 
       {data?.capture_statistics && <section className="glass-card space-y-3 border border-white/10 p-4">
@@ -252,13 +283,21 @@ export default function NetworkFeatures() {
             const currentWindow = data.directional_statistics.window?.[direction] || {};
             return <Metric key={direction} label={direction} value={`${number(cumulative.packets, 0)} packets | ${bytes(cumulative.bytes)}`} note={`Current window: ${number(currentWindow.packets, 0)} packets | ${bytes(currentWindow.bytes)}`} />;
           })}
-        </div> : <p className="text-xs text-white/50">{ACTIVE.has(data?.capture_status || selected?.status) ? 'Directional totals are being collected.' : 'No directional totals were recorded for this capture.'}</p>}
+        </div> : <p className="text-xs text-white/50">{sourceType === 'LIVE_CAPTURE'
+          ? 'Capture-wide directional totals are not persisted for live sessions; each retained flow below includes its observed direction and byte buckets.'
+          : (ACTIVE.has(data?.capture_status || selected?.status) ? 'Directional totals are being collected.' : 'No directional totals were recorded for this capture.')}</p>}
       </section>}
 
       {!captureId && !loading && <section className="glass-card space-y-2 rounded-xl border border-dashed border-white/15 p-10 text-center text-sm text-white/55">
+        {sourceType === 'LIVE_CAPTURE' ? <>
+          <p>No saved live capture sessions are available for Feature 2.</p>
+          <p>Start an approved passive session from the existing live sensor controls. Offline PCAP replay is never labeled as live.</p>
+          <Link to="/unidirectional-defense" className="inline-flex rounded border border-cyan/30 px-3 py-2 text-cyan hover:bg-cyan/10">Open live sensor controls</Link>
+        </> : <>
         <p>No successfully completed captures are available for Feature 2.</p>
         {latestCapture && <p>Latest retained capture: {latestCapture.file_name} — {latestCapture.status} ({number(latestCapture.packet_count, 0)} packets). Cancelled, failed, and in-progress captures cannot be selected.</p>}
         <Link to="/unidirectional-defense/traffic-ingestion" className="inline-flex rounded border border-cyan/30 px-3 py-2 text-cyan hover:bg-cyan/10">Upload and complete a capture</Link>
+        </>}
       </section>}
 
       {records.length > 0 && <>
@@ -277,23 +316,28 @@ export default function NetworkFeatures() {
             const direction = groups.directional_volume || {};
             const sizes = groups.packet_size || {};
             const flow = record.flow || {};
+            const durationAvailable = cumulative.duration_available
+              ?? (Number(cumulative.packet_count) >= 2 && cumulative.duration_seconds !== null && cumulative.duration_seconds !== undefined);
+            const directionByteCounts = direction.byte_counts || {};
+            const directionByteSummary = ['INBOUND', 'OUTBOUND', 'INTERNAL', 'EXTERNAL', 'UNKNOWN']
+              .map((name) => `${name} ${bytes(directionByteCounts[name])}`).join(' | ');
             return <article key={record.feature_id} className="glass-card border border-cyan/15 p-4">
               <div className="flex flex-col justify-between gap-2 sm:flex-row sm:items-start">
-                <div className="min-w-0"><h3 className="break-all font-semibold text-cyan">{flow.protocol} {flow.source_ip}:{flow.source_port || '-'} -&gt; {flow.destination_ip}:{flow.destination_port || '-'}</h3><p className="mt-1 break-all font-mono text-[10px] text-white/35">Flow {record.flow_id}</p><p className="mt-1 text-[11px] text-white/45">Observed {timestamp(record.first_observation)} to {timestamp(record.last_observation)} | snapshot {timestamp(record.timestamp)}</p></div>
+                <div className="min-w-0"><h3 className="break-all font-semibold text-cyan">{flow.protocol} {flow.source_ip}:{flow.source_port || '-'} -&gt; {flow.destination_ip}:{flow.destination_port || '-'}</h3><p className="mt-1 break-all font-mono text-[10px] text-white/35">Flow {record.flow_id}</p><p className="mt-1 text-[11px] text-white/45">Observed {timestamp(record.first_observation)} to {timestamp(record.last_observation)} | snapshot {timestamp(record.timestamp)}</p><p className="mt-1 text-[10px] text-white/35">Source {record.source_provenance || data?.source_provenance || sourceType} · {record.observation_classification || data?.observation_classification || 'HISTORICAL'} · Direction classification {record.direction_classification_status || data?.directional_statistics?.classification_status || 'UNAVAILABLE'}</p></div>
                 <span className="inline-flex shrink-0 items-center gap-1 rounded border border-white/10 px-2 py-1 text-[10px] text-white/55"><Waypoints size={12} /> {flow.direction || 'Direction unknown'}</span>
               </div>
               <div className="mt-4 grid grid-cols-2 gap-2 md:grid-cols-4 xl:grid-cols-6">
                 <Metric label="Packets / bytes" value={`${number(cumulative.packet_count, 0)} / ${bytes(cumulative.byte_count)}`} />
-                <Metric label="Flow duration" value={`${number(cumulative.duration_seconds, 4)}s`} note="Observed timestamp span" />
-                <Metric label="Cumulative rate" value={cumulative.rate_available ? `${number(cumulative.packets_per_second)} pps` : 'Unavailable'} note={cumulative.rate_available ? `${number(cumulative.bytes_per_second)} B/s` : cumulative.rate_unavailable_reason} />
-                <Metric label="Window rate" value={window.rate_available ? `${number(window.packets_per_second)} pps` : 'Unavailable'} note={window.rate_available ? `${number(window.bytes_per_second)} B/s over ${number(window.duration_seconds, 4)}s` : window.rate_unavailable_reason} />
-                <Metric label="Inter-arrival" value={timing.cumulative_interarrival?.available ? `${number(timing.cumulative_interarrival.mean_seconds, 4)}s mean` : 'Unavailable'} note={timing.cumulative_interarrival?.available ? `${number(timing.cumulative_interarrival.stddev_seconds, 4)}s deviation` : timing.cumulative_interarrival?.unavailable_reason} />
+                <Metric label="Flow duration" value={durationAvailable ? `${number(cumulative.duration_seconds, 4)}s` : 'UNAVAILABLE'} note={durationAvailable ? 'Observed packet capture timestamp span' : cumulative.duration_unavailable_reason || 'At least two valid packet capture timestamps are required.'} />
+                <Metric label="Cumulative rate" value={cumulative.rate_available ? `${number(cumulative.packets_per_second)} pps` : 'UNAVAILABLE'} note={cumulative.rate_available ? `${number(cumulative.bytes_per_second)} B/s` : cumulative.rate_unavailable_reason || 'Insufficient capture-time span.'} />
+                <Metric label="Window rate" value={window.rate_available ? `${number(window.packets_per_second)} pps` : 'UNAVAILABLE'} note={window.rate_available ? `${number(window.bytes_per_second)} B/s over ${number(window.duration_seconds, 4)}s` : window.rate_unavailable_reason || 'Insufficient timestamped packets in the time window.'} />
+                <Metric label="Inter-arrival" value={timing.cumulative_interarrival?.available ? `${number(timing.cumulative_interarrival.mean_seconds, 4)}s mean` : 'UNAVAILABLE'} note={timing.cumulative_interarrival?.available ? `${number(timing.cumulative_interarrival.stddev_seconds, 4)}s deviation` : timing.cumulative_interarrival?.unavailable_reason || 'Requires at least two ordered packet timestamps.'} />
                 <Metric label="TCP flags" value={`SYN ${number(tcp.syn_count, 0)} | ratio ${number(tcp.syn_ratio)}`} note={JSON.stringify(tcp.flags_observed || {})} />
                 <Metric label="Source behavior" value={`H ${number(source.source_ip_entropy_bits)} bits`} note={`${number(source.window_unique_destination_hosts, 0)} hosts | ${number(source.window_unique_destination_ports, 0)} ports`} />
                 <Metric label="Packet sizes" value={`${bytes(sizes.minimum_bytes)} to ${bytes(sizes.maximum_bytes)}`} note={`mean ${bytes(sizes.mean_bytes)}`} />
-                <Metric label="DNS metadata" value={dns.available ? `${number(dns.query_count, 0)} queries` : 'Not observed'} note={dns.unavailable_reason || `Name samples ${dns.name_samples?.length || 0}`} />
-                <Metric label="TLS / QUIC metadata" value={encrypted.metadata_available ? 'Available' : (encrypted.transport_hint || 'Not observed')} note={encrypted.unavailable_reason || JSON.stringify(encrypted.metadata)} />
-                <Metric label="Direction bytes" value={direction.available ? `${bytes(direction.inbound_bytes)} in | ${bytes(direction.outbound_bytes)} out` : 'Unavailable'} note={direction.unavailable_reason || `Out/in ratio ${number(direction.outbound_inbound_ratio)}`} />
+                <Metric label="DNS metadata" value={dns.available ? `${number(dns.query_count, 0)} queries` : 'NOT OBSERVED'} note={dns.unavailable_reason || `Name samples ${dns.name_samples?.length || 0}`} />
+                <Metric label="TLS / QUIC metadata" value={encrypted.metadata_available ? 'AVAILABLE' : 'NOT OBSERVED'} note={encrypted.unavailable_reason || JSON.stringify(encrypted.metadata)} />
+                <Metric label={`Direction bytes · ${direction.available ? (direction.direction || flow.direction || 'CLASSIFIED') : 'UNKNOWN'}`} value={directionByteSummary || 'UNAVAILABLE'} note={direction.unavailable_reason || `Out/in ratio ${number(direction.outbound_inbound_ratio)}`} />
               </div>
               {dns.name_samples?.length > 0 && <div className="mt-3 rounded border border-white/10 bg-black/20 p-3"><p className="text-[10px] uppercase tracking-wider text-white/45">Observed DNS query names</p><div className="mt-2 flex flex-wrap gap-2">{dns.name_samples.slice(0, 10).map((query, index) => <span key={`${query.name}-${index}`} className="rounded bg-white/5 px-2 py-1 font-mono text-[10px] text-white/70" title={`length ${query.query_length}; entropy ${query.label_entropy}; qtype ${query.qtype}`}>{query.name}</span>)}</div></div>}
             </article>;

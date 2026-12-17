@@ -17,6 +17,7 @@ from app.models.protected_network import ProtectedNetworkSetting
 from app.models.user import User
 from app.schemas.protected_network import ProtectedNetworkConfigurationUpdate
 from app.services.unidirectional import ingestion
+from app.services.unidirectional.features import normalize_feature_record_availability
 from app.services.unidirectional.protected_networks import (
     get_protected_network_configuration,
     set_database_protected_networks,
@@ -35,6 +36,10 @@ def _iso(value: datetime | None) -> str | None:
 def capture_payload(capture: TrafficCapture) -> dict:
     return {
         "capture_id": capture.capture_id,
+        "source_type": "OFFLINE_REPLAY",
+        "source_provenance": "OFFLINE_REPLAY",
+        "observation_classification": "HISTORICAL",
+        "source_origin_status": "NOT_RECORDED",
         "file_name": capture.file_name,
         "status": capture.status,
         "file_size_bytes": capture.file_size_bytes,
@@ -337,8 +342,13 @@ def capture_features(
             feature_unavailable_reason = "No retained Feature 2 flow records could be built from the available packet metadata."
     return {
         "capture_id": capture_id,
+        "source_type": "OFFLINE_REPLAY",
+        "source_provenance": "OFFLINE_REPLAY",
+        "observation_classification": "HISTORICAL",
+        "source_origin_status": "NOT_RECORDED",
         "capture_status": capture.status,
         "feature_schema_version": ingestion.FEATURE_SCHEMA_VERSION,
+        "time_metric_semantics": "Flow rates use packet capture timestamps and the observed timestamp span; replay processing throughput is reported separately. Missing timestamps remain unavailable.",
         "window_seconds": settings.pcap_feature_window_seconds,
         "window_packet_limit": settings.pcap_feature_window_packet_limit,
         "publish_interval_packets": settings.pcap_feature_publish_interval_packets,
@@ -354,7 +364,17 @@ def capture_features(
         "retained_feature_count": len(records),
         "feature_records_available": bool(records),
         "records_truncated": bool(records) and capture.flow_count > len(records),
-        "items": records[offset:offset + page_size],
+        "items": [
+            {
+                **normalize_feature_record_availability(record),
+                "source_type": "OFFLINE_REPLAY",
+                "source_provenance": "OFFLINE_REPLAY",
+                "observation_classification": "HISTORICAL",
+                "source_origin_status": "NOT_RECORDED",
+                "source_capture": capture_id,
+            }
+            for record in records[offset:offset + page_size]
+        ],
         "page": page,
         "page_size": page_size,
         "total_items": len(records),

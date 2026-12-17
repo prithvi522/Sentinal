@@ -10,7 +10,6 @@ const commonRequired = [
   'enabled', 'dga_enabled', 'tunnelling_enabled', 'observation_windows_seconds', 'minimum_dns_queries',
   'ngram_sizes', 'dga_minimum_severity', 'tunnelling_minimum_severity', 'alert_cooldown_seconds',
   'deduplication_scope', 'metrics_publish_interval_packets', 'maximum_retained_observations', 'maximum_retained_alerts',
-  'query_anomaly_enabled',
 ];
 const dgaRequired = [
   'dga_entropy_threshold', 'dga_digit_ratio_threshold', 'dga_maximum_vowel_ratio',
@@ -46,7 +45,7 @@ export function buildDnsConfigurationPayload(input) {
     throw new DnsConfigurationPayloadError('configuration', 'Configuration must be a JSON object.');
   }
   const allowed = new Set([...commonRequired, ...optional, 'tunnelling_minimum_queries_per_second',
-    ...anomalyThresholds, 'query_anomaly_minimum_severity']);
+    ...anomalyThresholds, 'query_anomaly_enabled', 'query_anomaly_minimum_severity']);
   const unexpected = Object.keys(input).find((key) => !allowed.has(key));
   if (unexpected) throw new DnsConfigurationPayloadError(unexpected, `${unexpected} is not declared by the Feature 6 configuration schema.`);
   for (const field of commonRequired) {
@@ -54,10 +53,14 @@ export function buildDnsConfigurationPayload(input) {
       throw new DnsConfigurationPayloadError(field, `${field} is required.`);
     }
   }
-  for (const field of ['enabled', 'dga_enabled', 'tunnelling_enabled', 'query_anomaly_enabled']) {
+  for (const field of ['enabled', 'dga_enabled', 'tunnelling_enabled']) {
     if (typeof input[field] !== 'boolean') throw new DnsConfigurationPayloadError(field, `${field} must be true or false.`);
   }
-  if (input.enabled !== (input.dga_enabled || input.tunnelling_enabled || input.query_anomaly_enabled)) {
+  if (Object.hasOwn(input, 'query_anomaly_enabled') && typeof input.query_anomaly_enabled !== 'boolean') {
+    throw new DnsConfigurationPayloadError('query_anomaly_enabled', 'query_anomaly_enabled must be true or false when supplied.');
+  }
+  const queryAnomalyEnabled = input.query_anomaly_enabled === true;
+  if (input.enabled !== (input.dga_enabled || input.tunnelling_enabled || queryAnomalyEnabled)) {
     throw new DnsConfigurationPayloadError('enabled', 'Enable at least one detector and keep enabled=true, or disable all detectors.');
   }
   if (!Array.isArray(input.observation_windows_seconds) || !input.observation_windows_seconds.length
@@ -110,14 +113,11 @@ export function buildDnsConfigurationPayload(input) {
   for (const field of ['dga_minimum_severity', 'tunnelling_minimum_severity']) {
     if (!severities.has(input[field])) throw new DnsConfigurationPayloadError(field, 'Choose LOW, MEDIUM, HIGH, or CRITICAL.');
   }
-  if (input.query_anomaly_enabled && !severities.has(input.query_anomaly_minimum_severity)) {
+  if (queryAnomalyEnabled && !severities.has(input.query_anomaly_minimum_severity)) {
     throw new DnsConfigurationPayloadError('query_anomaly_minimum_severity', 'Choose LOW, MEDIUM, HIGH, or CRITICAL.');
   }
-  if (input.query_anomaly_enabled && !anomalyThresholds.some((field) => Number.isInteger(input[field]) && input[field] > 0)) {
+  if (queryAnomalyEnabled && !anomalyThresholds.some((field) => Number.isInteger(input[field]) && input[field] > 0)) {
     throw new DnsConfigurationPayloadError(anomalyThresholds[0], 'Set at least one positive per-window DNS query anomaly count threshold.');
-  }
-  if (!input.query_anomaly_enabled && input.query_anomaly_minimum_severity != null) {
-    throw new DnsConfigurationPayloadError('query_anomaly_minimum_severity', 'Set the severity to null while query anomaly detection is disabled.');
   }
   return { ...input, observation_windows_seconds: [...input.observation_windows_seconds], ngram_sizes: [...input.ngram_sizes] };
 }

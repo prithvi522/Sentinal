@@ -1176,6 +1176,8 @@ class BotnetDetectionEngine:
             "health": "READY" if configuration is not None and configuration.enabled else config_state,
             "configuration_state": config_state,
             "configuration_valid": configuration is not None,
+            "configuration_enabled": configuration.enabled if configuration is not None else None,
+            "enabled_detectors": ["periodic_beaconing"] if configuration is not None and configuration.enabled else [],
             "configuration_version": version,
             "configuration_errors": errors,
             "active_sources": sorted(self._runs),

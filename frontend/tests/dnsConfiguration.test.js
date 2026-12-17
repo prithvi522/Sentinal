@@ -81,6 +81,13 @@ test('permits an explicitly disabled configuration with no operational detector 
   assert.equal(buildDnsConfigurationPayload(config).enabled, false);
 });
 
+test('matches the backend optional query anomaly switch default without injecting it', () => {
+  const config = validConfig();
+  delete config.query_anomaly_enabled;
+  const payload = buildDnsConfigurationPayload(config);
+  assert.equal(Object.hasOwn(payload, 'query_anomaly_enabled'), false);
+});
+
 test('query anomaly alerts require administrator-selected limits and severity', () => {
   const config = validConfig();
   config.dga_enabled = false;

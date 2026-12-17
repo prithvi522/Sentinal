@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useMemo, useReducer, useState } from 'react';
 import { Activity, AlertTriangle, ArrowDownToLine, ArrowUpFromLine, Database, RefreshCw, ShieldAlert, UploadCloud } from 'lucide-react';
 import AppShell from '../components/AppShell';
+import DetectorThresholdGuide from '../components/DetectorThresholdGuide';
 import { useAuth } from '../context/AuthContext';
 import { api } from '../lib/api';
 import { createAlertsSocket } from '../lib/socket';
-import { buildExfiltrationConfigurationPayload, EXFILTRATION_CONFIGURATION_FIELDS, ExfiltrationConfigurationError } from '../lib/exfiltrationConfiguration';
+import { buildExfiltrationConfigurationRequestBody, EXFILTRATION_CONFIGURATION_FIELDS, ExfiltrationConfigurationError, parseExfiltrationConfigurationResponse } from '../lib/exfiltrationConfiguration';
 import { exfiltrationConfigurationDraftReducer, initialExfiltrationConfigurationDraft } from '../lib/exfiltrationConfigurationDraft';
 
 const PREFIX = '/unidirectional/exfiltration';
@@ -75,7 +76,7 @@ export default function ExfiltrationDetection() {
       api.get(`${PREFIX}/history`, { params: { source_type: selectedSource, limit: 100, offset: historyOffset } }),
       api.get('/unidirectional/captures', { params: { limit: 100 } }),
     ];
-    if (isAdmin) requests.push(api.get(`${PREFIX}/configuration`));
+    if (isAdmin) requests.push(api.get(`${PREFIX}/configuration`, { responseType: 'text' }));
     const [statusResult, flowsResult, historyResult, capturesResult, configurationResult] = await Promise.allSettled(requests);
     if (statusResult.status === 'fulfilled') { setStatus(statusResult.value.data); setLoadError(''); }
     else setLoadError(statusResult.reason?.response?.data?.detail || statusResult.reason?.message || 'Exfiltration status is unavailable.');
@@ -91,9 +92,19 @@ export default function ExfiltrationDetection() {
     }
     if (isAdmin) {
       if (configurationResult?.status === 'fulfilled') {
-        setConfiguration(configurationResult.value.data);
-        setConfigurationAccess('admin');
-        dispatchDraft({ type: 'server-refresh', envelope: configurationResult.value.data });
+        try {
+          const response = typeof configurationResult.value.data === 'string'
+            ? parseExfiltrationConfigurationResponse(configurationResult.value.data)
+            : { envelope: configurationResult.value.data, configurationText: '' };
+          setConfiguration(response.envelope);
+          setConfigurationAccess('admin');
+          dispatchDraft({ type: 'server-refresh', envelope: {
+            ...response.envelope, configuration_text: response.configurationText,
+          } });
+        } catch (error) {
+          setConfigurationAccess('unavailable');
+          setLoadError(`Saved Feature 8 configuration could not be decoded: ${error.message}`);
+        }
       } else {
         const error = configurationResult?.reason;
         setConfigurationAccess(error?.response?.status === 403 ? 'forbidden' : error?.response?.status === 401 ? 'unauthenticated' : 'unavailable');
@@ -134,11 +145,15 @@ export default function ExfiltrationDetection() {
   async function saveConfiguration(event) {
     event.preventDefault(); setSaving(true); setFormErrors([]); setNotice('');
     try {
-      const payload = buildExfiltrationConfigurationPayload(draft.text);
-      const result = await api.put(`${PREFIX}/configuration`, payload);
+      const requestBody = buildExfiltrationConfigurationRequestBody(draft.text);
+      const result = await api.put(`${PREFIX}/configuration`, requestBody, {
+        headers: { 'Content-Type': 'application/json' },
+      });
       setConfiguration({ state: 'CONFIGURED', configured: true, configuration_valid: true,
         configuration_version: result.data.configuration_version, configuration: result.data.configuration });
-      dispatchDraft({ type: 'save-confirmed', envelope: { configuration_version: result.data.configuration_version, configuration: result.data.configuration } });
+      dispatchDraft({ type: 'save-confirmed', envelope: {
+        configuration_version: result.data.configuration_version, configuration_text: draft.text,
+      } });
       setNotice('Configuration saved and reloaded from the backend.');
       await load({ quiet: true });
     } catch (error) { setFormErrors(issueList(error)); }
@@ -294,6 +309,7 @@ export default function ExfiltrationDetection() {
         {configuration?.errors?.length > 0 && <div role="alert" className="rounded border border-rose-300/25 bg-rose-300/5 p-3 text-xs text-rose-100">{configuration.errors.map((error) => <p key={error}>{error}</p>)}</div>}
         <p className="text-xs text-white/45">Required fields: {EXFILTRATION_CONFIGURATION_FIELDS.join(', ')}. Thresholds, windows, retention bounds, and severity must be explicitly supplied. Protected CIDRs are read from the existing administrator configuration and are never exposed here.</p>
         <form onSubmit={saveConfiguration} className="space-y-3">
+          <DetectorThresholdGuide feature="exfil" />
           <label htmlFor="exfil-config-json" className="block text-xs text-white/70">Complete Feature 8 configuration JSON</label>
           <textarea id="exfil-config-json" value={draft.text} onChange={(event) => { dispatchDraft({ type: 'edit', value: event.target.value }); setFormErrors([]); }} aria-invalid={formErrors.length > 0} rows={20} spellCheck="false" placeholder="Enter a complete JSON object with every required field. No thresholds or operational defaults are inserted." className="w-full rounded border border-white/15 bg-slate-950 p-3 font-mono text-[11px] text-white outline-none focus:border-cyan/50" />
           {formErrors.length > 0 && <div role="alert" className="space-y-1 rounded border border-rose-400/25 bg-rose-400/5 p-3 text-xs text-rose-100">{formErrors.map((error, index) => <p key={`${error.path}-${index}`}><strong>{error.path}:</strong> {error.message}</p>)}</div>}

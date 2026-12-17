@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useReducer, useState } from 'react';
 import { Activity, AlertTriangle, Bot, Database, RefreshCw, Radar } from 'lucide-react';
 import AppShell from '../components/AppShell';
+import DetectorThresholdGuide from '../components/DetectorThresholdGuide';
 import { useAuth } from '../context/AuthContext';
 import { api } from '../lib/api';
 import { createAlertsSocket } from '../lib/socket';
@@ -260,6 +261,7 @@ export default function BotnetDetection() {
         {configurationAccess === 'forbidden' && <p role="alert" className="text-xs text-amber-200">HTTP 403: the current account cannot view or change Botnet C2 settings.</p>}
         {configurationAccess === 'analyst' && <p className="text-xs text-white/50">Analysts may view authorized status and incidents; configuration values and updates are administrator-only.</p>}
         {isAdmin && configurationAccess === 'admin' && <form noValidate onSubmit={saveConfiguration} className="space-y-3">
+          <DetectorThresholdGuide feature="botnet" />
           <p className="text-xs text-white/50">Saved state: <strong className="text-cyan">{configuration?.state || 'UNCONFIGURED'}</strong> · version {configuration?.configuration_version ?? 'Unavailable'}. Editor state: {draft.dirty ? 'UNSAVED DRAFT' : configuration?.configured ? 'SAVED CONFIGURATION' : 'UNCONFIGURED'}.</p>
           {draft.stale && <p role="status" className="text-xs text-amber-200">A newer saved configuration exists. Your draft is preserved; Reset Draft loads the latest backend values.</p>}
           {configuration?.errors?.map((error) => <p key={error} className="text-xs text-amber-200">{error}</p>)}

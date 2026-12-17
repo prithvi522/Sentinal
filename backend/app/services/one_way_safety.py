@@ -456,6 +456,9 @@ def _runtime_snapshot(db: Session) -> dict[str, Any]:
             "detected_interface_count": provider.get("detected_interface_count"),
             "configuration_reason": provider.get("configuration_reason"),
             "provider_reason": _safe_provider_reason(provider.get("reason")),
+            "npcap_admin_only": provider.get("npcap_admin_only"),
+            "host_security_note": provider.get("host_security_note"),
+            "permission_interface": provider.get("permission_interface"),
             "capture_status": live_capture.status,
             "last_received_packet_timestamp": live_capture.last_received_packet_timestamp,
             "capture_error": _capture_error_summary(live_capture.error),
@@ -691,24 +694,24 @@ def build_verification_report(db: Session, reason: str, requester: User) -> dict
         "Read provider name, version, and availability without initializing capture.",
         "Existing capture-provider status check; no interface is opened.",
         "PASS" if capture.get("available") is True else "INCONCLUSIVE" if capture.get("available") is False else "NOT_TESTED",
-        [{key: capture.get(key) for key in ("provider_name", "provider_version", "available", "provider_reason", "capture_error")}],
+        [{key: capture.get(key) for key in ("provider_name", "provider_version", "available", "provider_reason", "npcap_admin_only", "host_security_note", "capture_error")}],
         ["Provider availability does not prove that a live interface can supply packets or is physically receive-only."],
     ))
     checks.append(_check(
         "CONFIG.CAPTURE_ALLOWLIST", "CONFIGURATION_VERIFICATION", "Passive capture provider",
         "Read the configured allow-list and provider availability without starting capture or enumerating traffic.",
         "Existing LiveCaptureManager.interfaces() configuration/provider status; no interface is opened.", allowlist_result,
-        [{key: capture.get(key) for key in ("provider_name", "provider_version", "available", "permission_status", "allowlist_configured", "approved_interfaces", "detected_interface_count", "configuration_reason")}],
+        [{key: capture.get(key) for key in ("provider_name", "provider_version", "available", "permission_status", "permission_interface", "npcap_admin_only", "host_security_note", "allowlist_configured", "approved_interfaces", "detected_interface_count", "configuration_reason")}],
         ["An approved interface list does not prove the adapter or physical link is receive-only."],
     ))
     permission = capture.get("permission_status")
     checks.append(_check(
         "CONFIG.CAPTURE_PERMISSIONS", "CONFIGURATION_VERIFICATION", "Passive capture permissions",
-        "Report the provider's existing permission status without requesting elevated privileges or opening an interface.",
-        "Read-only capture-provider status.",
-        "PASS" if permission == "granted" else "INCONCLUSIVE" if permission == "denied" else "NOT_TESTED",
-        [{"permission_status": permission}],
-        ["Permission status is provider-reported; no capture was started to test it."],
+        "Report the last provider/interface access result without requesting elevation.",
+        "Read the last explicit non-promiscuous open-and-close preflight or successful capture result; this safety check does not open an interface.",
+        "PASS" if permission == "CAPTURE_ACCESS_VERIFIED" else "INCONCLUSIVE" if permission == "CAPTURE_ACCESS_DENIED" else "NOT_TESTED",
+        [{"permission_status": permission, "interface": capture.get("permission_interface")}],
+        ["Access verification applies only to the specific interface and time of the last successful open-and-close check; it does not establish receive-only hardware."],
     ))
     protected = runtime["protected_network_configuration"]
     protected_result = "PASS" if protected["state"] == "CONFIGURED" and protected["valid"] else (

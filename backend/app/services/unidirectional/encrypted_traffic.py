@@ -188,7 +188,8 @@ class EncryptedTrafficEngine:
         return {"started": True, "source_type": source, "source_run_id": run["source_run_id"],
                 "capture_id": capture_id, "configuration_version": version}
 
-    def _enqueue(self, packet: dict[str, Any], source: str, capture_id: str | None = None) -> bool:
+    def _enqueue(self, packet: dict[str, Any], source: str, capture_id: str | None = None,
+                 feature_record: dict[str, Any] | None = None) -> bool:
         run = self._runs.get(source.upper())
         if run is None or self._loop is None or self._wake is None:
             return False
@@ -197,7 +198,9 @@ class EncryptedTrafficEngine:
             return False
         run["metrics"]["packets_received"] += 1
         try:
-            self.queue.put_nowait({"packet": dict(packet), "source": source.upper(),
+            self.queue.put_nowait({"packet": dict(packet),
+                                   "feature_record": dict(feature_record) if isinstance(feature_record, dict) else None,
+                                   "source": source.upper(),
                                    "capture_id": capture_id or packet.get("capture_id"),
                                    "enqueued": time.perf_counter()})
             run["metrics"]["queue_depth_peak"] = max(run["metrics"]["queue_depth_peak"], self.queue.qsize())
@@ -211,8 +214,9 @@ class EncryptedTrafficEngine:
         return self._enqueue(packet, source_type, capture_id)
 
     def submit_packet_threadsafe(self, packet: dict[str, Any], source_type: str = "LIVE_SENSOR",
-                                 *, capture_id: str | None = None) -> bool:
-        return self._enqueue(packet, source_type, capture_id)
+                                 *, capture_id: str | None = None,
+                                 feature_record: dict[str, Any] | None = None) -> bool:
+        return self._enqueue(packet, source_type, capture_id, feature_record)
 
     async def _worker(self) -> None:
         assert self._wake is not None
@@ -844,6 +848,14 @@ class EncryptedTrafficEngine:
         return {"service": "SIH26145 Encrypted Traffic Analysis Engine", "detector_version": PARSER_VERSION,
                 "status": "available" if configuration and configuration.enabled else "unavailable",
                 "configuration_state": state, "configuration_valid": configuration is not None,
+                "configuration_enabled": configuration.enabled if configuration is not None else None,
+                "enabled_detectors": [name for name, enabled in (
+                    ("tls_metadata", configuration.tls_enabled if configuration else False),
+                    ("quic_metadata", configuration.quic_enabled if configuration else False),
+                    ("tls_fingerprint_analysis", configuration.fingerprint_analysis_enabled if configuration else False),
+                    ("tls_metadata_anomaly", configuration.metadata_anomaly_analysis_enabled if configuration else False),
+                    ("encrypted_flow_behavior", configuration.behavior_analysis_enabled if configuration else False),
+                ) if enabled],
                 "configuration_version": version, "configuration_errors": errors,
                 "payload_decryption": "DISABLED_BY_IMPLEMENTATION",
                 "privacy_contract": "No TLS/QUIC payload decryption, key extraction, interception, probing, or outbound connections.",

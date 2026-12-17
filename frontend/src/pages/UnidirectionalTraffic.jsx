@@ -38,6 +38,9 @@ export default function UnidirectionalTraffic() {
   const [captureConfigurationReason, setCaptureConfigurationReason] = useState('');
   const [liveSessions, setLiveSessions] = useState([]);
   const [featureRecords, setFeatureRecords] = useState([]);
+  const [operationsStatus, setOperationsStatus] = useState(null);
+  const [preflightBusy, setPreflightBusy] = useState(false);
+  const [preflightResult, setPreflightResult] = useState(null);
   const [approvalBusy, setApprovalBusy] = useState('');
 
   const load = useCallback(async () => {
@@ -98,6 +101,16 @@ export default function UnidirectionalTraffic() {
         setLiveStatus(status.data);
         setPcapReplay(replay.data);
         setLiveSessions(sessions.data.items || []);
+        if (available.data.can_manage === true) {
+          try {
+            const { data: operations } = await api.get('/unidirectional/live/operations/status');
+            if (active) setOperationsStatus(operations);
+          } catch {
+            if (active) setOperationsStatus(null);
+          }
+        } else {
+          setOperationsStatus(null);
+        }
         if (status.data.capture_session_id) {
           try {
             const { data: featureData } = await api.get(`/unidirectional/live/sessions/${status.data.capture_session_id}/features`);
@@ -158,6 +171,22 @@ export default function UnidirectionalTraffic() {
       setError(result.request_error || result.error || '');
     } catch (err) {
       setError(err?.response?.data?.detail || 'Unable to update passive live ingestion.');
+    }
+  };
+
+  const verifyCaptureAccess = async () => {
+    if (!liveInterface) return;
+    setPreflightBusy(true);
+    try {
+      const { data: result } = await api.post('/unidirectional/live/preflight', { interface: liveInterface });
+      setPreflightResult(result);
+      const { data: status } = await api.get('/unidirectional/live/status');
+      setLiveStatus(status);
+      setError('');
+    } catch (err) {
+      setError(err?.response?.data?.detail || 'Capture access preflight failed.');
+    } finally {
+      setPreflightBusy(false);
     }
   };
 
@@ -243,6 +272,45 @@ export default function UnidirectionalTraffic() {
 
         {error && <div className="rounded-xl border border-danger/40 bg-danger/10 p-3 text-danger">{error}</div>}
 
+        {canManageLiveCapture && <section className="glass-card border border-cyan/25 p-4" aria-label="Live operations readiness">
+          <div className="flex flex-col gap-2 sm:flex-row sm:items-start sm:justify-between">
+            <div>
+              <p className="text-xs uppercase tracking-[.2em] text-white/45">Administrator operations</p>
+              <h2 className="mt-1 font-display text-xl text-cyan">Live Operations Readiness</h2>
+              <p className="mt-1 max-w-3xl text-xs leading-5 text-white/55">Read-only health snapshot. Starting capture remains an explicit action below; unconfigured detectors stay stopped. Offline replay and demo data are reported separately.</p>
+            </div>
+            <span className={`rounded border px-2 py-1 text-xs ${operationsStatus?.backend === 'RESPONDING' ? 'border-lime/40 text-lime' : 'border-warning/40 text-warning'}`}>
+              Backend: {operationsStatus?.backend || 'UNAVAILABLE'}
+            </span>
+          </div>
+          <div className="mt-3 grid gap-2 text-xs sm:grid-cols-2 lg:grid-cols-4">
+            <div className="rounded border border-white/10 bg-black/20 p-2"><span className="text-white/45">Database</span><p className="mt-1 text-cyan">{operationsStatus?.database?.state || 'UNAVAILABLE'}</p></div>
+            <div className="rounded border border-white/10 bg-black/20 p-2"><span className="text-white/45">Capture provider</span><p className="mt-1 text-cyan">{operationsStatus?.capture?.provider?.provider || 'UNAVAILABLE'} · {operationsStatus?.capture?.provider?.available ? 'AVAILABLE' : 'UNAVAILABLE'}</p><p className="mt-1 text-white/45">Permission: {operationsStatus?.capture?.provider?.permission_status || 'UNVERIFIED'}</p></div>
+            <div className="rounded border border-white/10 bg-black/20 p-2"><span className="text-white/45">Approved interfaces</span><p className="mt-1 text-cyan">{operationsStatus?.capture?.approved_interface_count ?? 'Unavailable'}</p></div>
+            <div className="rounded border border-white/10 bg-black/20 p-2"><span className="text-white/45">Active workers</span><p className="mt-1 text-cyan">{operationsStatus?.active_worker_count ?? 'Unavailable'}</p><p className="mt-1 text-white/45">Startup: {operationsStatus?.automatic_startup || 'Unknown'}</p></div>
+          </div>
+          <div className="mt-3 grid gap-2 sm:grid-cols-2 xl:grid-cols-4">
+            {Object.entries(operationsStatus?.components || {}).map(([key, component]) => <div key={key} className="rounded border border-white/10 bg-black/20 p-2">
+              <div className="flex items-start justify-between gap-2"><span className="text-xs text-white/65">{component.name}</span><span className={`shrink-0 text-[10px] ${['ACTIVE', 'READY'].includes(component.state) ? 'text-lime' : ['UNCONFIGURED', 'NO_INTELLIGENCE_IMPORTED', 'STOPPED'].includes(component.state) ? 'text-warning' : 'text-white/45'}`}>{component.state}</span></div>
+              {component.source && <p className="mt-1 text-[10px] text-white/40">Source: {component.source}</p>}
+              {['feature_3', 'feature_4', 'feature_5', 'feature_6', 'feature_7', 'feature_8'].includes(key) && <div className="mt-2 space-y-1 border-t border-white/10 pt-2 text-[10px] text-white/50">
+                <p>Configuration: {component.configuration_status || 'Unavailable'} · Enabled: {component.enabled == null ? 'Unavailable' : component.enabled ? 'Yes' : 'No'}</p>
+                <p>Worker: {component.worker_status || 'Unavailable'} · Active workers: {component.worker_count ?? 'Unavailable'}</p>
+                <p>Records received / processed: {component.records_received ?? 'Unavailable'} / {component.records_processed ?? 'Unavailable'}</p>
+                <p>Shared queue depth / capacity / drops: {component.queue_depth ?? 'Unavailable'} / {component.queue_capacity ?? 'Unavailable'} / {component.queue_drops ?? 'Unavailable'}</p>
+                <p>Processing errors: {component.processing_errors ?? 'Unavailable'}</p>
+                <p>Last processed observation: {component.last_processed_observation_timestamp || 'Unavailable'}</p>
+                <p>Alerts: {component.alerts_generated ?? 'Unavailable'} · {component.alert_state || 'Unavailable'}</p>
+                <p>Dispatch accepted / not accepted / errors: {component.dispatch?.handoff_accepted ?? 'Unavailable'} / {component.dispatch?.handoff_not_accepted ?? 'Unavailable'} / {component.dispatch?.dispatch_errors ?? 'Unavailable'}</p>
+              </div>}
+              {component.records_processed != null && <p className="mt-1 text-[10px] text-white/40">Records: {component.records_processed}</p>}
+              {component.reason && <p className="mt-1 text-[10px] leading-4 text-white/45">{component.reason}</p>}
+            </div>)}
+            {!operationsStatus && <p className="text-xs text-warning">Readiness details are unavailable. Check the backend connection and administrator session.</p>}
+          </div>
+          <p className="mt-3 text-[10px] text-white/40">Feature 10 live IOC matching, automatic Feature 11 correlation, continuous Feature 12 sampling and scheduled Feature 13 checks are labeled by their actual integration state. Physical one-way isolation is not verified by software.</p>
+        </section>}
+
         <section className="glass-card border border-cyan/20 p-4">
           <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
             <div>
@@ -255,6 +323,7 @@ export default function UnidirectionalTraffic() {
                 <option value="">Select approved interface</option>
                 {interfaceDetails.filter((item) => item.approved && item.eligible).map((item) => <option key={item.identifier} value={item.identifier}>{item.display_name} · {item.identifier}</option>)}
               </select>
+              <button disabled={!canManageLiveCapture || !liveInterface || preflightBusy || activeCaptureStates.includes(liveStatus?.status)} onClick={verifyCaptureAccess} className="rounded border border-cyan/40 px-3 py-2 text-sm text-cyan disabled:opacity-40">{preflightBusy ? 'Checking access…' : 'Verify capture access'}</button>
               <button disabled={!canManageLiveCapture || !liveInterface || activeCaptureStates.includes(liveStatus?.status)} onClick={() => liveControl('start')} className="rounded border border-lime/40 px-3 py-2 text-sm text-lime disabled:opacity-40">Start passive capture</button>
               <button disabled={!canManageLiveCapture || !activeCaptureStates.includes(liveStatus?.status)} onClick={() => liveControl('stop')} className="rounded border border-danger/40 px-3 py-2 text-sm text-danger disabled:opacity-40">Stop capture</button>
             </div>
@@ -263,6 +332,7 @@ export default function UnidirectionalTraffic() {
           {!canManageLiveCapture && <p className="mt-2 text-sm text-warning">Administrator access is required to approve an interface and start or stop capture.</p>}
           {captureConfigurationReason && <p className="mt-2 text-sm text-warning">{captureConfigurationReason}</p>}
           {liveStatus?.error && <p role="status" className="mt-2 text-sm text-warning">{liveStatus.error}</p>}
+          {preflightResult && <p role="status" className={`mt-2 text-sm ${preflightResult.status === 'CAPTURE_ACCESS_VERIFIED' ? 'text-lime' : 'text-warning'}`}>Capture access: {preflightResult.status} · {preflightResult.reason}</p>}
           <div className="mt-3 grid gap-2 text-xs text-white/65 sm:grid-cols-2 lg:grid-cols-3">
             <p>Provider: <span className="text-cyan">{captureProvider?.provider || 'Unavailable'}</span>{captureProvider?.provider_version ? ` · ${captureProvider.provider_version}` : ''}</p>
             <p>Provider availability: <span className={captureProvider?.available ? 'text-lime' : 'text-warning'}>{captureProvider?.available ? 'Available' : 'Unavailable'}</span></p>
@@ -281,12 +351,13 @@ export default function UnidirectionalTraffic() {
             <h3 className="text-xs font-semibold text-white/80">Detected interfaces and administrator approval</h3>
             <div className="mt-2 space-y-2">
               {interfaceDetails.map((item) => <div key={item.identifier} className="flex flex-col justify-between gap-2 rounded border border-white/10 p-2 sm:flex-row sm:items-center">
-                <div className="min-w-0"><p className="text-xs text-white/80">{item.display_name} · {item.connected === true ? 'Connected' : item.connected === false ? 'Disconnected' : 'Link state unavailable'} · {item.loopback ? 'Loopback' : 'Non-loopback'}</p><p className="mt-1 break-all font-mono text-[10px] text-white/40">{item.identifier}</p></div>
+                <div className="min-w-0"><p className="text-xs text-white/80">{item.display_name} · {item.connected === true ? 'Connected' : item.connected === false ? 'Disconnected' : 'Link state unavailable'} · {item.loopback ? 'Loopback' : 'Non-loopback'} · {item.capture_access_status || 'ACCESS_NOT_TESTED'}</p><p className="mt-1 break-all font-mono text-[10px] text-white/40">{item.identifier}</p></div>
                 {item.approval_source === 'DEPLOYMENT' ? <span className="text-[10px] text-cyan">Deployment approved</span> : <button disabled={approvalBusy === item.identifier || (!item.approved && !item.eligible)} onClick={() => updateInterfaceApproval(item.identifier, !item.approved)} className="shrink-0 rounded border border-white/15 px-2 py-1 text-xs text-white/75 disabled:opacity-40">{approvalBusy === item.identifier ? 'Saving…' : item.approved ? 'Revoke approval' : item.eligible ? 'Approve interface' : 'Not eligible'}</button>}
               </div>)}
               {!interfaceDetails.length && <p className="text-xs text-white/45">No Scapy interfaces were detected.</p>}
             </div>
           </div>}
+          {captureProvider?.host_security_note && <p className="mt-3 text-xs text-warning">Host security: {captureProvider.host_security_note}</p>}
           {liveStatus?.capture_session_id && <div className="mt-4 rounded-lg border border-cyan/15 bg-black/20 p-3">
             <h3 className="text-xs font-semibold text-cyan">Feature 2 flow records from this live session</h3>
             <div className="mt-2 space-y-1">{featureRecords.slice(0, 5).map((record) => <p key={record.flow_id} className="break-all text-[10px] text-white/55">{record.flow_id} · {record.flow?.source_ip || 'Unknown'} → {record.flow?.destination_ip || 'Unknown'} · {record.flow?.protocol || 'Unknown'} · {record.feature_groups?.traffic_volume?.cumulative?.packet_count ?? '—'} packets</p>)}
