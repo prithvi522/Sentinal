@@ -1,5 +1,5 @@
 import {
-  Activity, AlertTriangle, AudioLines, BrainCircuit, Bug, Cable, ChartNoAxesCombined,
+  Activity, AlertTriangle, AudioLines, Beaker, BrainCircuit, Bug, Cable, ChartNoAxesCombined,
   ClipboardList, Database, FileClock, FileSearch, FileText, Gauge,
   Globe2, HardDrive, HeartPulse, LayoutDashboard, LockKeyhole, Map,
   Network, Radar, Radio, ScanLine, Search, Settings2, Shield, ShieldAlert,
@@ -28,6 +28,7 @@ export const ADMIN_NAV_GROUPS = [
       { to: '/unidirectional-defense', label: 'Live Capture & Replay Console', icon: Radio, search: 'capture replay live sensor' },
       { to: '/unidirectional-defense/traffic-ingestion', label: `${feature(1, 'Passive Traffic Ingestion')}`, icon: HardDrive, search: 'pcap pcapng upload ingestion history' },
       { to: '/unidirectional-defense/network-features', label: `${feature(2, 'Network Features & Protected CIDRs')}`, icon: Waypoints, search: 'flows extraction direction cidr configuration' },
+      { to: '/unidirectional-defense/feature-demos', label: 'Feature Demonstration Center', icon: Beaker, search: 'isolated examples demonstrations all features' },
     ],
   },
   {
@@ -119,6 +120,7 @@ export const ANALYST_NAV_GROUPS = [
       { to: '/unidirectional-defense/traffic-ingestion', label: `${feature(1, 'Passive Traffic Ingestion')}`, icon: HardDrive, search: 'pcap pcapng capture history' },
       { to: '/unidirectional-defense/network-features', label: `${feature(2, 'Network Feature Extraction & Protected CIDRs')}`, icon: Waypoints, search: 'flows features direction cidr totals' },
       { to: '/analyst/network-analysis', label: 'Network Analysis Workspace', icon: Network, search: 'flows features direction' },
+      { to: '/unidirectional-defense/feature-demos', label: 'Feature Demonstration Center', icon: Beaker, search: 'isolated examples demonstrations all features' },
       { to: '/unidirectional-defense/ddos-detection', label: `${feature(3, 'DDoS Detection')}`, icon: ShieldAlert, search: 'alerts evidence' },
       { to: '/unidirectional-defense/recon-detection', label: `${feature(4, 'Reconnaissance Detection')}`, icon: Radar, search: 'scan' },
       { to: '/unidirectional-defense/botnet-detection', label: `${feature(5, 'Botnet C2 Detection')}`, icon: Network, search: 'beaconing' },

@@ -26,10 +26,6 @@ export default function Login({ portal = 'analyst' }) {
     if (!authLoading && dashboardPath) navigate(dashboardPath, { replace: true });
   }, [authLoading, dashboardPath, navigate]);
 
-  if (authLoading || dashboardPath) {
-    return <div className="min-h-screen grid place-items-center bg-[#040814] text-cyan">Authenticating secure channel...</div>;
-  }
-
   function normalizeError(err) {
     const detail = err.response?.data?.detail;
     if (Array.isArray(detail)) {
@@ -94,6 +90,10 @@ export default function Login({ portal = 'analyst' }) {
     window.addEventListener('mousemove', handleMouseMove);
     return () => window.removeEventListener('mousemove', handleMouseMove);
   }, []);
+
+  if (authLoading || dashboardPath) {
+    return <div className="min-h-screen grid place-items-center bg-[#040814] text-cyan">Authenticating secure channel...</div>;
+  }
 
   return (
     <div
