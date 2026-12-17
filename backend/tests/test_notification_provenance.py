@@ -59,6 +59,10 @@ def test_attack_simulator_route_keeps_its_demo_history(monkeypatch):
         async def broadcast_json(self, message):
             self.messages.append(message)
 
+        async def broadcast_json_to_roles(self, message, allowed_roles):
+            assert allowed_roles == {"admin"}
+            self.messages.append(message)
+
     async def fake_analysis(_event):
         return {"what_it_is": "simulated"}
 

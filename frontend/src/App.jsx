@@ -5,8 +5,15 @@ import { AuthProvider } from './context/AuthContext';
 import ProtectedRoute from './components/ProtectedRoute';
 
 const Login = lazy(() => import('./pages/Login'));
-const Register = lazy(() => import('./pages/Register'));
 const Dashboard = lazy(() => import('./pages/Dashboard'));
+const PortalLanding = lazy(() => import('./pages/PortalLanding'));
+const Register = lazy(() => import('./pages/Register'));
+const AnalystLiveMonitoring = lazy(() => import('./pages/AnalystLiveMonitoring'));
+const AnalystSecurityAlerts = lazy(() => import('./pages/AnalystSecurityAlerts'));
+const AdminNetworkManagement = lazy(() => import('./pages/AdminNetworkManagement'));
+const DetectionManagementHub = lazy(() => import('./pages/DetectionManagementHub'));
+const AdminUsers = lazy(() => import('./pages/AdminUsers'));
+const AdminAuditLogs = lazy(() => import('./pages/AdminAuditLogs'));
 const Analyst = lazy(() => import('./pages/Analyst'));
 const PromptFirewall = lazy(() => import('./pages/PromptFirewall'));
 const ThreatHunter = lazy(() => import('./pages/ThreatHunter'));
@@ -71,22 +78,42 @@ function RouteError() {
 export default function App() {
   const router = createBrowserRouter(
     [
-      { path: '/login', element: <Login />, errorElement: <RouteError /> },
+      { path: '/', element: <PortalLanding />, errorElement: <RouteError /> },
+      { path: '/admin/login', element: <Login portal="admin" />, errorElement: <RouteError /> },
+      { path: '/analyst/login', element: <Login portal="analyst" />, errorElement: <RouteError /> },
+      { path: '/login', element: <Navigate to="/analyst/login" replace />, errorElement: <RouteError /> },
       { path: '/register', element: <Register />, errorElement: <RouteError /> },
-      { path: '/', element: <ProtectedRoute><Dashboard /></ProtectedRoute>, errorElement: <RouteError /> },
+      { path: '/admin/dashboard', element: <ProtectedRoute requiredRole="admin"><Dashboard /></ProtectedRoute>, errorElement: <RouteError /> },
+      { path: '/dashboard', element: <ProtectedRoute requiredRole="analyst"><Dashboard /></ProtectedRoute>, errorElement: <RouteError /> },
+      { path: '/legacy-dashboard', element: <ProtectedRoute><Dashboard /></ProtectedRoute>, errorElement: <RouteError /> },
+      { path: '/admin/users', element: <ProtectedRoute requiredRole="admin"><AdminUsers /></ProtectedRoute>, errorElement: <RouteError /> },
+      { path: '/admin/network-management', element: <ProtectedRoute requiredRole="admin"><AdminNetworkManagement /></ProtectedRoute>, errorElement: <RouteError /> },
+      { path: '/admin/detection-management', element: <ProtectedRoute requiredRole="admin"><DetectionManagementHub /></ProtectedRoute>, errorElement: <RouteError /> },
+      { path: '/admin/ai-ml-management', element: <ProtectedRoute requiredRole="admin"><AiMlEngine /></ProtectedRoute>, errorElement: <RouteError /> },
+      { path: '/admin/threat-intelligence', element: <ProtectedRoute requiredRole="admin"><SihThreatIntelligence /></ProtectedRoute>, errorElement: <RouteError /> },
+      { path: '/admin/incident-management', element: <ProtectedRoute requiredRole="admin"><IncidentManagement /></ProtectedRoute>, errorElement: <RouteError /> },
+      { path: '/admin/performance', element: <ProtectedRoute requiredRole="admin"><PerformanceEvaluation /></ProtectedRoute>, errorElement: <RouteError /> },
+      { path: '/admin/safety-verification', element: <ProtectedRoute requiredRole="admin"><OneWaySafety /></ProtectedRoute>, errorElement: <RouteError /> },
+      { path: '/admin/audit-logs', element: <ProtectedRoute requiredRole="admin"><AdminAuditLogs /></ProtectedRoute>, errorElement: <RouteError /> },
+      { path: '/analyst/live-monitoring', element: <ProtectedRoute requiredRole="analyst"><AnalystLiveMonitoring /></ProtectedRoute>, errorElement: <RouteError /> },
+      { path: '/analyst/security-alerts', element: <ProtectedRoute requiredRole="analyst"><AnalystSecurityAlerts /></ProtectedRoute>, errorElement: <RouteError /> },
+      { path: '/analyst/network-analysis', element: <ProtectedRoute requiredRole="analyst"><NetworkFeatures /></ProtectedRoute>, errorElement: <RouteError /> },
+      { path: '/analyst/incidents', element: <ProtectedRoute requiredRole="analyst"><IncidentManagement /></ProtectedRoute>, errorElement: <RouteError /> },
+      { path: '/analyst/investigation', element: <ProtectedRoute requiredRole="analyst"><IncidentManagement /></ProtectedRoute>, errorElement: <RouteError /> },
+      { path: '/analyst/reports', element: <ProtectedRoute requiredRole="analyst"><PerformanceEvaluation /></ProtectedRoute>, errorElement: <RouteError /> },
       { path: '/analyst', element: <ProtectedRoute><Analyst /></ProtectedRoute>, errorElement: <RouteError /> },
       { path: '/prompt-firewall', element: <ProtectedRoute><PromptFirewall /></ProtectedRoute>, errorElement: <RouteError /> },
       { path: '/vulnerability-intelligence', element: <ProtectedRoute><VulnerabilityIntelligence /></ProtectedRoute>, errorElement: <RouteError /> },
       { path: '/live-attack-feed', element: <ProtectedRoute><LiveAttackFeed /></ProtectedRoute>, errorElement: <RouteError /> },
-      { path: '/attack-simulator', element: <ProtectedRoute><AttackSimulator /></ProtectedRoute>, errorElement: <RouteError /> },
+      { path: '/attack-simulator', element: <ProtectedRoute requiredRole="admin"><AttackSimulator /></ProtectedRoute>, errorElement: <RouteError /> },
       { path: '/phishing-detector', element: <ProtectedRoute><PhishingDetector /></ProtectedRoute>, errorElement: <RouteError /> },
       { path: '/log-analyzer', element: <ProtectedRoute><LogAnalyzer /></ProtectedRoute>, errorElement: <RouteError /> },
       { path: '/malware-analyzer', element: <ProtectedRoute><MalwareAnalyzer /></ProtectedRoute>, errorElement: <RouteError /> },
       { path: '/threat-map', element: <ProtectedRoute><ThreatMap /></ProtectedRoute>, errorElement: <RouteError /> },
       { path: '/command-center', element: <ProtectedRoute><CommandCenter /></ProtectedRoute>, errorElement: <RouteError /> },
       { path: '/new-ui', element: <ProtectedRoute><NewUI /></ProtectedRoute>, errorElement: <RouteError /> },
-      { path: '/unidirectional', element: <ProtectedRoute><UnidirectionalTraffic /></ProtectedRoute>, errorElement: <RouteError /> },
-      { path: '/unidirectional-defense', element: <ProtectedRoute><UnidirectionalTraffic /></ProtectedRoute>, errorElement: <RouteError /> },
+      { path: '/unidirectional', element: <ProtectedRoute requiredRole="admin"><UnidirectionalTraffic /></ProtectedRoute>, errorElement: <RouteError /> },
+      { path: '/unidirectional-defense', element: <ProtectedRoute requiredRole="admin"><UnidirectionalTraffic /></ProtectedRoute>, errorElement: <RouteError /> },
       { path: '/unidirectional-defense/traffic-ingestion', element: <ProtectedRoute><TrafficIngestion /></ProtectedRoute>, errorElement: <RouteError /> },
       { path: '/unidirectional-defense/network-features', element: <ProtectedRoute><NetworkFeatures /></ProtectedRoute>, errorElement: <RouteError /> },
       { path: '/unidirectional-defense/ddos-detection', element: <ProtectedRoute><DdosDetection /></ProtectedRoute>, errorElement: <RouteError /> },
@@ -103,11 +130,11 @@ export default function App() {
       { path: '/voice-assistant', element: <ProtectedRoute><VoiceAssistant /></ProtectedRoute>, errorElement: <RouteError /> },
       { path: '/soc-activity-feed', element: <ProtectedRoute><SocActivityFeed /></ProtectedRoute>, errorElement: <RouteError /> },
       { path: '/integrity-monitor', element: <ProtectedRoute><IntegrityMonitor /></ProtectedRoute>, errorElement: <RouteError /> },
-      { path: '/lockdown-mode', element: <ProtectedRoute><LockdownMode /></ProtectedRoute>, errorElement: <RouteError /> },
+      { path: '/lockdown-mode', element: <ProtectedRoute requiredRole="admin"><LockdownMode /></ProtectedRoute>, errorElement: <RouteError /> },
       { path: '/threat-prediction', element: <ProtectedRoute><ThreatPrediction /></ProtectedRoute>, errorElement: <RouteError /> },
       { path: '/ai-recommendations', element: <ProtectedRoute><AIRecommendations /></ProtectedRoute>, errorElement: <RouteError /> },
       { path: '/threat-intel', element: <ProtectedRoute><ThreatIntel /></ProtectedRoute>, errorElement: <RouteError /> },
-      { path: '/terminal-console', element: <ProtectedRoute><TerminalConsole /></ProtectedRoute>, errorElement: <RouteError /> },
+      { path: '/terminal-console', element: <ProtectedRoute requiredRole="admin"><TerminalConsole /></ProtectedRoute>, errorElement: <RouteError /> },
       { path: '/threat-hunter', element: <ProtectedRoute><ThreatHunter /></ProtectedRoute>, errorElement: <RouteError /> },
       { path: '/incident-response', element: <ProtectedRoute><IncidentResponse /></ProtectedRoute>, errorElement: <RouteError /> },
       { path: '/copilot', element: <ProtectedRoute><Copilot /></ProtectedRoute>, errorElement: <RouteError /> },

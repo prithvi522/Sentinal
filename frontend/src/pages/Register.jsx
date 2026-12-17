@@ -19,7 +19,7 @@ export default function Register() {
       loginUser(data.access_token);
       const profile = await me(data.access_token);
       setUser(profile);
-      navigate('/');
+      navigate('/dashboard', { replace: true });
     } catch (err) {
       setError(err.response?.data?.detail || 'Registration failed');
     } finally {
@@ -39,7 +39,7 @@ export default function Register() {
           {loading ? 'Provisioning Account...' : 'Register'}
         </button>
         <p className="text-sm text-white/70">
-          Already have an account? <Link className="text-cyan" to="/login">Login</Link>
+          Already have an account? <Link className="text-cyan" to="/analyst/login">Security Analyst sign in</Link>
         </p>
       </form>
     </div>

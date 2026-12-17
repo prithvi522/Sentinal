@@ -7,6 +7,7 @@ from app.db.session import get_db
 from app.models.user import User
 from app.services.realtime.manager import live_capture
 from app.services.realtime.interface_approvals import interface_approval_sets
+from app.services.websocket_tickets import accept_ticketed_websocket
 
 router = APIRouter()
 require_live_capture_admin = require_role({"admin"})
@@ -46,7 +47,10 @@ async def stop(user: User = Depends(require_live_capture_admin)):
 
 @router.websocket("/ws")
 async def websocket(websocket: WebSocket):
-    await live_capture.ws.connect(websocket)
+    user_id = await accept_ticketed_websocket(websocket, {"admin", "analyst"})
+    if user_id is None:
+        return
+    await live_capture.ws.connect(websocket, user_id=user_id)
     try:
         await websocket.send_json({"type": "traffic_update", "payload": live_capture.overview()})
         while True:

@@ -19,6 +19,28 @@ from app.services.websocket_manager import ws_manager
 logger = logging.getLogger(__name__)
 
 
+def _is_administrator_activity(path: str, method: str) -> bool:
+    path = path.lower()
+    method = method.upper()
+    if path.startswith("/api/v1/admin/") or path.endswith("/configuration"):
+        return True
+    if any(marker in path for marker in (
+        "/live/interfaces/approval", "/live/start", "/live/stop", "/realtime/start", "/realtime/pause", "/realtime/stop",
+        "/security-center/mode", "/security-center/lockdown/", "/terminal/exec", "/attack-simulator/", "/simulate-attack",
+        "/unidirectional/demo/", "/unidirectional/benchmark", "/ai-ml/training", "/ai-ml/datasets/labels",
+        "/ai-ml/models/", "/threat-intelligence/imports", "/threat-intelligence/feeds/", "/threat-intelligence/correlations/run",
+        "/threat-intelligence/correlations/jobs/", "/threat-intelligence/retention/", "/incidents/correlation",
+        "/incidents/analysts", "/incidents/assignment", "/incidents/audit", "/performance/benchmarks/compare",
+        "/performance/benchmarks/", "/safety/verify", "/safety/hardware/evidence",
+    )):
+        return True
+    if path.endswith("/performance/benchmarks") and method in {"POST", "PUT", "DELETE"}:
+        return True
+    if path.endswith("/safety/runs/finalize") or ("/safety/runs/" in path and path.endswith("/finalize")):
+        return True
+    return False
+
+
 _request_windows: dict[str, list[float]] = defaultdict(list)
 
 
@@ -83,16 +105,18 @@ class SecurityMiddleware(BaseHTTPMiddleware):
             )
             session.commit()
             try:
-                await ws_manager.broadcast_json(
-                    {
-                        "channel": "module_status_update",
-                        "payload": {
-                            "module": request.url.path,
-                            "status_code": status_code,
-                            "request_path": request.url.path,
-                            "created_at": time.time(),
-                        },
-                    }
+                message = {
+                    "channel": "module_status_update",
+                    "payload": {
+                        "module": request.url.path,
+                        "status_code": status_code,
+                        "request_path": request.url.path,
+                        "created_at": time.time(),
+                    },
+                }
+                await ws_manager.broadcast_json_to_roles(
+                    message,
+                    {"admin"} if _is_administrator_activity(request.url.path, request.method) else {"admin", "analyst"},
                 )
             except Exception as exc:
                 logger.exception("Failed to broadcast websocket audit: %s", exc)

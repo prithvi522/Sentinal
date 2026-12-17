@@ -9,7 +9,10 @@ const page = await readFile(new URL('../src/pages/OneWaySafety.jsx', import.meta
 test('Feature 13 is registered at its dedicated protected route and navigation entry', () => {
   assert.match(app, /\/unidirectional-defense\/one-way-safety/);
   assert.match(app, /<OneWaySafety\s*\/>/);
-  assert.match(shell, /One-Way Safety Verification/);
+  assert.match(shell, /to: '\/unidirectional-defense\/one-way-safety', label: 'One-Way Safety Verification'/);
+  assert.match(app, /path: '\/admin\/dashboard', element: <ProtectedRoute requiredRole="admin"><Dashboard \/><\/ProtectedRoute>/);
+  assert.match(app, /path: '\/dashboard', element: <ProtectedRoute requiredRole="analyst"><Dashboard \/><\/ProtectedRoute>/);
+  assert.doesNotMatch(shell, /Breadcrumb|NAV_GROUPS|RoleNavigation/);
 });
 
 test('verification execution and hardware mutations require explicit administrator actions', () => {

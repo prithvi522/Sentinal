@@ -2,7 +2,7 @@ from fastapi import APIRouter, Depends
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
-from app.api.deps import get_current_user
+from app.api.deps import get_current_user, require_role
 from app.db.session import get_db
 from app.models.user import User
 from app.services.lockdown_controller import get_security_state, initiate_lockdown, release_lockdown, set_security_mode
@@ -11,6 +11,7 @@ from app.services.threat_predictor import predict_threat
 
 
 router = APIRouter()
+administrator = require_role({"admin"})
 
 
 class ModeRequest(BaseModel):
@@ -31,17 +32,17 @@ def state(_: User = Depends(get_current_user)):
 
 
 @router.post("/mode")
-async def mode(payload: ModeRequest, _: User = Depends(get_current_user)):
+async def mode(payload: ModeRequest, _: User = Depends(administrator)):
     return await set_security_mode(payload.mode)
 
 
 @router.post("/lockdown/initiate")
-async def lockdown(_: User = Depends(get_current_user)):
+async def lockdown(_: User = Depends(administrator)):
     return await initiate_lockdown()
 
 
 @router.post("/lockdown/release")
-async def release(_: User = Depends(get_current_user)):
+async def release(_: User = Depends(administrator)):
     return await release_lockdown()
 
 

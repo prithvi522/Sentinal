@@ -23,11 +23,13 @@ from app.services.unidirectional.encrypted_traffic import encrypted_traffic_engi
 from app.services.unidirectional.exfiltration_detection import exfiltration_detection_engine
 from app.services.unidirectional.ai_ml_engine import hybrid_ai_ml_engine
 from app.services.realtime.interface_approvals import interface_approval_sets
+from app.services.websocket_tickets import accept_ticketed_websocket
 
 
 router = APIRouter()
 live_capture.set_packet_sink(ddos_detection_engine.submit_packet_threadsafe)
 require_live_capture_admin = require_role({"admin"})
+require_simulation_admin = require_role({"admin"})
 
 
 def _load_live_interface_approvals(db: Session) -> dict:
@@ -402,7 +404,7 @@ def dataset_generate(_: User = Depends(get_current_user)):
     return {"flows": [traffic_engine.synthetic_flow(name) for name in SCENARIOS], "label": "synthetic-demo", "warning": "Synthetic traffic is for functional demonstrations only; it is not a trained-model accuracy dataset."}
 
 @router.post("/benchmark")
-async def benchmark(flows: int = 100, _: User = Depends(get_current_user)):
+async def benchmark(flows: int = 100, _: User = Depends(require_simulation_admin)):
     if not 1 <= flows <= 1000: raise HTTPException(status_code=422, detail="flows must be between 1 and 1000")
     return await traffic_engine.benchmark(flows)
 
@@ -417,7 +419,7 @@ def scenarios(_: User = Depends(get_current_user)):
 
 
 @router.post("/demo/start")
-async def start_demo(payload: DemoRequest, _: User = Depends(get_current_user)):
+async def start_demo(payload: DemoRequest, _: User = Depends(require_simulation_admin)):
     try:
         return await traffic_engine.start(payload.scenario, payload.speed)
     except ValueError as exc:
@@ -425,23 +427,26 @@ async def start_demo(payload: DemoRequest, _: User = Depends(get_current_user)):
 
 
 @router.post("/demo/pause")
-async def pause_demo(_: User = Depends(get_current_user)):
+async def pause_demo(_: User = Depends(require_simulation_admin)):
     return await traffic_engine.pause()
 
 
 @router.post("/demo/stop")
-async def stop_demo(_: User = Depends(get_current_user)):
+async def stop_demo(_: User = Depends(require_simulation_admin)):
     return await traffic_engine.stop()
 
 
 @router.post("/demo/reset")
-def reset_demo(_: User = Depends(get_current_user)):
+def reset_demo(_: User = Depends(require_simulation_admin)):
     return traffic_engine.reset()
 
 
 @router.websocket("/ws")
 async def traffic_socket(websocket: WebSocket):
-    await traffic_engine.ws.connect(websocket)
+    user_id = await accept_ticketed_websocket(websocket, {"admin"})
+    if user_id is None:
+        return
+    await traffic_engine.ws.connect(websocket, user_id=user_id)
     try:
         await websocket.send_json({"channel": "unidirectional_update", "payload": traffic_engine.overview()})
         while True:

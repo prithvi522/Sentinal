@@ -937,16 +937,19 @@ class IncidentService:
         }
 
     @staticmethod
-    def dashboard(db: Session) -> dict[str, Any]:
+    def dashboard(db: Session, *, assigned_analyst_id: int | None = None) -> dict[str, Any]:
         canonical = ManagedIncident.merged_into_incident_id.is_(None)
-        total = db.query(func.count(ManagedIncident.incident_id)).filter(canonical).scalar() or 0
-        by_status = dict(db.query(ManagedIncident.status, func.count(ManagedIncident.incident_id)).filter(canonical).group_by(ManagedIncident.status).all())
-        by_severity = dict(db.query(ManagedIncident.severity, func.count(ManagedIncident.incident_id)).filter(canonical).group_by(ManagedIncident.severity).all())
-        by_category = dict(db.query(ManagedIncident.category, func.count(ManagedIncident.incident_id)).filter(canonical).group_by(ManagedIncident.category).all())
-        unassigned = db.query(func.count(ManagedIncident.incident_id)).filter(
-            canonical, ManagedIncident.assigned_analyst_id.is_(None),
-        ).scalar() or 0
-        recent = db.query(ManagedIncident).filter(canonical).order_by(ManagedIncident.updated_at.desc()).limit(10).all()
+        visible = db.query(ManagedIncident).filter(canonical)
+        if assigned_analyst_id is not None:
+            visible = visible.filter(ManagedIncident.assigned_analyst_id == assigned_analyst_id)
+        total = visible.with_entities(func.count(ManagedIncident.incident_id)).scalar() or 0
+        by_status = dict(visible.with_entities(ManagedIncident.status, func.count(ManagedIncident.incident_id)).group_by(ManagedIncident.status).all())
+        by_severity = dict(visible.with_entities(ManagedIncident.severity, func.count(ManagedIncident.incident_id)).group_by(ManagedIncident.severity).all())
+        by_category = dict(visible.with_entities(ManagedIncident.category, func.count(ManagedIncident.incident_id)).group_by(ManagedIncident.category).all())
+        unassigned = 0 if assigned_analyst_id is not None else visible.filter(
+            ManagedIncident.assigned_analyst_id.is_(None),
+        ).count()
+        recent = visible.order_by(ManagedIncident.updated_at.desc()).limit(10).all()
         return {
             "state": "AVAILABLE" if total else "NO_INCIDENTS_AVAILABLE", "total_incidents": int(total),
             "new_incidents": int(by_status.get("NEW", 0)), "open_incidents": int(by_status.get("OPEN", 0)),

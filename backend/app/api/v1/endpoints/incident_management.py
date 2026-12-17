@@ -28,9 +28,18 @@ async def _publish_incident_refresh(incident_id: str, action: str) -> None:
     }, {"admin", "analyst"})
 
 
+def _require_incident_assignment(db: Session, incident_id: str, user: User) -> None:
+    """Hide incident records and mutations that are not assigned to this analyst."""
+    if user.role != "analyst":
+        return
+    row, _ = IncidentService._canonical_incident(db, incident_id)
+    if row is None or row.assigned_analyst_id != user.id:
+        raise HTTPException(status_code=404, detail="Incident was not found")
+
+
 @router.get("/dashboard")
-def dashboard(_: User = Depends(require_incident_user), db: Session = Depends(get_db)):
-    return IncidentService.dashboard(db)
+def dashboard(user: User = Depends(require_incident_user), db: Session = Depends(get_db)):
+    return IncidentService.dashboard(db, assigned_analyst_id=user.id if user.role == "analyst" else None)
 
 
 @router.get("/correlation-policy")
@@ -94,9 +103,11 @@ def list_incidents(limit: int = Query(50, ge=1, le=200), offset: int = Query(0, 
                    category: str | None = Query(None, min_length=1, max_length=128),
                    assigned_analyst_id: int | None = Query(None, ge=1),
                    start_time: datetime | None = Query(None), end_time: datetime | None = Query(None),
-                   _: User = Depends(require_incident_user), db: Session = Depends(get_db)):
+                   user: User = Depends(require_incident_user), db: Session = Depends(get_db)):
     if start_time and end_time and start_time > end_time:
         raise HTTPException(status_code=422, detail="start_time must be earlier than end_time")
+    if user.role == "analyst":
+        assigned_analyst_id = user.id
     return IncidentService.list_incidents(db, limit=limit, offset=offset, q=q, status=status,
         severity=severity, category=category, assigned_analyst_id=assigned_analyst_id,
         start_time=start_time, end_time=end_time)
@@ -112,7 +123,8 @@ def audit_history(incident_id: str, limit: int = Query(100, ge=1, le=500), offse
 
 
 @router.get("/{incident_id}/evidence")
-def evidence(incident_id: str, _: User = Depends(require_incident_user), db: Session = Depends(get_db)):
+def evidence(incident_id: str, user: User = Depends(require_incident_user), db: Session = Depends(get_db)):
+    _require_incident_assignment(db, incident_id, user)
     result = IncidentService.detail(db, incident_id)
     if result is None:
         raise HTTPException(status_code=404, detail="Incident was not found")
@@ -120,7 +132,8 @@ def evidence(incident_id: str, _: User = Depends(require_incident_user), db: Ses
 
 
 @router.get("/{incident_id}/alerts")
-def alerts(incident_id: str, _: User = Depends(require_incident_user), db: Session = Depends(get_db)):
+def alerts(incident_id: str, user: User = Depends(require_incident_user), db: Session = Depends(get_db)):
+    _require_incident_assignment(db, incident_id, user)
     result = IncidentService.detail(db, incident_id)
     if result is None:
         raise HTTPException(status_code=404, detail="Incident was not found")
@@ -128,7 +141,8 @@ def alerts(incident_id: str, _: User = Depends(require_incident_user), db: Sessi
 
 
 @router.get("/{incident_id}")
-def incident_detail(incident_id: str, _: User = Depends(require_incident_user), db: Session = Depends(get_db)):
+def incident_detail(incident_id: str, user: User = Depends(require_incident_user), db: Session = Depends(get_db)):
+    _require_incident_assignment(db, incident_id, user)
     result = IncidentService.detail(db, incident_id)
     if result is None:
         raise HTTPException(status_code=404, detail="Incident was not found")
@@ -151,6 +165,7 @@ async def assign_incident(incident_id: str, payload: IncidentAssignmentPayload,
 @router.patch("/{incident_id}/status")
 async def update_status(incident_id: str, payload: IncidentStatusPayload,
                         user: User = Depends(require_incident_user), db: Session = Depends(get_db)):
+    _require_incident_assignment(db, incident_id, user)
     try:
         row = IncidentService.change_status(db, incident_id, payload.status, user, payload.reason)
     except KeyError as exc:
@@ -164,6 +179,7 @@ async def update_status(incident_id: str, payload: IncidentStatusPayload,
 @router.post("/{incident_id}/notes", status_code=201)
 async def add_note(incident_id: str, payload: IncidentNotePayload,
                    user: User = Depends(require_incident_user), db: Session = Depends(get_db)):
+    _require_incident_assignment(db, incident_id, user)
     try:
         result = IncidentService.add_note(db, incident_id, user, payload.note)
     except KeyError as exc:
@@ -177,6 +193,7 @@ async def add_note(incident_id: str, payload: IncidentNotePayload,
 @router.post("/{incident_id}/evidence", status_code=201)
 async def add_evidence(incident_id: str, payload: IncidentEvidenceLinkPayload,
                        user: User = Depends(require_incident_user), db: Session = Depends(get_db)):
+    _require_incident_assignment(db, incident_id, user)
     try:
         row = IncidentService.add_evidence_reference(
             db, incident_id, payload.source_module, payload.source_record_id,

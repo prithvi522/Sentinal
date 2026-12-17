@@ -1,7 +1,7 @@
 from fastapi import APIRouter, Depends
 from sqlalchemy.orm import Session
 
-from app.api.deps import get_current_user
+from app.api.deps import get_current_user, require_role
 from app.db.session import get_db
 from app.models.threat_event import ThreatEvent
 from app.models.user import User
@@ -10,10 +10,11 @@ from app.services.websocket_manager import ws_manager
 
 
 router = APIRouter()
+administrator = require_role({"admin"})
 
 
 @router.get("/simulate-attack")
-async def simulate_attack(_: User = Depends(get_current_user), db: Session = Depends(get_db)):
+async def simulate_attack(_: User = Depends(administrator), db: Session = Depends(get_db)):
     event = generate_attack_event()
     ai_analysis = await build_ai_analysis(event)
     terminal_logs = build_terminal_logs(event)
@@ -49,5 +50,5 @@ async def simulate_attack(_: User = Depends(get_current_user), db: Session = Dep
         "terminal_logs": terminal_logs,
     }
 
-    await ws_manager.broadcast_json({"channel": "attack_simulation", "payload": payload})
+    await ws_manager.broadcast_json_to_roles({"channel": "attack_simulation", "payload": payload}, {"admin"})
     return payload

@@ -9,6 +9,7 @@ from app.utils.security import create_access_token, hash_password, verify_passwo
 
 
 router = APIRouter()
+_LOGIN_DENIED = "Invalid credentials or portal access denied"
 
 
 @router.post("/register", response_model=TokenResponse)
@@ -35,7 +36,10 @@ def register(payload: RegisterRequest, db: Session = Depends(get_db)):
 def login(payload: LoginRequest, db: Session = Depends(get_db)):
     user = db.query(User).filter(User.email == payload.email, User.is_active.is_(True)).first()
     if not user or not verify_password(payload.password, user.password_hash):
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid credentials")
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=_LOGIN_DENIED)
+
+    if payload.portal is not None and user.role != payload.portal:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=_LOGIN_DENIED)
 
     token = create_access_token(str(user.id), user.role)
     return TokenResponse(access_token=token)

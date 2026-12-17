@@ -2,14 +2,17 @@ from __future__ import annotations
 
 import json
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Depends
 from pydantic import BaseModel
 
 from app.db.session import SessionLocal, engine
+from app.api.deps import require_role
+from app.models.user import User
 from app.models.vulnerability import VulnerabilityScan
 from app.services.unidirectional import ingestion
 
 router = APIRouter()
+administrator = require_role({"admin"})
 
 
 class ExecRequest(BaseModel):
@@ -17,7 +20,7 @@ class ExecRequest(BaseModel):
 
 
 @router.post('/exec')
-def exec_command(req: ExecRequest):
+def exec_command(req: ExecRequest, _: User = Depends(administrator)):
     """Expose a small read-only status and scan-history view; this is not a shell."""
     command = req.command.strip().lower()
     if command in {'status', 'health'}:

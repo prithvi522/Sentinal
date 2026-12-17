@@ -1,6 +1,7 @@
 """Short-lived, single-use authentication tickets for browser WebSocket upgrades."""
 from __future__ import annotations
 
+import asyncio
 import secrets
 import threading
 import time
@@ -88,3 +89,16 @@ def active_user_roles(user_ids: list[int]) -> dict[int, str]:
         ).all()}
     finally:
         db.close()
+
+
+async def accept_ticketed_websocket(websocket, allowed_roles: set[str]) -> int | None:
+    """Accept a browser socket only after single-use ticket and active DB-role checks."""
+    if not is_allowed_browser_origin(websocket.headers.get("origin")):
+        await websocket.close(code=1008, reason="Origin is not allowed")
+        return None
+    user_id = websocket_ticket_store.consume(websocket.query_params.get("ticket"))
+    roles = await asyncio.to_thread(active_user_roles, [user_id] if user_id is not None else [])
+    if user_id is None or roles.get(user_id) not in allowed_roles:
+        await websocket.close(code=1008, reason="Authentication ticket is invalid or expired")
+        return None
+    return user_id

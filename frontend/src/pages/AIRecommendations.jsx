@@ -2,9 +2,12 @@ import { useState } from 'react';
 import { motion } from 'framer-motion';
 import { Lightbulb, ShieldAlert, ShieldX, Siren } from 'lucide-react';
 import AppShell from '../components/AppShell';
+import { useAuth } from '../context/AuthContext';
 import { getRecommendations, setSecurityMode } from '../lib/securityCenter';
 
 export default function AIRecommendations() {
+  const { user } = useAuth();
+  const isAdmin = user?.role === 'admin';
   const [telemetry, setTelemetry] = useState({});
   const fields = ['risk_score', 'malware_hits', 'active_threats'];
   const [result, setResult] = useState(null);
@@ -45,11 +48,13 @@ export default function AIRecommendations() {
             <button onClick={runRecommendations} disabled={loading} className="inline-flex items-center gap-2 rounded-lg bg-warning px-4 py-2 font-semibold text-black">
               <ShieldAlert size={16} /> {loading ? 'Generating...' : 'Generate Recommendations'}
             </button>
-            <div className="mt-4 flex flex-wrap gap-2">
-              {['SAFE', 'MONITORING', 'DEFENSE', 'LOCKDOWN'].map((mode) => (
-                <button key={mode} onClick={() => setMode(mode)} className="rounded-full border border-white/10 px-3 py-1 text-xs uppercase tracking-[0.2em] text-white/70 hover:bg-white/5">{mode}</button>
-              ))}
-            </div>
+            {isAdmin ? (
+              <div className="mt-4 flex flex-wrap gap-2">
+                {['SAFE', 'MONITORING', 'DEFENSE', 'LOCKDOWN'].map((mode) => (
+                  <button key={mode} onClick={() => setMode(mode)} className="rounded-full border border-white/10 px-3 py-1 text-xs uppercase tracking-[0.2em] text-white/70 hover:bg-white/5">{mode}</button>
+                ))}
+              </div>
+            ) : <p className="mt-4 text-sm text-white/50">Administrator access is required to change security mode.</p>}
           </motion.div>
 
           <motion.div initial={{ opacity: 0, y: 8 }} animate={{ opacity: 1, y: 0 }} className="glass-card p-4 border border-white/10">

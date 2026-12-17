@@ -6,18 +6,19 @@ import { api } from '../lib/api';
 import { useState, useEffect, useRef } from 'react';
 import { createAlertsSocket } from '../lib/socket';
 import { getEnterpriseDashboard } from '../lib/dashboard';
+import { dashboardPathForRole, loginPathForRole } from '../lib/authPortals';
 import AnimatedDataBackground from './AnimatedDataBackground';
 
 const navItems = [
-  { to: '/', label: 'Dashboard', icon: Shield },
+  { roleRoute: 'dashboard', label: 'Dashboard', icon: Shield },
   { to: '/new-ui', label: 'New UI', icon: Globe2 },
   { to: '/analyst', label: 'AI Analyst', icon: FlaskConical },
   { to: '/vulnerability-intelligence', label: 'Vuln Intel', icon: Database },
   { to: '/threat-intel', label: 'Threat Intel', icon: Radar },
   { to: '/prompt-firewall', label: 'Prompt Firewall', icon: Radar },
   { to: '/threat-hunter', label: 'Threat Hunter', icon: Siren },
-  { to: '/attack-simulator', label: 'Attack Simulator', icon: TriangleAlert },
-  { to: '/unidirectional-defense', label: 'Unidirectional Defense · SIH26145', icon: Waypoints },
+  { to: '/attack-simulator', label: 'Attack Simulator', icon: TriangleAlert, adminOnly: true },
+  { to: '/unidirectional-defense', label: 'Unidirectional Defense · SIH26145', icon: Waypoints, adminOnly: true },
   { to: '/unidirectional-defense/traffic-ingestion', label: 'Traffic Ingestion', icon: FileUp },
   { to: '/unidirectional-defense/network-features', label: 'Network Features', icon: Activity },
   { to: '/unidirectional-defense/ddos-detection', label: 'DDoS Detection', icon: ShieldAlert },
@@ -31,12 +32,19 @@ const navItems = [
   { to: '/unidirectional-defense/incident-management', label: 'Incident Management', icon: ScrollText },
   { to: '/unidirectional-defense/performance-evaluation', label: 'Performance Evaluation', icon: Gauge },
   { to: '/unidirectional-defense/one-way-safety', label: 'One-Way Safety Verification', icon: Cable },
+  { to: '/admin/users', label: 'User Management', icon: Shield, adminOnly: true },
+  { to: '/admin/network-management', label: 'Network Management', icon: Waypoints, adminOnly: true },
+  { to: '/admin/detection-management', label: 'Detection Management', icon: ShieldAlert, adminOnly: true },
+  { to: '/admin/audit-logs', label: 'Audit Logs', icon: ScrollText, adminOnly: true },
+  { to: '/terminal-console', label: 'Terminal Console', icon: ScanLine, adminOnly: true },
+  { to: '/analyst/live-monitoring', label: 'Live Monitoring', icon: Activity, analystOnly: true },
+  { to: '/analyst/security-alerts', label: 'Security Alerts', icon: Bell, analystOnly: true },
   { to: '/phishing-detector', label: 'Phishing', icon: ShieldAlert },
   { to: '/log-analyzer', label: 'Log Analyzer', icon: ScrollText },
   { to: '/malware-analyzer', label: 'Malware', icon: Biohazard },
   { to: '/threat-map', label: 'Threat Map', icon: Globe2 },
   { to: '/command-center', label: 'Command Center', icon: Zap },
-  { to: '/lockdown-mode', label: 'Lockdown', icon: Radio },
+  { to: '/lockdown-mode', label: 'Lockdown', icon: Radio, adminOnly: true },
   { to: '/voice-assistant', label: 'Voice Assistant', icon: Mic },
   { to: '/incident-response', label: 'Incident Response', icon: Shield },
   { to: '/copilot', label: 'Security Copilot', icon: Bot },
@@ -64,6 +72,11 @@ export default function AppShell({ children }) {
   const [alertsSocketStatus, setAlertsSocketStatus] = useState('DISCONNECTED');
   const [securityMode, setSecurityMode] = useState('MONITORING');
   const [clock, setClock] = useState(new Date());
+  const isAdmin = user?.role === 'admin';
+  const dashboardPath = dashboardPathForRole(user?.role) || '/dashboard';
+  const visibleNavItems = navItems
+    .filter((item) => (!item.adminOnly || isAdmin) && (!item.analystOnly || user?.role === 'analyst'))
+    .map((item) => item.roleRoute === 'dashboard' ? { ...item, to: dashboardPath } : item);
   const moduleRefreshHandle = useRef(0);
   const moduleRefreshQueued = useRef(false);
 
@@ -174,7 +187,7 @@ export default function AppShell({ children }) {
     loadModuleStatuses();
     const timer = window.setInterval(loadModuleStatuses, 30000);
     const socket = createAlertsSocket((evt) => {
-      if (evt?.channel === 'module_status_update' || evt?.channel === 'threat_alert' || evt?.channel === 'unidirectional_alert') {
+      if (evt?.channel === 'threat_alert' || evt?.channel === 'unidirectional_alert') {
         scheduleModuleReload();
       }
       if (evt?.channel === 'notification' && evt.payload) {
@@ -231,6 +244,12 @@ export default function AppShell({ children }) {
     }
   };
 
+  const handleLogout = () => {
+    const loginPath = loginPathForRole(user?.role);
+    logout();
+    navigate(loginPath, { replace: true });
+  };
+
   const statusIcon = (state) => {
     if (state === 'request_succeeded') return <CircleCheckBig size={16} className="text-cyan-300" />;
     if (state === 'request_failed') return <TriangleAlert size={16} className="text-amber-400" />;
@@ -270,8 +289,11 @@ export default function AppShell({ children }) {
     incident_response: '/incident-response',
     ai_copilot: '/copilot',
     threat_intel: '/threat-intel',
-    reporting: '/',
+    reporting: dashboardPath,
   };
+  const visibleModuleStatuses = moduleStatuses.filter((module) =>
+    isAdmin || !['attack_simulator', 'lockdown_mode'].includes(module.module)
+  );
 
   const activeModule = Object.entries(moduleRoutes).find(([, route]) => {
     if (route === '/') return location.pathname === '/';
@@ -286,7 +308,7 @@ export default function AppShell({ children }) {
     <div className={`h-screen overflow-hidden flex app-shell mode-${String(securityMode || 'monitoring').toLowerCase()}`}>
       <AnimatedDataBackground />
       <div className="fixed bottom-3 left-3 right-3 z-50 lg:hidden glass-card p-2 flex items-center justify-between gap-1">
-        {navItems.slice(0, 5).map((item) => (
+        {visibleNavItems.slice(0, 5).map((item) => (
           <NavLink
             key={item.to}
             to={item.to}
@@ -303,7 +325,7 @@ export default function AppShell({ children }) {
 
       <aside className={`relative z-10 hidden lg:flex h-screen min-h-0 overflow-y-auto overscroll-contain flex-col gap-4 p-4 border-r border-cyan/20 bg-black/25 backdrop-blur-xl transition-all duration-300 ${sidebarCollapsed ? 'w-24' : 'w-72'}`}>
         <div className="glass-card border border-cyan/15 p-3 flex items-center justify-between gap-3">
-          <Link to="/" className={`font-display text-cyan tracking-wider ${sidebarCollapsed ? 'text-base' : 'text-2xl'}`}>
+          <Link to={dashboardPath} className={`font-display text-cyan tracking-wider ${sidebarCollapsed ? 'text-base' : 'text-2xl'}`}>
             {sidebarCollapsed ? 'SAI' : 'SentinelAI OS'}
           </Link>
           <button
@@ -316,7 +338,7 @@ export default function AppShell({ children }) {
           </button>
         </div>
         <div className="space-y-2">
-          {navItems.map((item) => (
+          {visibleNavItems.map((item) => (
             <NavLink
               key={item.to}
               to={item.to}
@@ -336,7 +358,7 @@ export default function AppShell({ children }) {
           <p className="truncate">{user?.full_name}</p>
           <p className="text-white/70">{user?.role}</p>
         </div>
-        <button onClick={logout} className="mt-4 flex items-center justify-center gap-2 p-3 rounded-lg border border-danger/70 text-danger hover:bg-danger/10">
+        <button onClick={handleLogout} className="mt-4 flex items-center justify-center gap-2 p-3 rounded-lg border border-danger/70 text-danger hover:bg-danger/10">
           <LogOut size={16} />
           {!sidebarCollapsed ? 'Logout' : null}
         </button>
@@ -389,10 +411,12 @@ export default function AppShell({ children }) {
                 <Mic size={16} />
                 Voice
               </button>
-              <button onClick={() => navigate('/lockdown-mode')} className="inline-flex items-center gap-2 rounded-full border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-rose-100 hover:bg-rose-500/20 transition">
-                <Radio size={16} className="animate-pulse" />
-                Emergency Lockdown
-              </button>
+              {isAdmin && (
+                <button onClick={() => navigate('/lockdown-mode')} className="inline-flex items-center gap-2 rounded-full border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-rose-100 hover:bg-rose-500/20 transition">
+                  <Radio size={16} className="animate-pulse" />
+                  Emergency Lockdown
+                </button>
+              )}
               <div className="rounded-full border border-white/10 bg-black/25 px-3 py-1 text-xs uppercase tracking-[0.2em] text-white/70">
                 {user?.full_name || 'Operator'}
               </div>
@@ -411,11 +435,11 @@ export default function AppShell({ children }) {
             </div>
           </div>
           <div className="grid gap-2 sm:grid-cols-2 xl:grid-cols-6">
-            {moduleStatuses.length > 0 ? moduleStatuses.map((module) => (
+            {visibleModuleStatuses.length > 0 ? visibleModuleStatuses.map((module) => (
               <button
                 key={module.module}
                 type="button"
-                onClick={() => navigate(moduleRoutes[module.module] || '/')}
+                onClick={() => navigate(moduleRoutes[module.module] || dashboardPath)}
                 title={`Open ${module.label}`}
                 className={`rounded-xl border px-3 py-2 backdrop-blur-sm text-left transition hover:-translate-y-0.5 hover:shadow-lg ${statusTone(module.state)} ${activeModule === module.module ? 'ring-2 ring-cyan/60 shadow-neon scale-[1.01]' : ''}`}
               >

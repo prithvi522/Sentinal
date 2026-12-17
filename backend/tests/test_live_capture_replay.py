@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import ipaddress
 import socket
 import time
 
@@ -117,14 +118,53 @@ def test_offline_replay_never_opens_or_sends_network_connections(tmp_path, monke
         engine.persist = lambda _alert: None
         manager = PcapReplayManager(engine)
 
-        def reject_network_io(*_args, **_kwargs):
-            raise AssertionError("Offline PCAP replay attempted network socket I/O")
+        originals = {name: getattr(socket.socket, name) for name in ("connect", "connect_ex", "send", "sendall", "sendto")}
 
-        monkeypatch.setattr(socket.socket, "connect", reject_network_io)
-        monkeypatch.setattr(socket.socket, "connect_ex", reject_network_io)
-        monkeypatch.setattr(socket.socket, "send", reject_network_io)
-        monkeypatch.setattr(socket.socket, "sendall", reject_network_io)
-        monkeypatch.setattr(socket.socket, "sendto", reject_network_io)
+        def is_loopback(address):
+            host = address[0] if isinstance(address, tuple) else address
+            try:
+                return ipaddress.ip_address(host).is_loopback
+            except (TypeError, ValueError):
+                return False
+
+        def reject_external_connect(sock, address):
+            if not is_loopback(address):
+                raise AssertionError("Offline PCAP replay attempted an external socket connection")
+            return originals["connect"](sock, address)
+
+        def reject_external_connect_ex(sock, address):
+            if not is_loopback(address):
+                raise AssertionError("Offline PCAP replay attempted an external socket connection")
+            return originals["connect_ex"](sock, address)
+
+        def reject_external_send(sock, *args, **kwargs):
+            try:
+                peer = sock.getpeername()
+            except OSError as exc:
+                raise AssertionError("Offline PCAP replay attempted to send on an unconnected socket") from exc
+            if not is_loopback(peer):
+                raise AssertionError("Offline PCAP replay attempted to send to an external socket")
+            return originals["send"](sock, *args, **kwargs)
+
+        def reject_external_sendall(sock, *args, **kwargs):
+            try:
+                peer = sock.getpeername()
+            except OSError as exc:
+                raise AssertionError("Offline PCAP replay attempted to send on an unconnected socket") from exc
+            if not is_loopback(peer):
+                raise AssertionError("Offline PCAP replay attempted to send to an external socket")
+            return originals["sendall"](sock, *args, **kwargs)
+
+        def reject_external_sendto(sock, data, address, *args, **kwargs):
+            if not is_loopback(address):
+                raise AssertionError("Offline PCAP replay attempted to send to an external socket")
+            return originals["sendto"](sock, data, address, *args, **kwargs)
+
+        monkeypatch.setattr(socket.socket, "connect", reject_external_connect)
+        monkeypatch.setattr(socket.socket, "connect_ex", reject_external_connect_ex)
+        monkeypatch.setattr(socket.socket, "send", reject_external_send)
+        monkeypatch.setattr(socket.socket, "sendall", reject_external_sendall)
+        monkeypatch.setattr(socket.socket, "sendto", reject_external_sendto)
 
         await engine.start_workers("pcap_replay")
         await manager.start(

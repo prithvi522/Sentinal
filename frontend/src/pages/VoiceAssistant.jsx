@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { motion } from 'framer-motion';
 import { Mic, MicOff, Radio, Send, ShieldCheck } from 'lucide-react';
 import { useNavigate } from 'react-router-dom';
+import { useAuth } from '../context/AuthContext';
 import AppShell from '../components/AppShell';
 import { initiateLockdown } from '../lib/securityCenter';
 
@@ -12,18 +13,22 @@ const COMMANDS = [
   { label: 'Generate incident report', terms: ['incident report', 'incident response', 'generate report'], response: 'Opening incident response workflow.', action: '/incident-response' },
   { label: 'Show malware alerts', terms: ['malware alert', 'malware analyzer', 'show malware'], response: 'Displaying malware analyzer.', action: '/malware-analyzer' },
 ];
+const ANALYST_COMMANDS = COMMANDS.filter((command) => command.action !== 'lockdown');
 
 function normalizeCommand(value) {
   return value.toLowerCase().replace(/[^a-z0-9\s]/g, ' ').replace(/\s+/g, ' ').trim();
 }
 
-function findCommand(value) {
+function findCommand(value, commands = COMMANDS) {
   const normalized = normalizeCommand(value);
-  return COMMANDS.find((item) => item.terms.some((term) => normalized.includes(term)));
+  return commands.find((item) => item.terms.some((term) => normalized.includes(term)));
 }
 
 export default function VoiceAssistant() {
   const navigate = useNavigate();
+  const { user } = useAuth();
+  const isAdmin = user?.role === 'admin';
+  const availableCommands = isAdmin ? COMMANDS : ANALYST_COMMANDS;
   const recognitionRef = useRef(null);
   const [listening, setListening] = useState(false);
   const [transcript, setTranscript] = useState('');
@@ -39,7 +44,7 @@ export default function VoiceAssistant() {
   }
 
   async function executeCommand(text) {
-    const matched = findCommand(text);
+    const matched = findCommand(text, availableCommands);
     if (!matched) {
       const fallback = 'Command not recognized. Try a supported SOC phrase.';
       setResponse(fallback);
@@ -197,7 +202,7 @@ export default function VoiceAssistant() {
             </button>
           </div>
           <div className="mt-3 flex flex-wrap gap-2">
-            {COMMANDS.map((command) => (
+            {availableCommands.map((command) => (
               <button
                 key={command.label}
                 type="button"
@@ -226,7 +231,7 @@ export default function VoiceAssistant() {
               <p className="text-2xl text-lime-200 mt-2">{status}</p>
             </div>
             <div className="rounded-2xl border border-white/10 bg-black/25 p-3 terminal-box">
-              {COMMANDS.map((command) => (
+              {availableCommands.map((command) => (
                 <p key={command.label} className="text-lime-200">&gt; {command.label}</p>
               ))}
             </div>
@@ -234,7 +239,7 @@ export default function VoiceAssistant() {
               <ShieldCheck size={16} className="text-cyan" /> SpeechRecognition API only, no cloud AI.
             </div>
             <div className="rounded-2xl border border-white/10 bg-black/25 p-3 flex items-center gap-2 text-white/70 text-sm">
-              <Radio size={16} className="text-rose-300" /> Supports lockdown and navigation commands.
+              <Radio size={16} className="text-rose-300" /> {isAdmin ? 'Supports lockdown and navigation commands.' : 'Navigation commands are available; lockdown requires administrator access.'}
             </div>
           </div>
         </div>

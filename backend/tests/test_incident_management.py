@@ -145,6 +145,41 @@ def test_policy_is_unconfigured_until_admin_saves_and_routes_are_registered(inci
     assert ("/unidirectional/incidents/correlation/run", "POST") in registered
 
 
+def test_analyst_incident_workspace_is_scoped_to_assigned_cases(incident_env):
+    client, factory, current = incident_env
+    db = factory()
+    try:
+        db.add_all([
+            ManagedIncident(
+                incident_id="assigned-case", correlation_key="assigned-key", title="Assigned case",
+                category="SYN_FLOOD", categories=["SYN_FLOOD"], status="NEW", severity="HIGH",
+                evidence_summary={}, correlation_explanation={}, assigned_analyst_id=2,
+            ),
+            ManagedIncident(
+                incident_id="other-case", correlation_key="other-key", title="Other analyst case",
+                category="PORT_SCAN", categories=["PORT_SCAN"], status="NEW", severity="MEDIUM",
+                evidence_summary={}, correlation_explanation={}, assigned_analyst_id=3,
+            ),
+        ])
+        db.commit()
+    finally:
+        db.close()
+    current["user"] = User(id=2, email="incident-analyst@example.test", full_name="Analyst", password_hash="unused", role="analyst", is_active=True)
+
+    dashboard = client.get("/api/v1/unidirectional/incidents/dashboard")
+    assert dashboard.status_code == 200
+    assert dashboard.json()["total_incidents"] == 1
+    listing = client.get("/api/v1/unidirectional/incidents")
+    assert listing.status_code == 200
+    assert [item["incident_id"] for item in listing.json()["items"]] == ["assigned-case"]
+    assert client.get("/api/v1/unidirectional/incidents/assigned-case").status_code == 200
+    assert client.get("/api/v1/unidirectional/incidents/other-case").status_code == 404
+    assert client.get("/api/v1/unidirectional/incidents/other-case/evidence").status_code == 404
+    assert client.post("/api/v1/unidirectional/incidents/other-case/notes", json={"note": "A note from the wrong assigned account"}).status_code == 404
+    note = client.post("/api/v1/unidirectional/incidents/assigned-case/notes", json={"note": "Reviewed the packet evidence and attached references."})
+    assert note.status_code == 201, note.text
+
+
 def test_shared_flow_creates_one_incident_with_feature1_2_evidence_and_source_severity(incident_env):
     client, factory, _ = incident_env
     _configure(client, correlation_rules=["SHARED_FLOW_ID"])
@@ -321,6 +356,9 @@ def test_admin_analyst_permissions_workflow_reopen_notes_assignment_and_audit(in
     incident = client.get("/api/v1/unidirectional/incidents").json()["items"][0]
     incident_id = incident["incident_id"]
     assert client.get(f"/api/v1/unidirectional/incidents/{incident_id}/audit").status_code == 200
+    assigned = client.patch(f"/api/v1/unidirectional/incidents/{incident_id}/assignment",
+                            json={"analyst_id": 2, "reason": "Assign to the active analyst."})
+    assert assigned.status_code == 200 and assigned.json()["assigned_analyst"]["id"] == 2
 
     current["user"] = current["user"].__class__(id=2, email="incident-analyst@example.test", full_name="Analyst",
                                                    password_hash="unused", role="analyst", is_active=True)

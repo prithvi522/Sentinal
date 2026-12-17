@@ -53,7 +53,7 @@ async def initiate_lockdown(reason: str = "manual") -> dict:
     payload = {**state, "logs": logs}
     await ws_manager.broadcast_json({"channel": "security_mode_update", "payload": payload})
     await ws_manager.broadcast_json({"channel": "lockdown_state", "payload": payload})
-    await ws_manager.broadcast_json({"channel": "notification", "payload": {"title": "⚠ LOCKDOWN MODE", "message": "Emergency defense mode activated.", "tone": "critical"}})
+    await ws_manager.broadcast_json_to_roles({"channel": "notification", "payload": {"title": "⚠ LOCKDOWN MODE", "message": "Emergency defense mode activated.", "tone": "critical"}}, {"admin"})
     return payload
 
 

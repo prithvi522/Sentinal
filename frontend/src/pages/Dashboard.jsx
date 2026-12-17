@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import { motion } from 'framer-motion';
 import { Area, AreaChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
 import { useNavigate } from 'react-router-dom';
+import { useAuth } from '../context/AuthContext';
 import AppShell from '../components/AppShell';
 import KpiCard from '../components/KpiCard';
 import AlertTicker from '../components/AlertTicker';
@@ -25,6 +26,8 @@ function alertFromPayload(payload, simulated = false) {
 
 export default function Dashboard() {
   const navigate = useNavigate();
+  const { user } = useAuth();
+  const isAdmin = user?.role === 'admin';
   const [metrics, setMetrics] = useState(null);
   const [alerts, setAlerts] = useState([]);
   const [demoAlerts, setDemoAlerts] = useState([]);
@@ -117,7 +120,7 @@ export default function Dashboard() {
   const reportActions = [
     { label: 'Vulnerability Report', helper: 'Generate from the latest source scans', action: () => navigate('/analyst') },
     { label: 'Incident Report', helper: 'Package containment and recovery guidance', action: () => navigate('/incident-response') },
-    { label: 'Attack Simulator', helper: 'Launch a live AI attack demo', action: () => navigate('/attack-simulator') },
+    ...(isAdmin ? [{ label: 'Attack Simulator', helper: 'Launch a live AI attack demo', action: () => navigate('/attack-simulator') }] : []),
   ];
 
   const reportReadyCount = (metrics?.total_scans || 0) + (metrics?.recent_threats?.length || 0);
@@ -215,7 +218,7 @@ export default function Dashboard() {
               <KpiCard title="Vulnerabilities Detected" value={metrics.vulnerabilities_detected} accent="danger" subtitle="Not aggregated from scan findings yet" />
             </div>
 
-            <div className="glass-card content-surface p-4 flex flex-col md:flex-row md:items-center md:justify-between gap-4 border border-cyan/15">
+            {isAdmin && <div className="glass-card content-surface p-4 flex flex-col md:flex-row md:items-center md:justify-between gap-4 border border-cyan/15">
               <div>
                 <p className="text-xs uppercase tracking-[0.25em] text-white/40">AI Attack Simulator</p>
                 <h2 className="font-display text-2xl text-cyan mt-1">Launch live attack scenarios for demos and training</h2>
@@ -224,7 +227,7 @@ export default function Dashboard() {
               <button onClick={() => navigate('/attack-simulator')} className="px-4 py-2 rounded bg-warning text-black font-semibold shadow-lg shadow-warning/20">
                 Open Simulator
               </button>
-            </div>
+            </div>}
 
             <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
               <button onClick={() => navigate('/phishing-detector')} className="glass-card content-surface p-4 text-left border border-white/10 hover:border-cyan/40 transition">

@@ -1,9 +1,10 @@
 from fastapi import APIRouter
 
-from app.api.v1.endpoints import ai_ml_engine, attack_simulator, auth, botnet_detection, copilot, dashboard, ddos_detection, demo, dns_detection, encrypted_traffic, exfiltration_detection, incident_management, incidents, intelligence, log_analyzer, malware_analyzer, one_way_safety, performance_evaluation, phishing_detector, prompts, realtime, recon_detection, reports, security, security_center, threats, threat_intelligence_ioc, traffic_ingestion, unidirectional, websocket, terminal
+from app.api.v1.endpoints import admin_management, ai_ml_engine, attack_simulator, auth, botnet_detection, copilot, dashboard, ddos_detection, demo, dns_detection, encrypted_traffic, exfiltration_detection, incident_management, incidents, intelligence, log_analyzer, malware_analyzer, one_way_safety, performance_evaluation, phishing_detector, prompts, realtime, recon_detection, reports, security, security_center, threats, threat_intelligence_ioc, traffic_ingestion, unidirectional, websocket, terminal
 
 
 api_router = APIRouter()
+api_router.include_router(admin_management.router, prefix="/admin", tags=["administrator-management"])
 api_router.include_router(auth.router, prefix="/auth", tags=["auth"])
 api_router.include_router(security.router, prefix="/security", tags=["security"])
 api_router.include_router(intelligence.router, prefix="/intelligence", tags=["intelligence"])

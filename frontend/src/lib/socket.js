@@ -22,6 +22,19 @@ async function requestWebSocketTicket() {
   return data;
 }
 
+export async function createTicketedWebSocket(path) {
+  const { ticket } = await requestWebSocketTicket();
+  const configuredBase = import.meta.env?.VITE_WS_BASE_URL;
+  const scheme = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+  const url = configuredBase?.startsWith('ws://') || configuredBase?.startsWith('wss://')
+    ? new URL(configuredBase)
+    : new URL(`${scheme}//${window.location.host}${path}`);
+  if (configuredBase?.startsWith('ws://') || configuredBase?.startsWith('wss://')) url.pathname = path;
+  url.search = '';
+  url.searchParams.set('ticket', ticket);
+  return new WebSocket(url.toString());
+}
+
 export class AlertsSocketManager {
   constructor({
     getTicket = requestWebSocketTicket,

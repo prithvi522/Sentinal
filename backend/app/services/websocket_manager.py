@@ -22,8 +22,13 @@ class ConnectionManager:
         self._user_ids.pop(websocket, None)
 
     async def broadcast_json(self, message: dict) -> None:
+        connections = [(connection, self._user_ids.get(connection)) for connection in list(self.active_connections)]
+        user_ids = [user_id for _, user_id in connections if user_id is not None]
+        roles = await asyncio.to_thread(active_user_roles, user_ids)
         disconnected = []
-        for connection in list(self.active_connections):
+        for connection, user_id in connections:
+            if user_id is None or user_id not in roles:
+                continue
             try:
                 await connection.send_json(message)
             except Exception:

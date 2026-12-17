@@ -3,6 +3,7 @@ import { FileUp, Pause, Play, RotateCcw, ShieldCheck, Square } from 'lucide-reac
 import AppShell from '../components/AppShell';
 import KpiCard from '../components/KpiCard';
 import { api } from '../lib/api';
+import { createTicketedWebSocket } from '../lib/socket';
 
 const scenarios = [
   ['normal', 'Normal'], ['syn_flood', 'SYN Flood'], ['udp_amplification', 'UDP Amplification'],
@@ -120,8 +121,17 @@ export default function UnidirectionalTraffic() {
     let socket;
     let retry;
     let disposed = false;
-    const connect = () => {
-      socket = new WebSocket(`${window.location.protocol === 'https:' ? 'wss' : 'ws'}://${window.location.host}/api/v1/ws/unidirectional`);
+    let generation = 0;
+    const connect = async () => {
+      const attempt = ++generation;
+      try {
+        const authenticatedSocket = await createTicketedWebSocket('/api/v1/ws/unidirectional');
+        if (disposed || attempt !== generation) { authenticatedSocket.close(); return; }
+        socket = authenticatedSocket;
+      } catch {
+        if (!disposed) retry = window.setTimeout(connect, 1500);
+        return;
+      }
       socket.onopen = () => socket.send('subscribe');
       socket.onmessage = (event) => {
         try {
@@ -134,8 +144,8 @@ export default function UnidirectionalTraffic() {
       };
       socket.onclose = () => { if (!disposed) retry = window.setTimeout(connect, 1500); };
     };
-    connect();
-    return () => { disposed = true; window.clearTimeout(retry); socket?.close(); };
+    void connect();
+    return () => { disposed = true; generation += 1; window.clearTimeout(retry); socket?.close(); };
   }, []);
 
   const liveControl = async (operation) => {

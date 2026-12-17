@@ -154,6 +154,35 @@ def test_missing_invalid_and_reused_tickets_are_rejected(alert_socket_client):
     assert reused.value.code == 1008
 
 
+def test_unidirectional_stream_requires_an_active_ticketed_user(alert_socket_client):
+    client, current_user, factory = alert_socket_client
+    with pytest.raises(WebSocketDisconnect) as missing:
+        with client.websocket_connect("/api/v1/ws/unidirectional", headers={"Origin": _origin()}):
+            pass
+    assert missing.value.code == 1008
+
+    ticket = _ticket(client)
+    with client.websocket_connect(
+        f"/api/v1/ws/unidirectional?ticket={ticket}", headers={"Origin": _origin()},
+    ) as socket:
+        initial = socket.receive_json()
+        assert initial["channel"] == "unidirectional_update"
+
+    ticket = _ticket(client)
+    db = factory()
+    try:
+        db.query(User).filter(User.id == 1).update({User.role: "analyst"})
+        db.commit()
+    finally:
+        db.close()
+    with pytest.raises(WebSocketDisconnect) as wrong_role:
+        with client.websocket_connect(
+            f"/api/v1/ws/unidirectional?ticket={ticket}", headers={"Origin": _origin()},
+        ):
+            pass
+    assert wrong_role.value.code == 1008
+
+
 def test_ticket_endpoint_requires_authentication_and_allowed_origin(alert_socket_client):
     client, _, _ = alert_socket_client
     denied_origin = client.post(

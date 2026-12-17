@@ -3,8 +3,9 @@ import { Link, useNavigate } from 'react-router-dom';
 import { Eye, EyeOff, LockKeyhole, ShieldCheck, UserRound } from 'lucide-react';
 import { login, me } from '../lib/api';
 import { useAuth } from '../context/AuthContext';
+import { dashboardPathForRole, loginPathForRole, portalLoginPayload, roleMatchesPortal } from '../lib/authPortals';
 
-export default function Login() {
+export default function Login({ portal = 'analyst' }) {
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [loading, setLoading] = useState(false);
@@ -12,8 +13,22 @@ export default function Login() {
   const [showPassword, setShowPassword] = useState(false);
   const containerRef = useRef(null);
   const hackerRef = useRef(null);
-  const { loginUser, setUser } = useAuth();
+  const { loginUser, user, loading: authLoading } = useAuth();
   const navigate = useNavigate();
+  const dashboardPath = dashboardPathForRole(user?.role);
+  const isAdminPortal = portal === 'admin';
+  const portalTitle = isAdminPortal ? 'Administrator Portal' : 'Security Analyst Portal';
+  const palette = isAdminPortal
+    ? { accent: 'rgba(0, 229, 255, .92)', button: 'rgba(0, 235, 255, .18)', buttonHover: 'rgba(0, 235, 255, .25)', border: 'rgba(0, 200, 240, .32)' }
+    : { accent: 'rgba(190, 242, 100, .95)', button: 'rgba(163, 230, 53, .14)', buttonHover: 'rgba(163, 230, 53, .22)', border: 'rgba(163, 230, 53, .28)' };
+
+  useEffect(() => {
+    if (!authLoading && dashboardPath) navigate(dashboardPath, { replace: true });
+  }, [authLoading, dashboardPath, navigate]);
+
+  if (authLoading || dashboardPath) {
+    return <div className="min-h-screen grid place-items-center bg-[#040814] text-cyan">Authenticating secure channel...</div>;
+  }
 
   function normalizeError(err) {
     const detail = err.response?.data?.detail;
@@ -42,13 +57,22 @@ export default function Login() {
     setLoading(true);
     setError('');
     try {
-      const data = await login({ email, password });
-      loginUser(data.access_token);
+      const data = await login(portalLoginPayload(portal, { email, password }));
       const profile = await me(data.access_token);
-      setUser(profile);
-      navigate('/');
+      if (!roleMatchesPortal(portal, profile.role)) {
+        setError('Sign-in failed. Check your credentials and use the portal assigned to your account.');
+        return;
+      }
+      loginUser(data.access_token, profile);
+      navigate(dashboardPathForRole(profile.role), { replace: true });
     } catch (err) {
-      setError(normalizeError(err));
+      if (err.response?.status === 401) {
+        setError('Sign-in failed. Check your credentials and use the portal assigned to your account.');
+      } else if (err.response?.status === 429) {
+        setError('Too many sign-in attempts. Wait briefly, then try again.');
+      } else {
+        setError(normalizeError(err));
+      }
     } finally {
       setLoading(false);
     }
@@ -74,6 +98,7 @@ export default function Login() {
   return (
     <div
       ref={containerRef}
+      data-auth-portal={portal}
       className="min-h-screen w-full fixed inset-0 overflow-hidden"
       style={{
         background: '#020812'
@@ -260,7 +285,7 @@ AI ANALYSIS 01011010 00110110`}
           className="auth-login-card pointer-events-auto w-full"
           style={{
             background: 'linear-gradient(110deg, rgba(2, 12, 22, .34), rgba(2, 12, 22, .08))',
-            border: '1px solid rgba(0, 200, 240, .22)',
+            border: `1px solid ${palette.border}`,
             borderRadius: '14px',
             padding: '1.0rem 1.0rem',
             boxShadow: '0 0 28px rgba(0, 167, 200, .08), inset 0 0 30px rgba(0, 110, 145, .035)',
@@ -270,7 +295,7 @@ AI ANALYSIS 01011010 00110110`}
           {/* SentinelAI Logo & Branding */}
           <div className="mb-6 text-left">
             <div className="flex items-center gap-4 mb-3">
-              <div className="auth-shield" aria-hidden="true"><ShieldCheck size={42} strokeWidth={1.7} /></div>
+              <div className="auth-shield" aria-hidden="true" style={{ color: palette.accent, borderColor: palette.border }}><ShieldCheck size={42} strokeWidth={1.7} /></div>
               <div>
                 <h1 className="text-3xl font-bold tracking-wide" style={{ color: 'rgba(255, 255, 255, 0.98)' }}>
                   <span style={{ color: 'rgba(255, 255, 255, 0.95)' }}>Sentinel</span><span style={{ color: 'rgba(0, 229, 255, 0.95)' }}>AI</span><span style={{ color: 'rgba(242, 247, 250, 0.95)' }}> OS</span>
@@ -280,15 +305,15 @@ AI ANALYSIS 01011010 00110110`}
             </div>
             <p
               className="mt-5 text-xl uppercase tracking-[0.25em] mb-2 font-semibold"
-              style={{ color: 'rgba(0, 229, 255, 0.9)' }}
+              style={{ color: palette.accent }}
             >
-              Secure SOC Access
+              {portalTitle}
             </p>
             <p
               className="text-base"
               style={{ color: 'rgba(200, 200, 200, 0.68)' }}
             >
-              Authentication required to continue
+              Sign in with your existing SentinelAI account
             </p>
           </div>
 
@@ -298,18 +323,18 @@ AI ANALYSIS 01011010 00110110`}
             <div>
               <label
                 className="block text-xs uppercase tracking-wider font-semibold mb-2"
-                style={{ color: 'rgba(0, 235, 255, 0.7)' }}
+                style={{ color: palette.accent }}
               >
                 Username or Email
               </label>
-              <div className="relative"><UserRound size={20} className="absolute left-5 top-1/2 -translate-y-1/2 text-white/60 pointer-events-none" /><input type="email" placeholder="Enter your username or email" value={email} onChange={(e) => setEmail(e.target.value)} required className="auth-input w-full rounded-lg border text-sm transition-all duration-200" /></div>
+              <div className="relative"><UserRound size={20} className="absolute left-5 top-1/2 -translate-y-1/2 text-white/60 pointer-events-none" /><input type="email" autoComplete="username" placeholder="Enter your email" value={email} onChange={(e) => setEmail(e.target.value)} required className="auth-input w-full rounded-lg border text-sm transition-all duration-200" /></div>
             </div>
 
             {/* Password Input */}
             <div>
               <label
                 className="block text-xs uppercase tracking-wider font-semibold mb-2"
-                style={{ color: 'rgba(0, 235, 255, 0.7)' }}
+                style={{ color: palette.accent }}
               >
                 Password
               </label>
@@ -317,6 +342,7 @@ AI ANALYSIS 01011010 00110110`}
                 <LockKeyhole size={20} className="absolute left-5 top-1/2 -translate-y-1/2 text-white/60 pointer-events-none" />
                 <input
                   type={showPassword ? 'text' : 'password'}
+                  autoComplete="current-password"
                   placeholder="Enter your password"
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
@@ -328,7 +354,7 @@ AI ANALYSIS 01011010 00110110`}
                   onClick={() => setShowPassword(!showPassword)}
                   aria-label={showPassword ? 'Hide password' : 'Show password'}
                   className="absolute right-4 top-1/2 transform -translate-y-1/2 cursor-pointer transition-opacity hover:opacity-80"
-                  style={{ color: 'rgba(0, 235, 255, 0.6)' }}
+                  style={{ color: palette.accent }}
                 >
                   {showPassword ? <EyeOff size={21} /> : <Eye size={21} />}
                 </button>
@@ -355,7 +381,7 @@ AI ANALYSIS 01011010 00110110`}
             <label className="flex items-center gap-2.5 cursor-pointer">
               <input
                 type="checkbox"
-                style={{ accentColor: 'rgba(0, 235, 255, 0.7)' }}
+                style={{ accentColor: palette.accent }}
               />
               <span style={{ color: 'rgba(170, 170, 170, 0.8)' }}>
                 Remember this session
@@ -363,7 +389,7 @@ AI ANALYSIS 01011010 00110110`}
             </label>
             <Link
               to="/forgot-password"
-              style={{ color: 'rgba(0, 235, 255, 0.65)' }}
+              style={{ color: palette.accent }}
               className="hover:opacity-80 transition font-medium"
             >
               Forgot password?
@@ -376,25 +402,23 @@ AI ANALYSIS 01011010 00110110`}
             disabled={loading}
             className="w-full py-3 px-6 rounded-lg font-bold uppercase tracking-wider flex items-center justify-center gap-3 transition-all duration-300 mb-4 text-sm"
             style={{
-              background: loading
-                ? 'rgba(0, 235, 255, 0.15)'
-                : 'rgba(0, 235, 255, 0.18)',
-              color: 'rgba(0, 235, 255, 0.95)',
-              border: '1.5px solid rgba(0, 235, 255, 0.42)',
+              background: loading ? 'rgba(255,255,255,.06)' : palette.button,
+              color: palette.accent,
+              border: `1.5px solid ${palette.border}`,
               cursor: loading ? 'not-allowed' : 'pointer',
               boxShadow: '0 0 25px rgba(0, 220, 255, 0.12)',
               height: '56px'
             }}
             onMouseEnter={(e) => {
               if (!loading) {
-                e.target.style.background = 'rgba(0, 235, 255, 0.25)';
-                e.target.style.boxShadow = '0 0 35px rgba(0, 220, 255, 0.2)';
+                e.currentTarget.style.background = palette.buttonHover;
+                e.currentTarget.style.boxShadow = '0 0 35px rgba(0, 220, 255, 0.2)';
               }
             }}
             onMouseLeave={(e) => {
               if (!loading) {
-                e.target.style.background = 'rgba(0, 235, 255, 0.18)';
-                e.target.style.boxShadow = '0 0 25px rgba(0, 220, 255, 0.12)';
+                e.currentTarget.style.background = palette.button;
+                e.currentTarget.style.boxShadow = '0 0 25px rgba(0, 220, 255, 0.12)';
               }
             }}
           >
@@ -406,8 +430,8 @@ AI ANALYSIS 01011010 00110110`}
                   display: 'inline-block',
                   width: '14px',
                   height: '14px',
-                  border: '2px solid rgba(0, 235, 255, 0.2)',
-                  borderTop: '2px solid rgba(0, 235, 255, 0.8)',
+                  border: `2px solid ${palette.border}`,
+                  borderTop: `2px solid ${palette.accent}`,
                   borderRadius: '50%',
                   animation: 'spin 0.8s linear infinite'
                 }}
@@ -419,7 +443,7 @@ AI ANALYSIS 01011010 00110110`}
           <div
             className="h-px mb-4"
             style={{
-              background: 'linear-gradient(to right, transparent, rgba(0, 235, 255, 0.15), transparent)'
+              background: `linear-gradient(to right, transparent, ${palette.border}, transparent)`
             }}
           />
 
@@ -451,18 +475,16 @@ AI ANALYSIS 01011010 00110110`}
             🔒 All connections are encrypted and monitored
           </p>
 
-          {/* Register Link */}
-          <div className="text-center mt-3 text-xs">
-            <span style={{ color: 'rgba(160, 160, 160, 0.7)' }}>
-              No account?{' '}
-            </span>
+          <div className="mt-3 flex flex-wrap items-center justify-center gap-x-2 gap-y-1 text-xs">
+            <span style={{ color: 'rgba(160, 160, 160, 0.7)' }}>Use the portal assigned to your account.</span>
             <Link
-              to="/register"
-              className="hover:opacity-80 transition font-semibold"
-              style={{ color: 'rgba(0, 235, 255, 0.75)' }}
+              to={loginPathForRole(isAdminPortal ? 'analyst' : 'admin')}
+              className="font-semibold transition hover:opacity-80"
+              style={{ color: palette.accent }}
             >
-              Register
+              Switch to {isAdminPortal ? 'Analyst' : 'Administrator'} portal
             </Link>
+            {!isAdminPortal && <Link to="/register" className="font-semibold text-white/60 hover:text-white">Create analyst account</Link>}
           </div>
         </form>
       </div>

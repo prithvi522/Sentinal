@@ -1,4 +1,4 @@
-import { createContext, useContext, useEffect, useMemo, useState } from 'react';
+import { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
 import { api, me } from '../lib/api';
 
 const AuthContext = createContext(null);
@@ -7,42 +7,56 @@ export function AuthProvider({ children }) {
   const [user, setUser] = useState(null);
   const [loading, setLoading] = useState(true);
 
-  useEffect(() => {
+  const refreshUser = useCallback(async () => {
     const token = localStorage.getItem('sentinel_token');
     if (!token) {
-      setLoading(false);
-      return;
+      setUser(null);
+      return null;
     }
 
     api.defaults.headers.common.Authorization = `Bearer ${token}`;
+    try {
+      const profile = await me(token);
+      setUser(profile);
+      return profile;
+    } catch (error) {
+      localStorage.removeItem('sentinel_token');
+      delete api.defaults.headers.common.Authorization;
+      setUser(null);
+      throw error;
+    }
+  }, []);
 
-    me(token)
-      .then((data) => setUser(data))
-      .catch(() => {
-        localStorage.removeItem('sentinel_token');
-        delete api.defaults.headers.common.Authorization;
-        setUser(null);
-      })
-      .finally(() => setLoading(false));
+  useEffect(() => {
+    let active = true;
+    refreshUser()
+      .catch(() => {})
+      .finally(() => { if (active) setLoading(false); });
+    return () => { active = false; };
+  }, [refreshUser]);
+
+  const loginUser = useCallback((token, profile) => {
+    localStorage.setItem('sentinel_token', token);
+    api.defaults.headers.common.Authorization = `Bearer ${token}`;
+    setUser(profile || null);
+  }, []);
+
+  const logout = useCallback(() => {
+    localStorage.removeItem('sentinel_token');
+    delete api.defaults.headers.common.Authorization;
+    setUser(null);
   }, []);
 
   const value = useMemo(
     () => ({
       user,
       loading,
-      loginUser: (token, profile) => {
-        localStorage.setItem('sentinel_token', token);
-        api.defaults.headers.common.Authorization = `Bearer ${token}`;
-        setUser(profile || null);
-      },
-      logout: () => {
-        localStorage.removeItem('sentinel_token');
-        delete api.defaults.headers.common.Authorization;
-        setUser(null);
-      },
+      loginUser,
       setUser,
+      logout,
+      refreshUser,
     }),
-    [user, loading]
+    [user, loading, loginUser, logout, refreshUser]
   );
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
