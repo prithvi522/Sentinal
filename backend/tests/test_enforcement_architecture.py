@@ -24,6 +24,13 @@ from app.services.enforcement.providers import (
     WindowsLocalHostEnforcer,
     WindowsRemoteEndpointEnforcer,
 )
+from app.services.enforcement.windows_firewall import (
+    FirewallDirection,
+    FirewallProfile,
+    FirewallProtocol,
+    FirewallRuleSpec,
+    WindowsLocalFirewallPolicy,
+)
 
 
 def _policy(operation=AllowedOperation.TEMPORARY_LOCAL_HOST_ISOLATION):
@@ -65,7 +72,17 @@ def test_lifecycle_state_vocabulary_and_safe_transitions():
 
 
 def test_policy_is_strictly_typed_and_target_compatibility_is_provider_checked():
-    policy = _policy()
+    policy = WindowsLocalFirewallPolicy(
+        **_policy().model_dump(),
+        rules=(FirewallRuleSpec(
+            direction=FirewallDirection.OUTBOUND,
+            protocol=FirewallProtocol.TCP,
+            remote_networks=("198.51.100.10/32",),
+            destination_ports=(80,),
+            profiles=(FirewallProfile.PRIVATE,),
+            interface_aliases=("Ethernet",),
+        ),),
+    )
     assert policy.lease_seconds == 60
     with pytest.raises(ValidationError):
         EnforcementPolicy.model_validate({**policy.model_dump(), "unreviewed_shell": "powershell"})
@@ -78,10 +95,10 @@ def test_policy_is_strictly_typed_and_target_compatibility_is_provider_checked()
         display_name="Approved local host",
     )
     assert provider.validate_policy(target, policy).valid
-    incompatible = _policy(AllowedOperation.TEMPORARY_NETWORK_SEGMENT_ISOLATION)
-    result = provider.validate_policy(target, incompatible)
+    remote_target = target.model_copy(update={"target_type": TargetType.NETWORK_APPLIANCE})
+    result = provider.validate_policy(remote_target, policy)
     assert not result.valid
-    assert any(issue.code == "OPERATION_TARGET_MISMATCH" for issue in result.issues)
+    assert any(issue.code == "TARGET_TYPE_MISMATCH" for issue in result.issues)
 
 
 def test_providers_fail_closed_and_report_actual_unconfigured_state():

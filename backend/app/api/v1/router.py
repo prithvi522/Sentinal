@@ -1,6 +1,6 @@
 from fastapi import APIRouter
 
-from app.api.v1.endpoints import admin_management, ai_ml_engine, attack_simulator, auth, botnet_detection, copilot, dashboard, ddos_detection, demo, dns_detection, encrypted_traffic, exfiltration_detection, feature_demos, incident_management, incidents, intelligence, log_analyzer, malware_analyzer, one_way_safety, performance_evaluation, phishing_detector, prompts, realtime, recon_detection, reports, security, security_center, threats, threat_intelligence_ioc, traffic_ingestion, unidirectional, websocket, terminal
+from app.api.v1.endpoints import admin_management, ai_ml_engine, attack_simulator, auth, botnet_detection, copilot, dashboard, ddos_detection, demo, dns_detection, encrypted_traffic, exfiltration_detection, feature_demos, incident_management, incidents, intelligence, local_firewall_enforcement, log_analyzer, malware_analyzer, one_way_safety, performance_evaluation, phishing_detector, prompts, realtime, recon_detection, reports, security, security_center, threats, threat_intelligence_ioc, traffic_ingestion, unidirectional, websocket, terminal
 
 
 api_router = APIRouter()
@@ -22,6 +22,7 @@ api_router.include_router(phishing_detector.router, prefix="/phishing-detector",
 api_router.include_router(log_analyzer.router, prefix="/log-analyzer", tags=["log-analyzer"])
 api_router.include_router(malware_analyzer.router, prefix="/malware-analyzer", tags=["malware-analyzer"])
 api_router.include_router(security_center.router, prefix="/security-center", tags=["security-center"])
+api_router.include_router(local_firewall_enforcement.router, prefix="/enforcement/local-firewall", tags=["local-firewall-enforcement"])
 api_router.include_router(unidirectional.router, prefix="/unidirectional", tags=["unidirectional"])
 api_router.include_router(feature_demos.router, prefix="/unidirectional/demos", tags=["security-feature-demonstrations"])
 api_router.include_router(traffic_ingestion.router, prefix="/unidirectional", tags=["traffic-ingestion"])

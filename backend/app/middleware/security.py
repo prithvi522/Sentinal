@@ -32,6 +32,7 @@ def _is_administrator_activity(path: str, method: str) -> bool:
     if any(marker in path for marker in (
         "/live/interfaces/approval", "/live/start", "/live/stop", "/realtime/start", "/realtime/pause", "/realtime/stop",
         "/security-center/mode", "/security-center/lockdown/", "/terminal/exec", "/attack-simulator/", "/simulate-attack",
+        "/enforcement/local-firewall/",
         "/unidirectional/demo/", "/unidirectional/benchmark", "/ai-ml/training", "/ai-ml/datasets/labels",
         "/ai-ml/models/", "/threat-intelligence/imports", "/threat-intelligence/feeds/", "/threat-intelligence/correlations/run",
         "/threat-intelligence/correlations/jobs/", "/threat-intelligence/retention/", "/incidents/correlation",

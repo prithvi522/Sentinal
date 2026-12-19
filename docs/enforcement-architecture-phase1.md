@@ -2,11 +2,11 @@
 
 ## Scope and current status
 
-This is a design contract and a set of fail-closed provider placeholders. It does not integrate with the existing lockdown controller, security-center endpoints, UI, authentication, capture path, or database. No enforcement operation is implemented. The current existing lockdown page/controller must not be treated as verified host or network isolation.
+This document records the Phase 1 design contract. Phase 2 adds local Windows policy validation, preview orchestration, an admin-only API, and a typed helper boundary; it still does not integrate with the existing lockdown controller, security-center endpoints, UI, authentication, or capture path. No helper transport is installed, and apply remains fail-closed. The current existing lockdown page/controller must not be treated as verified host or network isolation. See [the Phase 2 provider guide](local-windows-firewall-phase2.md).
 
-| Provider | Phase 1 status | Reason |
+| Provider | Current status after Phase 2 | Reason |
 | --- | --- | --- |
-| Windows local host | `NOT_CONFIGURED` on Windows; `UNSUPPORTED` elsewhere | No separately reviewed and signed least-privilege firewall helper is configured. |
+| Windows local host | `NOT_CONFIGURED` on Windows; `UNSUPPORTED` elsewhere | Policy validation and preview orchestration exist, but no authenticated helper transport or atomic approval store is configured. |
 | Windows remote endpoint | `NOT_CONFIGURED` | No enrolled, mutually authenticated endpoint-agent service exists. |
 | Network appliance | `NOT_CONFIGURED` | No supported appliance/vendor/provider has been identified. |
 
@@ -54,7 +54,7 @@ Monitoring code has no enforcement provider reference. Detection events may be d
 9. `health_status()` — report provider health and exact reason.
 10. `retrieve_evidence(action_id)` — return integrity-protected evidence references.
 
-The three provider classes in `providers.py` implement only inert discovery, shape validation, and unavailable responses. They issue no commands, open no firewall interfaces, contact no remote system, and access no database. Their action methods always return `NOT_CONFIGURED` or `UNSUPPORTED`.
+The remote endpoint and appliance providers in `providers.py` remain inert discovery/validation placeholders. The local Windows provider is implemented in `windows_firewall.py`, but its default helper has no IPC transport and the existing audit schema has no atomic single-use approval claim. Thus the deployed API remains non-operational: it cannot change firewall rules and reports `NOT_CONFIGURED` until those independent prerequisites are reviewed and implemented.
 
 ### Policy and state schemas
 
@@ -148,7 +148,7 @@ No migration was made. A later phase likely needs additive tables for versioned 
 ## Phase 1 files
 
 - Added `backend/app/services/enforcement/contracts.py` — immutable schemas, state vocabulary/transitions, and provider protocol.
-- Added `backend/app/services/enforcement/providers.py` — non-operational fail-closed provider placeholders.
+- Added `backend/app/services/enforcement/providers.py` — provider exports and fail-closed remote/appliance placeholders (local Windows implementation added in Phase 2).
 - Added `backend/app/services/enforcement/__init__.py` — package exports.
 - Added `backend/tests/test_enforcement_architecture.py` — contract and fail-closed regression tests.
 - Added this document.

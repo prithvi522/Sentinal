@@ -1,12 +1,12 @@
-"""Fail-closed provider placeholders for the Phase 1 enforcement design.
+"""Fail-closed remote/appliance placeholders plus the local Windows provider export.
 
-These implementations intentionally perform no operating-system, network, or
-database operations. They exist so callers can discover that enforcement is not
-configured without confusing that state with successful enforcement.
+The Windows local-host provider is implemented in windows_firewall.py and remains
+non-operational by default without a separately authenticated helper and atomic
+audit store. The remote and appliance providers below perform no network, OS,
+or database operations.
 """
 from __future__ import annotations
 
-import platform
 from datetime import datetime, timezone
 from uuid import UUID
 
@@ -26,6 +26,7 @@ from app.services.enforcement.contracts import (
     ValidationIssue,
     ValidationResult,
 )
+from app.services.enforcement.windows_firewall import WindowsLocalHostEnforcer
 
 
 _OPERATION_TARGETS = {
@@ -133,23 +134,6 @@ class _NonOperationalProvider:
             code="PROVIDER_NOT_CONFIGURED",
             message=f"{operation.capitalize()} is unavailable: {self.unavailable_reason}",
         )
-
-
-class WindowsLocalHostEnforcer(_NonOperationalProvider):
-    """Placeholder for a future constrained Windows helper integration."""
-
-    provider_id = "windows-local-host"
-    target_type = TargetType.LOCAL_WINDOWS_HOST
-
-    def __init__(self) -> None:
-        if platform.system() != "Windows":
-            self.status = CapabilityStatus.UNSUPPORTED
-            self.unavailable_reason = "Local Windows enforcement is unsupported on this operating system."
-        else:
-            self.status = CapabilityStatus.NOT_CONFIGURED
-            self.unavailable_reason = (
-                "No separately reviewed, signed, least-privilege firewall helper is configured."
-            )
 
 
 class WindowsRemoteEndpointEnforcer(_NonOperationalProvider):
