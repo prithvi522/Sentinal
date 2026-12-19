@@ -2,9 +2,9 @@
 
 ## Implementation status
 
-This phase adds a policy validator, read-only preview orchestration, administrator-only API routes, and a strict protocol contract for a future separate helper. Automated tests use a mocked helper and do not touch Windows Firewall.
+Phase 2 introduced a policy validator, administrator-only API routes, and a strict protocol contract for a future separate helper. Phase 3 replaces the mock apply/readback test path with a hard non-operational guard: runtime requests never call even read-only helper operations or inspect Windows Firewall.
 
-**No Windows helper service, IPC transport, task scheduler rollback task, or native firewall integration is installed or implemented.** The API injects `UnavailableLocalFirewallHelper`; the audit adapter marks its approval store non-atomic. Consequently the provider reports `NOT_CONFIGURED`, and an apply request is refused before any OS mutation. `ACTIVE_VERIFIED` can only be observed in tests where a fake helper supplies matching readback; it is not enabled in this deployment.
+**No Windows helper service, IPC transport, task scheduler rollback task, or native firewall integration is installed or implemented.** The provider reports `NOT_CONFIGURED`. `/preview`, `/verify`, and `/rollback` return unavailable without helper calls. `/approvals` and `/request` persist administrator approval and single-use request state only; a successful claim becomes `REQUESTED` and can never imply `ACTIVE_VERIFIED`.
 
 The existing lockdown controller, security-center endpoints, and `LockdownMode.jsx` remain unchanged. Their application mode must not be represented as actual Windows Firewall enforcement.
 
@@ -14,12 +14,14 @@ Mounted at `/api/v1/enforcement/local-firewall`:
 
 | Method and path | Purpose |
 | --- | --- |
-| `GET /status` | Provider capability, authenticated helper state, firewall/profile/interface and rollback readiness. |
-| `POST /validate` | Validate the strict policy schema and local target binding. |
-| `POST /preview` | Read-only helper inspection, protected-path validation, exact proposed rule list, expiring preview. |
-| `POST /apply` | Requires preview ID and exact confirmation phrase; revalidates persisted preview and creates server-derived approval. It currently returns unavailable because helper and atomic approval storage are absent. |
-| `POST /verify/{action_id}` | Intended actual OS readback for a durable action. Unavailable without helper/action record. |
-| `POST /rollback/{action_id}` | Requires a fresh explicit administrator confirmation and durable action record. Unavailable without helper and atomic approval storage. |
+| `GET /status` | Reports the phase guard and unavailable capability without contacting a helper. |
+| `POST /validate` | Validates policy shape; it does not establish host identity or operational readiness. |
+| `POST /preview` | Returns `NOT_CONFIGURED`; actual host inspection is disabled. |
+| `POST /approvals` | Persists explicit administrator approval of an already persisted exact preview, with idempotency key and expiry. |
+| `POST /request` or `/apply` | Atomically consumes an approval into a `REQUESTED` record. The legacy `/apply` path does not apply rules. |
+| `GET /approvals/{approval_id}`, `POST /approvals/{approval_id}/cancel` | Retrieves or cancels a pending approval. |
+| `GET /operations/{operation_id}` | Retrieves durable request lifecycle metadata. |
+| `POST /verify/{action_id}`, `POST /rollback/{action_id}` | Return unavailable; no helper call or host read occurs. |
 
 All endpoints use the existing `require_role({"admin"})` dependency, which uses the active database user role. No detection, replay, ingestion, capture, or WebSocket module imports or calls this provider. The endpoints are not wired to alerts or automatic actions.
 
@@ -54,7 +56,7 @@ FastAPI must remain unprivileged. The helper must not accept requests from captu
 
 ## Audit and persistence
 
-The adapter reuses the existing `audit_logs` table and adds structured preview and approval events with administrator ID, caller IP, policy ID/digest, target/scope, confirmation, and rollback deadline when available. Existing audit rows are not cryptographically tamper-proof and the schema has no unique claim key or durable operation index. The adapter therefore sets `atomic_approval_claims = False`, and capability discovery disables enforcement. A future additive migration is needed for unique single-use preview/approval claims, durable full policy/action/lease mappings, recovery-task identity, and append-only evidence references. No migration was made.
+Phase 3 adds four tables through the explicit `ensure_local_enforcement_persistence(engine)` migration helper; the helper is not run automatically at app startup. It stores exact preview/policy digests, approval claims, operation lifecycle metadata, and ordered structured events. SQLite and PostgreSQL use a conditional transactional update; other dialects fail closed. SQLite foreign keys are enabled for the migrated engine. The migration and downgrade were exercised only on disposable local SQLite files. Existing `audit_logs`, users, and other records are not rewritten. Audit event ordering and state changes are transactionally consistent, but database administrators can alter the rows; this is not tamper-proof. Startup marks existing incomplete or formerly active operations `UNVERIFIED` only when the Phase 3 tables were separately migrated. Rollback deadlines remain metadata and no watchdog exists.
 
 ## Manual Windows integration test (not executed)
 

@@ -1,8 +1,134 @@
 """Small additive schema upgrades required by existing installations."""
-from sqlalchemy import MetaData, Table, inspect
-from sqlalchemy.schema import CreateTable
+from sqlalchemy import CheckConstraint, UniqueConstraint, event, func, inspect, select
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import SQLAlchemyError
+
+
+_ENFORCEMENT_SUPPORTED_DIALECTS = {"sqlite", "postgresql"}
+
+
+def _enable_sqlite_foreign_keys(dbapi_connection, _connection_record) -> None:
+    cursor = dbapi_connection.cursor()
+    cursor.execute("PRAGMA foreign_keys=ON")
+    cursor.close()
+
+
+def _enforcement_tables():
+    # Imported lazily so the ordinary Base.metadata.create_all call does not
+    # create these tables. The named migration below owns their lifecycle.
+    from app.models.enforcement import (
+        EnforcementApprovalRecord,
+        EnforcementAuditEvent,
+        EnforcementOperationRecord,
+        EnforcementPreviewRecord,
+    )
+
+    return (
+        EnforcementPreviewRecord.__table__,
+        EnforcementApprovalRecord.__table__,
+        EnforcementOperationRecord.__table__,
+        EnforcementAuditEvent.__table__,
+    )
+
+
+def ensure_local_enforcement_persistence(engine: Engine) -> None:
+    """Explicit additive migration for Phase 3 records, never Base.create_all."""
+    if engine.dialect.name not in _ENFORCEMENT_SUPPORTED_DIALECTS:
+        raise RuntimeError(
+            f"Local enforcement persistence is unsupported for database dialect {engine.dialect.name}."
+        )
+    if not inspect(engine).has_table("users"):
+        raise RuntimeError("Cannot create enforcement records before the users table exists.")
+    if engine.dialect.name == "sqlite":
+        if not event.contains(engine, "connect", _enable_sqlite_foreign_keys):
+            event.listen(engine, "connect", _enable_sqlite_foreign_keys)
+        # A connection may have been pooled before this migration installed
+        # the listener; enable enforcement on the migration connection too.
+        with engine.connect() as connection:
+            connection.exec_driver_sql("PRAGMA foreign_keys=ON")
+            connection.commit()
+
+    tables = _enforcement_tables()
+    try:
+        with engine.begin() as connection:
+            for table in tables:
+                table.create(bind=connection, checkfirst=True)
+    except SQLAlchemyError:
+        # Creation is idempotent. A concurrent startup may have created the
+        # same table; accept only if all expected structures now exist.
+        pass
+
+    inspector = inspect(engine)
+    for table in tables:
+        if not inspector.has_table(table.name):
+            raise RuntimeError(f"Enforcement schema migration did not create {table.name}.")
+        actual_columns = {item["name"] for item in inspector.get_columns(table.name)}
+        expected_columns = {column.name for column in table.columns}
+        if not expected_columns.issubset(actual_columns):
+            raise RuntimeError(f"Enforcement table {table.name} does not match the expected additive schema.")
+        expected_fks = {
+            (tuple(fk.parent.name for fk in constraint.elements), tuple(fk.target_fullname for fk in constraint.elements))
+            for constraint in table.foreign_key_constraints
+        }
+        actual_fks = {
+            (tuple(item["constrained_columns"]), tuple(f"{item['referred_table']}.{name}" for name in item["referred_columns"]))
+            for item in inspector.get_foreign_keys(table.name)
+        }
+        if not expected_fks.issubset(actual_fks):
+            raise RuntimeError(f"Enforcement table {table.name} is missing a required foreign key.")
+        expected_uniques = {
+            constraint.name for constraint in table.constraints
+            if isinstance(constraint, UniqueConstraint) and constraint.name
+        }
+        actual_uniques = {item.get("name") for item in inspector.get_unique_constraints(table.name)}
+        if not expected_uniques.issubset(actual_uniques):
+            raise RuntimeError(f"Enforcement table {table.name} is missing a required unique constraint.")
+        expected_checks = {
+            constraint.name for constraint in table.constraints
+            if isinstance(constraint, CheckConstraint) and constraint.name
+        }
+        actual_checks = {item.get("name") for item in inspector.get_check_constraints(table.name)}
+        if not expected_checks.issubset(actual_checks):
+            raise RuntimeError(f"Enforcement table {table.name} is missing a required check constraint.")
+        expected_indexes = {index.name for index in table.indexes}
+        actual_indexes = {item["name"] for item in inspector.get_indexes(table.name)}
+        if not expected_indexes.issubset(actual_indexes):
+            raise RuntimeError(f"Enforcement table {table.name} is missing a required index.")
+
+
+def downgrade_local_enforcement_persistence(engine: Engine, *, allow_data_loss: bool = False) -> None:
+    """Remove only Phase 3 tables; refuses non-empty tables by default."""
+    if engine.dialect.name not in _ENFORCEMENT_SUPPORTED_DIALECTS:
+        raise RuntimeError(
+            f"Local enforcement persistence is unsupported for database dialect {engine.dialect.name}."
+        )
+    tables = _enforcement_tables()
+    inspector = inspect(engine)
+    present = [table for table in tables if inspector.has_table(table.name)]
+    if not allow_data_loss:
+        with engine.connect() as connection:
+            non_empty = []
+            for table in present:
+                count = connection.execute(select(func.count()).select_from(table)).scalar_one()
+                if count:
+                    non_empty.append(table.name)
+        if non_empty:
+            raise RuntimeError(
+                "Refusing to remove non-empty enforcement tables: " + ", ".join(non_empty)
+            )
+    with engine.begin() as connection:
+        for table in reversed(present):
+            table.drop(bind=connection, checkfirst=True)
+
+
+def mark_persisted_enforcement_operations_unverified(engine: Engine, session_factory) -> int:
+    """Fail safe after restart when the separately migrated schema exists."""
+    if not inspect(engine).has_table("enforcement_operations"):
+        return 0
+    from app.services.enforcement.audit import SQLAlchemyEnforcementAuditStore
+
+    with session_factory() as session:
+        return SQLAlchemyEnforcementAuditStore(session).mark_interrupted_operations_unverified()
 
 
 def ensure_capture_directional_statistics_column(engine: Engine) -> None:

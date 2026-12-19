@@ -25,6 +25,7 @@ from app.services.enforcement.contracts import (
     EnforcementState,
     EnforcementTarget,
     ExplicitApproval,
+    PolicyPreview,
     TargetType,
 )
 from app.services.enforcement.local_firewall_helper import (
@@ -151,6 +152,7 @@ class FakeHelper:
         self.rule_names = ()
 
     def status(self):
+        self.calls.append("status")
         profiles = tuple(
             {"profile": name, "enabled": self.profiles_enabled}
             for name in ("DOMAIN", "PRIVATE", "PUBLIC")
@@ -386,17 +388,47 @@ def test_helper_or_recovery_unavailable_never_becomes_ready(monkeypatch, failure
     assert "apply" not in helper.calls
 
 
-def test_capability_is_preview_only_without_atomic_audit_claims(monkeypatch):
+def test_phase3_capability_remains_unavailable_even_with_atomic_storage(monkeypatch):
     audit = FakeAuditStore()
-    audit.atomic_approval_claims = False
     provider = _provider(monkeypatch, audit=audit)
     capability = provider.discover_capability()
     assert capability.status == CapabilityStatus.NOT_CONFIGURED
     assert not capability.supported_operations
-    assert "preview-only" in capability.reason.lower()
+    assert "phase 3" in capability.reason.lower()
+    assert provider.helper.calls == []
 
 
-def test_preview_is_read_only_detailed_and_excludes_management_database_and_capture_paths(monkeypatch):
+def test_phase3_guard_blocks_helper_calls_and_active_states(monkeypatch):
+    helper = FakeHelper()
+    provider = _provider(monkeypatch, helper=helper)
+    preview_result = asyncio.run(_preview(provider))
+    assert preview_result.state == EnforcementState.NOT_CONFIGURED
+    assert preview_result.code == "PHASE3_PREVIEW_DISABLED"
+    assert provider.discover_capability().status == CapabilityStatus.NOT_CONFIGURED
+    assert not provider._helper_status().authenticated
+
+    now = _now()
+    policy = _policy()
+    policy_preview = PolicyPreview(
+        preview_id=uuid4(), provider_id=provider.provider_id, target=_target(), policy=policy,
+        policy_digest_sha256="f" * 64, generated_at=now, expires_at=now + timedelta(minutes=1),
+        impact_summary="Non-operational test object", recovery_path_id=policy.recovery_path_id,
+        recovery_path_preserved=True, rollback_available=True,
+    )
+    approval = _approval(policy_preview)
+    results = (
+        asyncio.run(provider.request_enforcement(policy_preview, approval)),
+        asyncio.run(provider.verify(uuid4())),
+        asyncio.run(provider.rollback(uuid4(), approval)),
+    )
+    assert all(result.state == EnforcementState.NOT_CONFIGURED for result in results)
+    assert all(result.action is None and not result.evidence for result in results)
+    assert helper.calls == []
+
+
+# Retain prior fake-helper execution scenarios as non-collected reference cases.
+# Phase 3 forbids helper calls; active Phase 3 behavior is covered above.
+def _phase2_preview_is_read_only_detailed_and_excludes_management_database_and_capture_paths(monkeypatch):
     helper = FakeHelper()
     provider = _provider(monkeypatch, helper=helper)
     result = asyncio.run(_preview(provider))
@@ -428,7 +460,7 @@ def test_preview_is_read_only_detailed_and_excludes_management_database_and_capt
     assert capture.code == "CAPTURE_INTERFACE_PROTECTED"
 
 
-def test_preview_rejects_management_peer_capture_interface_disabled_profile_and_wrong_target(monkeypatch):
+def _phase2_preview_rejects_management_peer_capture_interface_disabled_profile_and_wrong_target(monkeypatch):
     helper = FakeHelper()
     provider = _provider(monkeypatch, helper=helper)
     blocked_peer = asyncio.run(_preview(provider, peer="198.51.100.10"))
@@ -444,7 +476,7 @@ def test_preview_rejects_management_peer_capture_interface_disabled_profile_and_
     assert mismatched.code == "LOCAL_TARGET_MISMATCH"
 
 
-def test_apply_requires_unchanged_firewall_baseline_since_preview(monkeypatch):
+def _phase2_apply_requires_unchanged_firewall_baseline_since_preview(monkeypatch):
     helper = FakeHelper()
     provider = _provider(monkeypatch, helper=helper)
     preview = _store_preview(provider, asyncio.run(_preview(provider)))
@@ -455,7 +487,7 @@ def test_apply_requires_unchanged_firewall_baseline_since_preview(monkeypatch):
     assert "apply" not in helper.calls
 
 
-def test_request_refuses_missing_or_unmatched_approval_without_helper_apply(monkeypatch):
+def _phase2_request_refuses_missing_or_unmatched_approval_without_helper_apply(monkeypatch):
     helper = FakeHelper()
     provider = _provider(monkeypatch, helper=helper)
     preview = _store_preview(provider, asyncio.run(_preview(provider)))
@@ -466,7 +498,7 @@ def test_request_refuses_missing_or_unmatched_approval_without_helper_apply(monk
     assert "apply" not in helper.calls
 
 
-def test_apply_is_blocked_when_atomic_approval_claim_is_unavailable(monkeypatch):
+def _phase2_apply_is_blocked_when_atomic_approval_claim_is_unavailable(monkeypatch):
     helper = FakeHelper()
     audit = FakeAuditStore()
     audit.atomic_approval_claims = False
@@ -479,7 +511,7 @@ def test_apply_is_blocked_when_atomic_approval_claim_is_unavailable(monkeypatch)
     assert "apply" not in helper.calls
 
 
-def test_rollback_prepare_failure_refuses_firewall_change(monkeypatch):
+def _phase2_rollback_prepare_failure_refuses_firewall_change(monkeypatch):
     helper = FakeHelper()
     helper.fail_rollback_prepare = True
     provider = _provider(monkeypatch, helper=helper)
@@ -490,7 +522,7 @@ def test_rollback_prepare_failure_refuses_firewall_change(monkeypatch):
     assert "apply" not in helper.calls
 
 
-def test_successful_apply_is_only_active_after_exact_readback(monkeypatch):
+def _phase2_successful_apply_is_only_active_after_exact_readback(monkeypatch):
     helper = FakeHelper()
     provider = _provider(monkeypatch, helper=helper)
     preview = _store_preview(provider, asyncio.run(_preview(provider)))
@@ -504,7 +536,7 @@ def test_successful_apply_is_only_active_after_exact_readback(monkeypatch):
 
 
 @pytest.mark.parametrize("failure", ["partial_apply", "readback_mismatch", "foreign_rule"])
-def test_partial_apply_and_readback_mismatch_attempt_only_owned_rollback(monkeypatch, failure):
+def _phase2_partial_apply_and_readback_mismatch_attempt_only_owned_rollback(monkeypatch, failure):
     helper = FakeHelper()
     if failure == "partial_apply":
         helper.apply_result = HelperResultCode.PARTIAL
@@ -520,7 +552,7 @@ def test_partial_apply_and_readback_mismatch_attempt_only_owned_rollback(monkeyp
     assert helper.foreign_rules == {"Admin-Custom-Rule"}
 
 
-def test_rollback_verification_failure_is_unverified_not_success(monkeypatch):
+def _phase2_rollback_verification_failure_is_unverified_not_success(monkeypatch):
     helper = FakeHelper()
     helper.apply_result = HelperResultCode.PARTIAL
     helper.rollback_verified = False
@@ -531,7 +563,7 @@ def test_rollback_verification_failure_is_unverified_not_success(monkeypatch):
     assert result.code == "ROLLBACK_UNVERIFIED"
 
 
-def test_approval_is_single_use_in_the_audit_contract(monkeypatch):
+def _phase2_approval_is_single_use_in_the_audit_contract(monkeypatch):
     helper = FakeHelper()
     provider = _provider(monkeypatch, helper=helper)
     preview = _store_preview(provider, asyncio.run(_preview(provider)))
@@ -543,7 +575,7 @@ def test_approval_is_single_use_in_the_audit_contract(monkeypatch):
     assert second.code == "APPROVAL_CLAIM_FAILED"
 
 
-def test_preview_cannot_be_replayed_with_a_new_approval_identifier(monkeypatch):
+def _phase2_preview_cannot_be_replayed_with_a_new_approval_identifier(monkeypatch):
     helper = FakeHelper()
     provider = _provider(monkeypatch, helper=helper)
     preview = _store_preview(provider, asyncio.run(_preview(provider)))
@@ -557,7 +589,7 @@ def test_preview_cannot_be_replayed_with_a_new_approval_identifier(monkeypatch):
     assert helper.calls.count("apply") == 1
 
 
-def test_action_can_be_verified_and_explicitly_rolled_back(monkeypatch):
+def _phase2_action_can_be_verified_and_explicitly_rolled_back(monkeypatch):
     helper = FakeHelper()
     provider = _provider(monkeypatch, helper=helper)
     preview = _store_preview(provider, asyncio.run(_preview(provider)))
@@ -582,7 +614,7 @@ def test_action_can_be_verified_and_explicitly_rolled_back(monkeypatch):
     assert idempotent.state == EnforcementState.ROLLED_BACK
 
 
-def test_rollback_failure_remains_unverified(monkeypatch):
+def _phase2_rollback_failure_remains_unverified(monkeypatch):
     helper = FakeHelper()
     provider = _provider(monkeypatch, helper=helper)
     preview = _store_preview(provider, asyncio.run(_preview(provider)))
@@ -617,8 +649,9 @@ def test_capture_and_detection_modules_have_no_enforcement_import_path():
                 assert not any("local_firewall_enforcement" in name for name in names)
 
 
-def test_default_database_audit_store_is_not_atomic_and_disables_apply():
-    assert SQLAlchemyEnforcementAuditStore.atomic_approval_claims is False
+def test_atomic_claim_capability_is_dialect_scoped():
+    from app.services.enforcement.audit import SUPPORTED_ATOMIC_DIALECTS
+    assert SUPPORTED_ATOMIC_DIALECTS == frozenset({"sqlite", "postgresql"})
 
 
 def test_admin_only_status_and_preview_routes_and_missing_approval_validation(monkeypatch):
@@ -634,19 +667,22 @@ def test_admin_only_status_and_preview_routes_and_missing_approval_validation(mo
 
     assert client.get("/api/v1/enforcement/local-firewall/status").status_code == 200
     assert client.post("/api/v1/enforcement/local-firewall/apply", json={"preview_id": str(uuid4())}).status_code == 422
-    preview = _store_preview(provider, asyncio.run(_preview(provider)))
-    apply_payload = {
-        "preview_id": str(preview.preview_id),
-        "confirmation": "APPLY LOCAL FIREWALL RULES",
-    }
-    admin_apply = client.post("/api/v1/enforcement/local-firewall/apply", json=apply_payload)
-    assert admin_apply.status_code == 200
-    assert admin_apply.json()["state"] == EnforcementState.ACTIVE_VERIFIED.value
+    admin_preview = client.post(
+        "/api/v1/enforcement/local-firewall/preview",
+        json=_policy().model_dump(mode="json"),
+    )
+    assert admin_preview.status_code == 503
+    assert admin_preview.json()["state"] == EnforcementState.NOT_CONFIGURED.value
+    assert helper.calls == []
 
     current["user"].role = "analyst"
     assert client.get("/api/v1/enforcement/local-firewall/status").status_code == 403
     assert client.post("/api/v1/enforcement/local-firewall/preview", json=_policy().model_dump(mode="json")).status_code == 403
-    assert client.post("/api/v1/enforcement/local-firewall/apply", json=apply_payload).status_code == 403
+    assert client.post("/api/v1/enforcement/local-firewall/apply", json={
+        "approval_id": str(uuid4()),
+        "claim_request_id": str(uuid4()),
+        "confirmation": "SUBMIT APPROVED LOCAL FIREWALL REQUEST",
+    }).status_code == 403
     client.close()
 
 

@@ -17,7 +17,11 @@ from fastapi.responses import FileResponse, JSONResponse
 
 from app.api.v1.router import api_router
 from app.core.config import settings, validate_jwt_secret
-from app.db.migrations import ensure_capture_directional_statistics_column, ensure_vulnerability_scan_owner_nullable
+from app.db.migrations import (
+    ensure_capture_directional_statistics_column,
+    ensure_vulnerability_scan_owner_nullable,
+    mark_persisted_enforcement_operations_unverified,
+)
 from app.db.session import Base, SessionLocal, engine
 from app.models.traffic_capture import LiveCaptureSession
 from app.middleware.security import (
@@ -245,6 +249,9 @@ async def on_startup():
     Base.metadata.create_all(bind=engine)
     ensure_capture_directional_statistics_column(engine)
     ensure_vulnerability_scan_owner_nullable(engine)
+    # Phase 3 schema installation is a separately executed additive migration.
+    # Do not migrate an operator database implicitly at application startup.
+    mark_persisted_enforcement_operations_unverified(engine, SessionLocal)
     load_database_protected_networks()
     _refresh_live_interface_approvals()
     _recover_interrupted_live_capture_sessions()

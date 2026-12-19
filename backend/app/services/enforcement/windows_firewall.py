@@ -191,6 +191,7 @@ class FirewallRulePreview(StrictContract):
 
 
 class WindowsFirewallPreview(PolicyPreview):
+    operation_id: UUID
     policy: WindowsLocalFirewallPolicy
     rules: tuple[FirewallRulePreview, ...] = Field(min_length=1, max_length=MAX_RULES_PER_POLICY)
     firewall_state_digest_sha256: str = Field(pattern=r"^[a-fA-F0-9]{64}$")
@@ -213,7 +214,11 @@ def canonical_sha256(value: Any) -> str:
 
 
 class WindowsLocalHostEnforcer:
-    """Provider orchestration; real changes require an external reviewed helper."""
+    """Non-operational Phase 3 provider boundary.
+
+    The helper protocol remains a future integration seam. This phase does not
+    call even read-only helper methods or inspect Windows Firewall state.
+    """
 
     provider_id = "windows-local-host"
     target_type = TargetType.LOCAL_WINDOWS_HOST
@@ -229,18 +234,12 @@ class WindowsLocalHostEnforcer:
         self.client_ip = client_ip
 
     def _helper_status(self) -> LocalHelperStatus:
-        try:
-            status = self.helper.status()
-        except Exception as exc:
-            return LocalHelperStatus(
-                authenticated=False,
-                protocol_version=HELPER_PROTOCOL_VERSION,
-                defender_firewall_available=False,
-                reason=f"Helper status check failed: {type(exc).__name__}",
-            )
-        if status.protocol_version != HELPER_PROTOCOL_VERSION:
-            return status.model_copy(update={"authenticated": False, "reason": "Helper protocol version mismatch."})
-        return status
+        return LocalHelperStatus(
+            authenticated=False,
+            protocol_version=HELPER_PROTOCOL_VERSION,
+            defender_firewall_available=False,
+            reason="Phase 3 does not invoke or inspect a Windows helper.",
+        )
 
     def discover_capability(self) -> ProviderCapabilities:
         if platform.system() != "Windows":
@@ -250,44 +249,15 @@ class WindowsLocalHostEnforcer:
                 status=CapabilityStatus.UNSUPPORTED,
                 reason="Local Windows Firewall enforcement is unsupported on this operating system.",
             )
-        status = self._helper_status()
-        reason = status.reason
-        if not status.authenticated:
-            reason = reason or "No authenticated local firewall helper is configured."
-        elif not status.defender_firewall_available:
-            reason = reason or "Windows Defender Firewall is unavailable according to the helper."
-        elif not status.rollback_service_ready or not status.max_lease_seconds:
-            reason = reason or "Independent rollback is unavailable."
-        elif not self.audit_store.durable or not self.audit_store.atomic_approval_claims:
-            reason = "Durable audit exists, but atomic single-use approval storage is unavailable; provider is preview-only."
-        else:
-            reason = None
-
-        ready = (
-            status.authenticated
-            and status.defender_firewall_available
-            and bool(status.local_target_id)
-            and bool(status.profiles)
-            and bool(status.approved_interface_aliases)
-            and bool(status.recovery_path_id)
-            and status.recovery_path_verified
-            and status.rollback_service_ready
-            and status.max_lease_seconds is not None
-            and self.audit_store.durable
-            and self.audit_store.atomic_approval_claims
-        )
         return ProviderCapabilities(
             provider_id=self.provider_id,
             target_type=self.target_type,
-            status=CapabilityStatus.AVAILABLE if ready else CapabilityStatus.NOT_CONFIGURED,
-            supported_operations=(
-                AllowedOperation.TEMPORARY_LOCAL_HOST_ISOLATION,
-                AllowedOperation.ROLLBACK,
-            ) if ready else (),
-            max_lease_seconds=min(status.max_lease_seconds or MAX_POLICY_LEASE_SECONDS, MAX_POLICY_LEASE_SECONDS) if ready else None,
-            independent_rollback=bool(ready and status.rollback_service_ready),
-            actual_state_readback=bool(ready and status.defender_firewall_available),
-            reason=reason,
+            status=CapabilityStatus.NOT_CONFIGURED,
+            supported_operations=(),
+            independent_rollback=False,
+            actual_state_readback=False,
+            reason=("Phase 3 is persistence-only. Helper calls, Windows Firewall inspection, "
+                    "apply, verification, and rollback are disabled pending a separate review."),
         )
 
     def validate_target(self, target: EnforcementTarget) -> ValidationResult:
@@ -296,12 +266,11 @@ class WindowsLocalHostEnforcer:
             issues.append(ValidationIssue(code="TARGET_TYPE_MISMATCH", message="Only the local Windows host is supported.", field="target_type"))
         if target.provider_id != self.provider_id:
             issues.append(ValidationIssue(code="PROVIDER_ID_MISMATCH", message="Target provider ID does not match the local Windows provider.", field="provider_id"))
-        if platform.system() == "Windows":
-            status = self._helper_status()
-            if status.local_target_id and target.target_id != status.local_target_id:
-                issues.append(ValidationIssue(code="TARGET_ID_MISMATCH", message="Target ID does not identify the local host reported by the helper.", field="target_id"))
-        else:
+        if platform.system() != "Windows":
             issues.append(ValidationIssue(code="UNSUPPORTED_PLATFORM", message="Local Windows Firewall is not available on this operating system."))
+        # A target's host identity cannot be verified without an OS/helper
+        # read. The API therefore reports capability as unavailable and never
+        # treats this structural validation as target authorization.
         return ValidationResult(valid=not issues, issues=tuple(issues))
 
     def validate_policy(self, target: EnforcementTarget, policy: EnforcementPolicy) -> ValidationResult:
@@ -328,127 +297,25 @@ class WindowsLocalHostEnforcer:
     ) -> WindowsFirewallOperationResult:
         if platform.system() != "Windows":
             return self._result(EnforcementState.UNSUPPORTED, "UNSUPPORTED_PLATFORM", "Local Windows Firewall is unsupported on this operating system.")
-        capability = self.discover_capability()
-        status = self._helper_status()
-        if not status.authenticated or not status.defender_firewall_available:
-            return self._result(EnforcementState.NOT_CONFIGURED, "HELPER_UNAVAILABLE", status.reason or "Authenticated Windows firewall helper is unavailable.", helper_reason=status.reason)
-        if not status.local_target_id or status.local_target_id != target.target_id:
-            return self._result(EnforcementState.NOT_CONFIGURED, "LOCAL_HOST_ID_UNVERIFIED", "The helper did not authenticate the requested local host identity.")
-        if not self.audit_store.durable:
-            return self._result(EnforcementState.NOT_CONFIGURED, "AUDIT_UNAVAILABLE", "Durable preview audit storage is unavailable.")
-        if not management_peer:
-            return self._result(EnforcementState.NOT_CONFIGURED, "MANAGEMENT_PEER_REQUIRED", "The current management peer address is required to protect recovery connectivity.")
-        try:
-            peer = ipaddress.ip_address(management_peer)
-        except ValueError:
-            return self._result(EnforcementState.FAILED, "INVALID_MANAGEMENT_PEER", "The current management peer address is not a valid IP address.")
-        validation = self.validate_policy(target, policy)
-        if not validation.valid:
-            return self._result(EnforcementState.FAILED, "INVALID_POLICY", "; ".join(issue.message for issue in validation.issues))
-
-        operation_id = uuid4()
-        try:
-            snapshot = await asyncio.to_thread(self.helper.inspect, operation_id)
-        except Exception as exc:
-            return self._result(EnforcementState.UNVERIFIED, "FIREWALL_INSPECTION_FAILED", f"Read-only firewall inspection failed: {type(exc).__name__}.")
-        if snapshot.operation_id != operation_id:
-            return self._result(EnforcementState.UNVERIFIED, "HELPER_RESPONSE_MISMATCH", "Read-only helper response did not match the request ID.")
-        if snapshot.host_target_id != target.target_id:
-            return self._result(EnforcementState.FAILED, "LOCAL_TARGET_MISMATCH", "Helper inspection did not identify the requested local host.")
-        if not snapshot.defender_firewall_available:
-            return self._result(EnforcementState.NOT_CONFIGURED, "FIREWALL_UNAVAILABLE", "Windows Defender Firewall is unavailable.")
-        profile_names = {profile.profile for profile in snapshot.profiles if profile.enabled}
-        needed_profiles = {profile.value for rule in policy.rules for profile in rule.profiles}
-        if not needed_profiles.issubset(profile_names):
-            return self._result(EnforcementState.FAILED, "FIREWALL_PROFILE_DISABLED", "One or more requested firewall profiles are disabled; the rule effect cannot be verified.")
-        approved_interfaces = set(snapshot.approved_interface_aliases)
-        capture_interfaces = set(snapshot.capture_interface_aliases)
-        try:
-            protected_networks = tuple(ipaddress.ip_network(value, strict=True) for value in snapshot.protected_remote_networks)
-        except ValueError:
-            return self._result(EnforcementState.UNVERIFIED, "HELPER_PROTECTED_NETWORKS_INVALID", "Helper returned invalid protected management or database networks.")
-        for rule in policy.rules:
-            requested = set(rule.interface_aliases)
-            if not requested.issubset(approved_interfaces):
-                return self._result(EnforcementState.FAILED, "INTERFACE_NOT_APPROVED", "A requested firewall interface is not explicitly approved by the helper.")
-            if requested & capture_interfaces:
-                return self._result(EnforcementState.FAILED, "CAPTURE_INTERFACE_PROTECTED", "Firewall rules may not target the receive-only monitoring capture interface.")
-            for raw_network in rule.remote_networks:
-                network = ipaddress.ip_network(raw_network, strict=True)
-                if peer.version == network.version and peer in network:
-                    return self._result(EnforcementState.FAILED, "RECOVERY_PEER_WOULD_BE_BLOCKED", "A proposed rule would block the current administrator management peer.")
-                if any(network.version == protected.version and network.overlaps(protected) for protected in protected_networks):
-                    return self._result(EnforcementState.FAILED, "PROTECTED_CONNECTIVITY_WOULD_BE_BLOCKED", "A proposed rule overlaps a helper-protected management or service network.")
-        if not snapshot.recovery_path_verified or snapshot.recovery_path_id != policy.recovery_path_id:
-            return self._result(EnforcementState.UNVERIFIED, "RECOVERY_PATH_UNVERIFIED", "The configured recovery path was not verified by the helper.")
-        if not status.rollback_service_ready or not status.max_lease_seconds or policy.lease_seconds > status.max_lease_seconds:
-            return self._result(EnforcementState.NOT_CONFIGURED, "INDEPENDENT_ROLLBACK_UNAVAILABLE", "A verified independent rollback mechanism with sufficient lease capacity is unavailable.")
-
-        preview_id = uuid4()
-        rule_previews: list[FirewallRulePreview] = []
-        for index, rule in enumerate(policy.rules, start=1):
-            rule_name = f"SentinelAI-{preview_id.hex}-{index:02d}"
-            if rule_name in snapshot.current_owned_rule_names:
-                return self._result(EnforcementState.FAILED, "OWNED_RULE_COLLISION", "A SentinelAI rule with the generated operation ID already exists; no rule will be overwritten.")
-            port_interpretation = "local destination ports" if rule.direction == FirewallDirection.INBOUND else "remote destination ports"
-            impact = (
-                f"Block {rule.direction.value.lower()} {rule.protocol.value} traffic for {', '.join(rule.remote_networks)} "
-                f"on profiles {', '.join(profile.value for profile in rule.profiles)} and interfaces {', '.join(rule.interface_aliases)}."
-            )
-            rule_previews.append(FirewallRulePreview(
-                rule_name=rule_name,
-                direction=rule.direction,
-                protocol=rule.protocol,
-                remote_networks=rule.remote_networks,
-                destination_ports=rule.destination_ports,
-                port_interpretation=port_interpretation,
-                profiles=rule.profiles,
-                interface_aliases=rule.interface_aliases,
-                expected_impact=impact,
-            ))
-
-        generated_at = datetime.now(timezone.utc)
-        policy_digest = canonical_sha256(policy.model_dump(mode="json"))
-        readback = EvidenceReference(
-            evidence_id=f"snapshot-{operation_id.hex}",
-            kind=EvidenceKind.LOCAL_FIREWALL_BASELINE_READBACK,
-            provider_id=self.provider_id,
-            digest_sha256=snapshot.state_digest_sha256,
-            recorded_at=snapshot.observed_at,
-        )
-        preview = WindowsFirewallPreview(
-            preview_id=preview_id,
-            provider_id=self.provider_id,
-            target=target,
-            policy=policy,
-            policy_digest_sha256=policy_digest,
-            generated_at=generated_at,
-            expires_at=generated_at + timedelta(seconds=PREVIEW_LIFETIME_SECONDS),
-            impact_summary="; ".join(item.expected_impact for item in rule_previews),
-            recovery_path_id=policy.recovery_path_id,
-            recovery_path_preserved=True,
-            rollback_available=True,
-            evidence=(readback,),
-            rules=tuple(rule_previews),
-            firewall_state_digest_sha256=snapshot.state_digest_sha256,
-            helper_protocol_version=HELPER_PROTOCOL_VERSION,
-            rollback_mechanism="independent Windows helper lease watchdog",
-            protected_management_peer=str(peer),
-            current_profiles=tuple(sorted(profile_names)),
-        )
-        return WindowsFirewallOperationResult(
-            state=EnforcementState.PREVIEW_READY,
-            code="PREVIEW_READY",
-            message="Read-only Windows Firewall inspection succeeded. This preview changes no firewall state.",
-            preview=preview,
-            windows_preview=preview,
-            proposed_rule_names=tuple(rule.rule_name for rule in rule_previews),
-            helper_reason=capability.reason,
+        return self._result(
+            EnforcementState.NOT_CONFIGURED,
+            "PHASE3_PREVIEW_DISABLED",
+            "Phase 3 does not inspect Windows Firewall or call a helper. A host-state preview requires a separately reviewed future phase.",
         )
 
     async def request_enforcement(
         self, preview: PolicyPreview, approval: ExplicitApproval,
     ) -> WindowsFirewallOperationResult:
+        # Phase 3 intentionally has no execution path, regardless of platform,
+        # helper injection, persisted approval, or test doubles.
+        return self._result(
+            EnforcementState.NOT_CONFIGURED,
+            "PHASE3_OPERATIONAL_GUARD",
+            "Approval persistence does not invoke the helper or change Windows Firewall state.",
+        )
+        # Future implementation remains below for review context only. The
+        # unconditional guard above must be removed only in a separately
+        # approved operational phase.
         if platform.system() != "Windows":
             return self._result(EnforcementState.UNSUPPORTED, "UNSUPPORTED_PLATFORM", "Local Windows Firewall is unsupported on this operating system.")
         if not self.audit_store.durable or not self.audit_store.atomic_approval_claims:
@@ -689,6 +556,11 @@ class WindowsLocalHostEnforcer:
         )
 
     async def verify(self, action_id: UUID) -> WindowsFirewallOperationResult:
+        return self._result(
+            EnforcementState.NOT_CONFIGURED,
+            "PHASE3_VERIFICATION_DISABLED",
+            "Phase 3 does not call a helper or read Windows Firewall state.",
+        )
         if platform.system() != "Windows":
             return self._result(EnforcementState.UNSUPPORTED, "UNSUPPORTED_PLATFORM", "Local Windows Firewall is unsupported on this operating system.")
         stored = self.audit_store.load_action(action_id)
@@ -734,6 +606,11 @@ class WindowsLocalHostEnforcer:
         )
 
     async def rollback(self, action_id: UUID, approval: ExplicitApproval) -> WindowsFirewallOperationResult:
+        return self._result(
+            EnforcementState.NOT_CONFIGURED,
+            "PHASE3_ROLLBACK_DISABLED",
+            "Phase 3 does not call a helper, schedule rollback, or change Windows Firewall state.",
+        )
         if platform.system() != "Windows":
             return self._result(EnforcementState.UNSUPPORTED, "UNSUPPORTED_PLATFORM", "Local Windows Firewall is unsupported on this operating system.")
         if not self.audit_store.durable or not self.audit_store.atomic_approval_claims:
