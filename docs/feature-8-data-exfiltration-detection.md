@@ -1,4 +1,4 @@
-# SIH26145 Feature 8: Data Exfiltration Detection
+# Feature 8: Data Exfiltration Detection
 
 Feature 8 is a passive, independent transfer-anomaly engine. It reports
 measured suspicious transfer indicators; a large or unusual transfer is not

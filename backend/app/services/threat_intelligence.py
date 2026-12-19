@@ -2,13 +2,13 @@ from __future__ import annotations
 
 import asyncio
 import ipaddress
+import logging
+import re
 import time
 from dataclasses import dataclass
-import logging
-
-import httpx
 
 from app.core.config import settings
+from app.services.safe_external_http import ProviderRequestError, safe_reputation_request
 
 logger = logging.getLogger(__name__)
 
@@ -69,10 +69,12 @@ class ThreatIntelligence:
 
     @staticmethod
     def _provider_for_sources(sources: dict, upstream_configured: bool) -> str:
-        upstream_sources = {name: payload for name, payload in sources.items() if name in {"virustotal", "threatfox", "abuseipdb", "shodan"} and payload is not None}
-        if upstream_sources:
-            return "enriched"
-        return "unavailable"
+        upstream_sources = {
+            name: payload
+            for name, payload in sources.items()
+            if name in {"virustotal", "threatfox", "abuseipdb", "shodan"} and payload is not None
+        }
+        return "enriched" if upstream_sources else "unavailable"
 
     @staticmethod
     def _basic_ip_profile(ip: str, user_agent: str | None = None) -> ThreatIntelResult:
@@ -88,6 +90,47 @@ class ThreatIntelligence:
             is_vpn=None,
             sources={},
         )
+
+    @staticmethod
+    def _safe_domain_path(indicator: str) -> str:
+        """Encode a DNS name as a path segment and reject URL/path syntax."""
+        try:
+            domain = indicator.rstrip(".").encode("idna").decode("ascii").lower()
+        except (AttributeError, UnicodeError) as exc:
+            raise ProviderRequestError("domain indicator is invalid") from exc
+        if not domain or len(domain) > 253:
+            raise ProviderRequestError("domain indicator is invalid")
+        labels = domain.split(".")
+        if any(
+            not label
+            or len(label) > 63
+            or re.fullmatch(r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?", label) is None
+            for label in labels
+        ):
+            raise ProviderRequestError("domain indicator is invalid")
+        return domain
+
+    @staticmethod
+    def _safe_provider_error(exc: Exception) -> str:
+        # ProviderRequestError contains only fixed local validation/status text.
+        # Other exceptions can contain response bodies, URLs, or request headers.
+        return str(exc) if isinstance(exc, ProviderRequestError) else "provider request failed"
+
+    @staticmethod
+    def _log_provider_failure(provider: str, exc: Exception) -> None:
+        # Never log indicators, URLs, response bodies, exception strings, or keys.
+        logger.warning("%s reputation lookup unavailable (%s)", provider, type(exc).__name__)
+
+    @staticmethod
+    def _set_provider_status(sources: dict, failures: dict[str, str], configured: bool) -> None:
+        if failures:
+            sources["status"] = {"providers": failures}
+        elif not any(name in sources for name in ("virustotal", "threatfox", "abuseipdb", "shodan")):
+            sources["status"] = {
+                "reason": "Configured provider status could not be verified; no provider response was received."
+                if configured
+                else "No threat intelligence provider is configured."
+            }
 
     @staticmethod
     async def enrich_ip(ip: str, user_agent: str | None = None) -> dict:
@@ -107,103 +150,103 @@ class ThreatIntelligence:
         result = ThreatIntelligence._basic_ip_profile(ip, user_agent=user_agent)
         sources = result.sources
         threatfox_endpoint = ThreatIntelligence._threatfox_endpoint()
-        upstream_configured = bool(settings.virustotal_api_key or settings.abuseipdb_api_key or settings.shodan_api_key or threatfox_endpoint)
+        upstream_configured = bool(
+            settings.virustotal_api_key or settings.abuseipdb_api_key or settings.shodan_api_key or threatfox_endpoint
+        )
 
         if not ThreatIntelligence._can_use_external_reputation(ip):
-            result.sources["status"] = {"reason": "External reputation lookup was skipped because the IP is invalid or non-global."}
+            result.sources["status"] = {
+                "reason": "External reputation lookup was skipped because the IP is invalid or non-global."
+            }
             payload = result.as_dict()
             payload["provider"] = "unavailable"
             payload["provider_reason"] = "No verified reputation result is available for this IP."
             ThreatIntelligence._ip_cache[cache_key] = (now, payload)
             return payload
 
+        failures: dict[str, str] = {}
+
+        async def lookup(provider: str, url: str, **kwargs) -> dict | None:
+            try:
+                return await safe_reputation_request(provider, url, **kwargs)
+            except Exception as exc:
+                failures[provider] = ThreatIntelligence._safe_provider_error(exc)
+                ThreatIntelligence._log_provider_failure(provider, exc)
+                return None
+
         async def enrich_sources() -> None:
-            timeout = httpx.Timeout(2.0, connect=1.0, read=2.0, write=2.0, pool=1.0)
-            async with httpx.AsyncClient(timeout=timeout) as client:
-                if settings.virustotal_api_key:
-                    try:
-                        response = await client.get(
-                            f"https://www.virustotal.com/api/v3/ip_addresses/{ip}",
-                            headers={"x-apikey": settings.virustotal_api_key},
-                        )
-                        if response.status_code == 200:
-                            payload = response.json().get("data", {}).get("attributes", {})
-                            sources["virustotal"] = payload
-                            malicious_count = int(payload.get("last_analysis_stats", {}).get("malicious", 0) or 0)
-                            result.threat_reputation_score = min(100, malicious_count * 20)
-                            result.malicious = malicious_count > 0
-                    except httpx.TimeoutException:
-                        logger.info("VirusTotal lookup timed out for %s", ip)
-                    except Exception as exc:
-                        logger.warning("VirusTotal lookup failed for %s: %s", ip, exc)
+            if settings.virustotal_api_key:
+                payload = await lookup(
+                    "virustotal",
+                    f"https://www.virustotal.com/api/v3/ip_addresses/{ip}",
+                    api_key=settings.virustotal_api_key,
+                )
+                if payload is not None:
+                    attributes = payload.get("data", {}).get("attributes", {})
+                    if isinstance(attributes, dict):
+                        sources["virustotal"] = attributes
+                        analysis_stats = attributes.get("last_analysis_stats", {})
+                        malicious_count = int(analysis_stats.get("malicious", 0) or 0) if isinstance(analysis_stats, dict) else 0
+                        result.threat_reputation_score = min(100, malicious_count * 20)
+                        result.malicious = malicious_count > 0
 
-                if threatfox_endpoint:
-                    try:
-                        response = await client.post(
-                            threatfox_endpoint,
-                            json={"query": "search_ioc", "search_term": ip},
-                            headers={"Content-Type": "application/json"},
-                        )
-                        if response.status_code == 200:
-                            payload = response.json()
-                            sources["threatfox"] = payload
-                            if isinstance(payload, dict):
-                                matches = payload.get("data", []) if isinstance(payload.get("data"), list) else payload.get("data") or []
-                                if matches:
-                                    result.threat_reputation_score = max(result.threat_reputation_score or 0, 60)
-                                    result.malicious = True
-                                    result.indicators.append("threatfox_ioc_match")
-                    except httpx.TimeoutException:
-                        logger.info("ThreatFox lookup timed out for %s", ip)
-                    except Exception as exc:
-                        logger.warning("ThreatFox lookup failed for %s: %s", ip, exc)
+            if threatfox_endpoint:
+                payload = await lookup(
+                    "threatfox",
+                    threatfox_endpoint,
+                    method="POST",
+                    json_body={"query": "search_ioc", "search_term": ip},
+                )
+                if payload is not None:
+                    sources["threatfox"] = payload
+                    matches = payload.get("data", []) if isinstance(payload.get("data"), list) else payload.get("data") or []
+                    if matches:
+                        result.threat_reputation_score = max(result.threat_reputation_score or 0, 60)
+                        result.malicious = True
+                        result.indicators.append("threatfox_ioc_match")
 
-                if settings.abuseipdb_api_key:
-                    try:
-                        response = await client.get(
-                            "https://api.abuseipdb.com/api/v2/check",
-                            params={"ipAddress": ip, "maxAgeInDays": 90, "verbose": "true"},
-                            headers={"Key": settings.abuseipdb_api_key, "Accept": "application/json"},
-                        )
-                        if response.status_code == 200:
-                            payload = response.json().get("data", {})
-                            sources["abuseipdb"] = payload
-                            abuse_score = int(float(payload.get("abuseConfidenceScore", 0)))
-                            result.threat_reputation_score = max(result.threat_reputation_score or 0, abuse_score)
-                            result.malicious = abuse_score >= 50 or result.malicious is True
-                    except httpx.TimeoutException:
-                        logger.info("AbuseIPDB lookup timed out for %s", ip)
-                    except Exception as exc:
-                        logger.warning("AbuseIPDB lookup failed for %s: %s", ip, exc)
+            if settings.abuseipdb_api_key:
+                payload = await lookup(
+                    "abuseipdb",
+                    "https://api.abuseipdb.com/api/v2/check",
+                    params={"ipAddress": ip, "maxAgeInDays": 90, "verbose": "true"},
+                    api_key=settings.abuseipdb_api_key,
+                )
+                if payload is not None:
+                    data = payload.get("data", {})
+                    if isinstance(data, dict):
+                        sources["abuseipdb"] = data
+                        abuse_score = int(float(data.get("abuseConfidenceScore", 0)))
+                        result.threat_reputation_score = max(result.threat_reputation_score or 0, abuse_score)
+                        result.malicious = abuse_score >= 50 or result.malicious is True
 
-                if settings.shodan_api_key:
-                    try:
-                        response = await client.get(
-                            f"https://api.shodan.io/shodan/host/{ip}",
-                            params={"key": settings.shodan_api_key},
-                        )
-                        if response.status_code == 200:
-                            payload = response.json()
-                            sources["shodan"] = payload
-                            result.asn = payload.get("asn", result.asn)
-                            result.country = payload.get("country_name", result.country)
-                            # Shodan host data supplies observed ASN/location metadata, not a reputation score.
-                    except httpx.TimeoutException:
-                        logger.info("Shodan lookup timed out for %s", ip)
-                    except Exception as exc:
-                        logger.warning("Shodan lookup failed for %s: %s", ip, exc)
+            if settings.shodan_api_key:
+                payload = await lookup(
+                    "shodan",
+                    f"https://api.shodan.io/shodan/host/{ip}",
+                    api_key=settings.shodan_api_key,
+                )
+                if payload is not None:
+                    sources["shodan"] = payload
+                    result.asn = payload.get("asn", result.asn)
+                    result.country = payload.get("country_name", result.country)
+                    # Shodan host data supplies observed ASN/location metadata, not a reputation score.
 
         try:
             await asyncio.wait_for(enrich_sources(), timeout=5.0)
         except TimeoutError:
-            logger.warning("Threat intel enrichment timed out for %s; returning fallback profile", ip)
+            failures.setdefault("request", "provider enrichment timed out")
+            logger.warning("Threat intelligence enrichment timed out")
 
+        ThreatIntelligence._set_provider_status(sources, failures, upstream_configured)
         payload = result.as_dict()
         payload["provider"] = ThreatIntelligence._provider_for_sources(sources, upstream_configured)
         if payload["provider"] == "unavailable":
-            payload["provider_reason"] = (
-                "Configured provider status could not be verified; no provider response was received."
-                if upstream_configured else "No threat intelligence provider is configured."
+            status = sources.get("status", {})
+            provider_failures = status.get("providers", {}) if isinstance(status, dict) else {}
+            payload["provider_reason"] = status.get("reason") or next(
+                iter(provider_failures.values()),
+                "Configured provider status could not be verified; no provider response was received.",
             )
         ThreatIntelligence._ip_cache[cache_key] = (time.monotonic(), payload)
         return payload
@@ -221,60 +264,65 @@ class ThreatIntelligence:
 
         score: int | None = None
         indicators: list[str] = []
-
-        sources = {}
+        sources: dict = {}
+        failures: dict[str, str] = {}
         threatfox_endpoint = ThreatIntelligence._threatfox_endpoint()
-        async with httpx.AsyncClient(timeout=httpx.Timeout(5.0, connect=2.0, read=5.0, write=3.0, pool=2.0)) as client:
+        upstream_configured = bool(settings.virustotal_api_key or threatfox_endpoint)
+
+        async def lookup(provider: str, url: str, **kwargs) -> dict | None:
+            try:
+                return await safe_reputation_request(provider, url, **kwargs)
+            except Exception as exc:
+                failures[provider] = ThreatIntelligence._safe_provider_error(exc)
+                ThreatIntelligence._log_provider_failure(provider, exc)
+                return None
+
+        async def analyze() -> None:
+            nonlocal score
             if kind == "domain" and settings.virustotal_api_key:
                 try:
-                    response = await client.get(
-                        f"https://www.virustotal.com/api/v3/domains/{indicator}",
-                        headers={"x-apikey": settings.virustotal_api_key},
-                    )
-                    if response.status_code == 200:
-                        payload = response.json().get("data", {}).get("attributes", {})
-                        sources["virustotal"] = payload
-                        stats = payload.get("last_analysis_stats", {}) if isinstance(payload, dict) else {}
-                        malicious_count = int(stats.get("malicious", 0) or 0)
-                        suspicious_count = int(stats.get("suspicious", 0) or 0)
-                        total = sum(int(value or 0) for value in stats.values())
-                        source_score = round(100 * (malicious_count + suspicious_count) / total) if total else None
-                        score = max(score or 0, source_score) if source_score is not None else score
-                        if malicious_count or suspicious_count:
-                            indicators.append("virustotal_domain_detection")
-                except httpx.TimeoutException:
-                    logger.info("VirusTotal domain lookup timed out for %s", indicator)
-                except Exception as exc:
-                    logger.warning("VirusTotal domain lookup failed for %s: %s", indicator, exc)
+                    safe_domain = ThreatIntelligence._safe_domain_path(indicator)
+                    url = f"https://www.virustotal.com/api/v3/domains/{safe_domain}"
+                except ProviderRequestError as exc:
+                    failures["virustotal"] = ThreatIntelligence._safe_provider_error(exc)
+                else:
+                    payload = await lookup("virustotal", url, api_key=settings.virustotal_api_key)
+                    if payload is not None:
+                        attributes = payload.get("data", {}).get("attributes", {})
+                        if isinstance(attributes, dict):
+                            sources["virustotal"] = attributes
+                            stats = attributes.get("last_analysis_stats", {})
+                            stats = stats if isinstance(stats, dict) else {}
+                            malicious_count = int(stats.get("malicious", 0) or 0)
+                            suspicious_count = int(stats.get("suspicious", 0) or 0)
+                            total = sum(int(value or 0) for value in stats.values())
+                            source_score = round(100 * (malicious_count + suspicious_count) / total) if total else None
+                            score = max(score or 0, source_score) if source_score is not None else score
+                            if malicious_count or suspicious_count:
+                                indicators.append("virustotal_domain_detection")
 
             if threatfox_endpoint:
-                try:
-                    response = await client.post(
-                        threatfox_endpoint,
-                        json={"query": "search_ioc", "search_term": indicator},
-                        headers={"Content-Type": "application/json"},
-                    )
-                    if response.status_code == 200:
-                        payload = response.json()
-                        sources["threatfox"] = payload
-                        matches = payload.get("data") if isinstance(payload, dict) else None
-                        if matches:
-                            score = max(score or 0, 65)
-                            indicators.append("threatfox_match")
-                except Exception:
-                    logger.warning("ThreatFox indicator lookup failed for %s", indicator)
+                payload = await lookup(
+                    "threatfox",
+                    threatfox_endpoint,
+                    method="POST",
+                    json_body={"query": "search_ioc", "search_term": indicator},
+                )
+                if payload is not None:
+                    sources["threatfox"] = payload
+                    matches = payload.get("data") if isinstance(payload, dict) else None
+                    if matches:
+                        score = max(score or 0, 65)
+                        indicators.append("threatfox_match")
 
-        provider = ThreatIntelligence._provider_for_sources(
-            sources,
-            bool(settings.virustotal_api_key or threatfox_endpoint),
-        )
-        if provider == "unavailable":
-            sources["status"] = {
-                "reason": "Configured provider status could not be verified; no provider response was received."
-                if settings.virustotal_api_key or threatfox_endpoint
-                else "No threat intelligence provider is configured for this indicator type."
-            }
+        try:
+            await asyncio.wait_for(analyze(), timeout=5.0)
+        except TimeoutError:
+            failures.setdefault("request", "provider enrichment timed out")
+            logger.warning("Threat intelligence indicator enrichment timed out")
 
+        provider = ThreatIntelligence._provider_for_sources(sources, upstream_configured)
+        ThreatIntelligence._set_provider_status(sources, failures, upstream_configured)
         payload = {
             "indicator": indicator,
             "kind": kind,
@@ -288,7 +336,10 @@ class ThreatIntelligence:
             "is_vpn": None,
             "sources": sources,
             "provider": provider,
-            "provider_reason": sources.get("status", {}).get("reason"),
+            "provider_reason": (
+                sources.get("status", {}).get("reason")
+                or next(iter(sources.get("status", {}).get("providers", {}).values()), None)
+            ),
         }
         ThreatIntelligence._indicator_cache[cache_key] = (time.monotonic(), payload)
         return payload

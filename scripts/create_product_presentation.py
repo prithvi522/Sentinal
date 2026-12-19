@@ -1,3 +1,4 @@
+import os
 from pathlib import Path
 from copy import deepcopy
 
@@ -8,8 +9,8 @@ from pptx.enum.text import PP_ALIGN, MSO_ANCHOR
 from pptx.util import Inches, Pt
 
 ROOT = Path(__file__).resolve().parents[1]
-TEMPLATE = Path(r"C:\Users\prith\Downloads\SIH2026-IDEA-Presentation-Format.pptx")
-OUTPUT = ROOT / "SIH26145_SentinelAI_OS_Idea_Presentation.pptx"
+TEMPLATE = Path(os.environ.get("SENTINELAI_PRESENTATION_TEMPLATE", "")).expanduser()
+OUTPUT = ROOT / "SentinelAI_OS_Product_Presentation.pptx"
 
 NAVY = RGBColor(5, 13, 28)
 PANEL = RGBColor(10, 27, 48)
@@ -75,7 +76,7 @@ def header(slide, number, title, eyebrow):
 
 
 def footer(slide):
-    text(slide, "SENTINELAI OS  •  SIH26145  •  PASSIVE DEFENCE ONLY", 0.55, 7.12, 8.0, 0.2, 8.5, MUTED, True)
+    text(slide, "SENTINELAI OS  •  PASSIVE DEFENCE ONLY", 0.55, 7.12, 8.0, 0.2, 8.5, MUTED, True)
     text(slide, "Team: [REGISTERED TEAM NAME]", 9.3, 7.12, 3.35, 0.2, 8.5, MUTED, True, PP_ALIGN.RIGHT)
 
 
@@ -90,6 +91,10 @@ def pipeline(slide, labels, x, y, width):
 
 
 def build():
+    if not TEMPLATE.is_file():
+        raise FileNotFoundError(
+            "Set SENTINELAI_PRESENTATION_TEMPLATE to an existing PowerPoint template."
+        )
     prs = Presentation(TEMPLATE)
     while len(prs.slides) > 6:
         remove_slide(prs, len(prs.slides) - 1)
@@ -100,19 +105,19 @@ def build():
     s = prs.slides[0]
     rect(s, 0, 0, 13.333, 7.5, NAVY)
     rect(s, 0, 0, 0.18, 7.5, CYAN)
-    text(s, "SMART INDIA HACKATHON 2026", 0.72, 0.5, 6.8, 0.35, 14, CYAN, True)
+    text(s, "SENTINELAI OS · PRODUCT OVERVIEW", 0.72, 0.5, 6.8, 0.35, 14, CYAN, True)
     text(s, "SENTINELAI OS", 0.72, 1.05, 7.6, 0.65, 37, WHITE, True)
     text(s, "AI-Powered Passive Traffic Intelligence", 0.72, 1.74, 8.2, 0.38, 21, LIME, True)
     text(s, "Unidirectional Defense Engine for Critical Infrastructure", 0.72, 2.2, 8.4, 0.35, 16, MUTED)
     pipeline(s, ["ONE-WAY INGEST", "ANALYZE", "SCORE", "EXPLAIN", "ALERT"], 0.72, 3.08, 11.8)
     rect(s, 0.72, 4.15, 11.8, 1.48, PANEL, line=CYAN, radius=True)
-    text(s, "SIH26145  •  AI-Based Detection of Cyber Threats in Unidirectional IP Traffic", 1.02, 4.47, 11.15, 0.3, 18, WHITE, True, PP_ALIGN.CENTER)
+    text(s, "AI-Based Detection of Cyber Threats in Unidirectional IP Traffic", 1.02, 4.47, 11.15, 0.3, 18, WHITE, True, PP_ALIGN.CENTER)
     text(s, "Read-only ingest  |  No return path  |  Metadata-only TLS/QUIC analysis  |  Streaming SOC alerts", 1.02, 4.93, 11.15, 0.3, 13, MUTED, False, PP_ALIGN.CENTER)
-    text(s, "Problem Statement ID: SIH26145\nTheme: Cyber Security\nPS Category: Software", 0.72, 6.12, 4.1, 0.7, 12, WHITE)
+    text(s, "Product: SentinelAI OS\nTheme: Cyber Security\nCategory: Software", 0.72, 6.12, 4.1, 0.7, 12, WHITE)
     text(s, "Team ID: [TEAM ID]\nTeam Name: [REGISTERED TEAM NAME]\nInstitute: [INSTITUTE NAME]", 8.3, 6.12, 4.2, 0.7, 12, WHITE, False, PP_ALIGN.RIGHT)
 
     # 2 — solution
-    s = prs.slides[1]; rect(s, 0, 0, 13.333, 7.5, NAVY); header(s, 2, "Proposed Solution", "Flagship SIH26145 capability")
+    s = prs.slides[1]; rect(s, 0, 0, 13.333, 7.5, NAVY); header(s, 2, "Proposed Solution", "SentinelAI security platform")
     rect(s, .55, 1.6, 5.8, 4.95, PANEL, line=CYAN, radius=True)
     text(s, "THE PROBLEM", .82, 1.87, 2.3, .28, 13, AMBER, True)
     bullets(s, ["Critical networks use passive mirroring or data diodes; the monitoring enclave cannot query, handshake with, or control production.", "Traditional tools often depend on active scanning, payload access, or a return path—unsafe and out of scope.", "SOC teams need near-real-time, explainable intelligence from one-way traffic only."], .78, 2.25, 5.25, 3.7)
@@ -150,7 +155,7 @@ def build():
 
     # 6 research / traceability
     s = prs.slides[5]; rect(s, 0, 0, 13.333, 7.5, NAVY); header(s, 6, "Research, Validation and Traceability", "Standards-aligned prototype")
-    rect(s, .58, 1.55, 6.02, 4.95, PANEL, line=CYAN, radius=True); text(s, "SIH REQUIREMENT → IMPLEMENTATION", .84, 1.84, 4.2, .27, 13, CYAN, True)
+    rect(s, .58, 1.55, 6.02, 4.95, PANEL, line=CYAN, radius=True); text(s, "PLATFORM NEED → IMPLEMENTATION", .84, 1.84, 4.2, .27, 13, CYAN, True)
     bullets(s, ["Read-only / no return path → data-diode-safe passive ingest; no control or mitigation subsystem.", "Streaming → bounded queues, flow workers, WebSocket flow/alert/metric events.", "No payload decryption → TLS/QUIC metadata-only analysis.", "Threat coverage → DDoS, C2, DGA/DNS tunnel, encrypted anomaly, recon, exfiltration detectors.", "Standard alert → Pydantic schema + PostgreSQL persistence + explainable evidence.", "Throughput → benchmark endpoint records actual local flows/sec; no invented performance claim."], .78, 2.2, 5.55, 3.85, 11.7)
     rect(s, 6.82, 1.55, 5.86, 4.95, PANEL, line=LIME, radius=True); text(s, "RESEARCH + VALIDATION PLAN", 7.08, 1.84, 3.5, .27, 13, LIME, True)
     bullets(s, ["NIST SP 800-94 — Guide to Intrusion Detection and Prevention Systems.", "CISA ICS defense-in-depth guidance — unidirectional gateways/data diodes.", "MITRE ATT&CK: T1498 DoS, T1046 Network Service Scanning, T1071.004 DNS.", "Validation: safe synthetic scenarios + curated PCAP replay + analyst review + measured benchmark.", "Future work: train and validate supervised models on approved labelled datasets; tune thresholds per protected environment."], 7.02, 2.2, 5.38, 3.85, 11.7)

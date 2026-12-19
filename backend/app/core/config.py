@@ -1,6 +1,41 @@
 import os
 from pathlib import Path
+from pydantic import model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+_DEVELOPMENT_JWT_SECRET = "change-this-in-production"
+_KNOWN_WEAK_JWT_SECRETS = {
+    "change-this-in-production",
+    "changeme",
+    "change-me",
+    "secret",
+    "secret-key",
+    "your-secret-key",
+    "your-secret-key-here",
+    "replace-me",
+    "replace-this-secret",
+    "development-secret",
+    "test-secret",
+}
+
+
+def validate_jwt_secret(secret: str | None, environment: str) -> None:
+    """Reject known or weak signing keys before production startup side effects."""
+    if environment.strip().lower() not in {"production", "prod"}:
+        return
+
+    value = secret.strip() if isinstance(secret, str) else ""
+    if (
+        len(value) < 32
+        or value.lower() in _KNOWN_WEAK_JWT_SECRETS
+        or len(set(value)) < 12
+    ):
+        raise RuntimeError(
+            "Production startup requires a strong JWT_SECRET (at least 32 characters, "
+            "not a known placeholder). Configure a random secret such as one generated "
+            "with Python secrets.token_urlsafe(48). The secret value is never logged."
+        )
 
 
 def _load_dotenv_file(path: Path) -> None:
@@ -30,7 +65,7 @@ class Settings(BaseSettings):
     backend_port: int = 8000
     # Default to a local SQLite DB for easy local development; override with DATABASE_URL for production/docker
     database_url: str = "sqlite:///./dev.db"
-    jwt_secret: str = "change-this-in-production"
+    jwt_secret: str | None = None
     jwt_algorithm: str = "HS256"
     jwt_expire_minutes: int = 60 * 24
     frontend_origin: str = "http://localhost:5173"
@@ -50,8 +85,19 @@ class Settings(BaseSettings):
     threatfox_api_key: str | None = None
     abuseipdb_api_key: str | None = None
     shodan_api_key: str | None = None
+    # GeoIP data remains opt-in. Local MaxMind/GeoLite2 City is preferred; IPinfo
+    # Core is used only when a server-side token is configured.
+    geoip_city_database_path: str | None = None
+    ipinfo_api_token: str | None = None
+    geoip_cache_capacity: int = 10000
+    geoip_cache_ttl_seconds: int = 604800
+    geoip_negative_cache_ttl_seconds: int = 3600
+    geoip_max_ips_per_response: int = 100
     rate_limit_requests: int = 120
     rate_limit_window_seconds: int = 60
+    rate_limit_max_entries: int = 10000
+    trusted_proxy_ips: str = ""
+    csp_extra_connect_src: str = ""
 
     simulation_interval_seconds: int = 8
     # Maximum upload size for code scans (bytes). Set to null/None to disable limit.
@@ -74,6 +120,14 @@ class Settings(BaseSettings):
     protected_network_cidrs: str | None = None
     # Deprecated environment variable retained for deployments that have not migrated.
     unidirectional_protected_cidrs: str = ""
+
+    @model_validator(mode="after")
+    def preserve_local_development_jwt_secret(self):
+        # Keep existing development tokens and local startup behavior. Production
+        # deliberately has no fallback and is validated before startup writes.
+        if self.environment.strip().lower() not in {"production", "prod"} and not self.jwt_secret:
+            self.jwt_secret = _DEVELOPMENT_JWT_SECRET
+        return self
 
     # Resolve the backend/.env file relative to this config file so env vars are loaded
     # reliably even when the process CWD is elsewhere.

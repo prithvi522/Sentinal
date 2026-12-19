@@ -196,7 +196,7 @@ export default function TrafficIngestion() {
           </Link>
           <div className="mt-3 flex flex-col gap-4 lg:flex-row lg:items-end lg:justify-between">
             <div>
-              <p className="text-xs uppercase tracking-[.28em] text-white/45">SIH26145 · MODULE 1</p>
+              <p className="text-xs uppercase tracking-[.28em] text-white/45">FEATURE 1</p>
               <h1 className="mt-2 font-display text-3xl text-cyan md:text-4xl">Passive Traffic Ingestion</h1>
               <p className="mt-2 max-w-3xl text-sm text-white/65">Stream PCAP and PCAPNG records into a read-only metadata pipeline. Packet payloads and original capture files are discarded after processing.</p>
             </div>

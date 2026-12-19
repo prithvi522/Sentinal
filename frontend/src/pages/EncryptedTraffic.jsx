@@ -220,7 +220,7 @@ export default function EncryptedTraffic() {
     <main className="mx-auto max-w-7xl space-y-5 p-4 text-white sm:p-6">
       <header className="glass-card flex flex-wrap items-start justify-between gap-4 border border-white/10 p-5">
         <div>
-          <p className="text-[10px] uppercase tracking-[.22em] text-cyan/70">SIH26145 · Feature 7</p>
+          <p className="text-[10px] uppercase tracking-[.22em] text-cyan/70">Feature 7</p>
           <h1 className="mt-1 flex items-center gap-2 font-display text-2xl text-white"><Fingerprint className="text-cyan" /> Encrypted Traffic Analysis Engine</h1>
           <p className="mt-2 max-w-4xl text-sm text-white/55">Passive TLS and QUIC metadata analysis. TLS application data and QUIC protected payloads are never decrypted, intercepted, or probed.</p>
         </div>

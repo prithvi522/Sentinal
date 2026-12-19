@@ -189,7 +189,7 @@ export default function ReconDetection() {
   return <AppShell>
     <main className="mx-auto max-w-7xl space-y-5 p-4 text-white sm:p-6">
       <header className="glass-card flex flex-wrap items-start justify-between gap-4 border border-white/10 p-5">
-        <div><p className="text-[10px] uppercase tracking-[.22em] text-cyan/70">SIH26145 · Feature 4</p>
+        <div><p className="text-[10px] uppercase tracking-[.22em] text-cyan/70">Feature 4</p>
           <h1 className="mt-1 flex items-center gap-2 font-display text-2xl text-white"><Radar className="text-cyan" /> Reconnaissance Detection Engine</h1>
           <p className="mt-2 max-w-4xl text-sm text-white/55">Passive indicators from observed packet metadata for TCP and UDP port exploration, horizontal and vertical fan-out, and host discovery.</p>
         </div>
@@ -250,7 +250,7 @@ export default function ReconDetection() {
       </section>
 
       <section className="glass-card space-y-3 border border-white/10 p-4">
-        <div className="flex flex-wrap items-center justify-between gap-2"><div className="flex items-center gap-2"><AlertTriangle size={17} className="text-warning" /><h2 className="font-display text-xl">M–O. Real SIH reconnaissance incidents and evidence explorer</h2></div><span className="text-[10px] text-white/40">Authenticated WebSocket · simulated events excluded</span></div>
+        <div className="flex flex-wrap items-center justify-between gap-2"><div className="flex items-center gap-2"><AlertTriangle size={17} className="text-warning" /><h2 className="font-display text-xl">M–O. Observed reconnaissance incidents and evidence explorer</h2></div><span className="text-[10px] text-white/40">Authenticated WebSocket · simulated events excluded</span></div>
         {history.length ? <div className="space-y-3">{history.map((alert) => <article key={alert.alert_id} className="rounded-lg border border-cyan/15 bg-black/20 p-3">
           <div className="flex flex-wrap items-center justify-between gap-2"><div><p className="font-semibold text-cyan">{alert.threat_class} · {alert.severity}</p><p className="mt-1 break-all font-mono text-[10px] text-white/40">{alert.alert_id} · flow {alert.flow_id}</p></div><span className="rounded border border-cyan/20 px-2 py-1 text-[10px] text-cyan">{alert.source_type} · {fmt(alert.confidence_score * 100, 1)}% evidence strength</span></div>
           <div className="mt-2 grid gap-1 text-xs text-white/55 sm:grid-cols-3"><span>{fmtTime(alert.first_observation)} to {fmtTime(alert.last_observation)}</span><span>Capture {alert.capture_id || 'Unavailable'}</span><span>Source {alert.source_ip} · Destination {alert.destination_ip || 'multiple observed hosts'}</span></div>

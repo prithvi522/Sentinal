@@ -1,4 +1,4 @@
-"""Additive persistence for the SIH26145 Feature 9 model lifecycle."""
+"""Additive persistence for the Feature 9 model lifecycle."""
 from datetime import datetime, timezone
 
 from sqlalchemy import DateTime, Integer, JSON, String, UniqueConstraint

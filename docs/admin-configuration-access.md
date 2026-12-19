@@ -1,4 +1,4 @@
-# Administrator access for SIH26145 configuration
+# Administrator access for detection configuration
 
 ## Diagnosis
 

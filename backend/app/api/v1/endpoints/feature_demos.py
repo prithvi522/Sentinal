@@ -1,4 +1,4 @@
-"""Administrator-controlled, isolated demonstrations for SIH26145 Features 1–13."""
+"""Administrator-controlled, isolated demonstrations for Features 1–13."""
 from __future__ import annotations
 
 from fastapi import APIRouter, Depends, HTTPException, status

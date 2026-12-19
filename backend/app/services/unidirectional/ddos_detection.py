@@ -1067,7 +1067,7 @@ class DdosDetectionEngine:
             "detection_method": "configured_sliding_window_rules",
             "origin": "sih26145",
             "simulated": False,
-            "label": "SIH26145 DETECTION",
+            "label": "SENTINELAI DETECTION",
             "direction": "INBOUND" if category != "UDP_REFLECTION_AMPLIFICATION_INDICATOR" else "OUTBOUND",
             "observation_window_seconds": window_seconds,
             "source_run_id": state.source_run_id,
@@ -1223,7 +1223,7 @@ class DdosDetectionEngine:
                 db.add(ThreatEvent(
                     event_type="DDOS", source_ip=alert["source_ip"], severity=alert["severity"],
                     confidence=alert["confidence"],
-                    description=f"SIH26145 {alert['detection_category']} passive detection indicator",
+                    description=f"{alert['detection_category']} passive detection indicator",
                     event_metadata=event_metadata,
                 ))
             db.commit()
@@ -1406,7 +1406,7 @@ class DdosDetectionEngine:
             for source in SOURCE_TYPES if source in self._source_states and self._source_states[source].latest_observation
         }
         return {
-            "module": "SIH26145 Feature 3 DDoS Detection Engine",
+            "module": "Feature 3 DDoS Detection Engine",
             "status": readiness,
             "configured": configuration is not None,
             "configuration_valid": configuration is not None,

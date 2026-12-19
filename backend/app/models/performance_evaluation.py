@@ -1,4 +1,4 @@
-"""Additive persistence for explicit SIH performance evaluation runs."""
+"""Additive persistence for explicit performance evaluation runs."""
 from datetime import datetime, timezone
 
 from sqlalchemy import Boolean, DateTime, Index, Integer, JSON, String

@@ -1,4 +1,4 @@
-"""Administrator-controlled offline IOC repository and SIH correlation APIs."""
+"""Administrator-controlled offline IOC repository and correlation APIs."""
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
 from sqlalchemy.orm import Session
 

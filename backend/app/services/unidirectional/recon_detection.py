@@ -783,7 +783,7 @@ class ReconnaissanceDetectionEngine:
             "detection_method": "configured_reconnaissance_sliding_windows",
             "origin": "sih26145",
             "simulated": False,
-            "label": "SIH26145 DETECTION",
+            "label": "SENTINELAI DETECTION",
             "observation_window_seconds": snapshot["window_seconds"],
             "contributing_packet_count": snapshot["packet_count"],
             "packet_count_semantics": "Observed packets in the latest matching source and observation window.",

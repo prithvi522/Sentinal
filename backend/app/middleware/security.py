@@ -1,7 +1,12 @@
 from __future__ import annotations
 
+import ipaddress
+import threading
 import time
-from collections import defaultdict
+from collections import OrderedDict, deque
+from functools import lru_cache
+from ipaddress import IPv4Address, IPv6Address, IPv4Network, IPv6Network
+from urllib.parse import urlsplit
 
 import logging
 from fastapi import Request, status
@@ -10,7 +15,7 @@ from jose import JWTError, jwt
 from sqlalchemy.orm import Session
 from starlette.middleware.base import BaseHTTPMiddleware
 
-from app.core.config import settings
+from app.core.config import Settings, settings
 from app.db.session import SessionLocal
 from app.models.audit_log import AuditLog
 from app.models.user import User
@@ -41,34 +46,251 @@ def _is_administrator_activity(path: str, method: str) -> bool:
     return False
 
 
-_request_windows: dict[str, list[float]] = defaultdict(list)
+def parse_trusted_proxy_networks(value: str) -> tuple[IPv4Network | IPv6Network, ...]:
+    """Parse explicitly configured trusted proxy addresses/CIDRs."""
+    entries = [item.strip() for item in value.split(",") if item.strip()]
+    if len(entries) > 256:
+        raise RuntimeError("TRUSTED_PROXY_IPS accepts at most 256 IP addresses or CIDRs.")
+    networks = []
+    for item in entries:
+        try:
+            networks.append(ipaddress.ip_network(item, strict=False))
+        except ValueError as exc:
+            raise RuntimeError(
+                "TRUSTED_PROXY_IPS must be a comma-separated list of valid IP addresses or CIDRs."
+            ) from exc
+    return tuple(networks)
+
+
+def validate_rate_limit_configuration(config: Settings = settings) -> None:
+    if config.rate_limit_requests < 1 or config.rate_limit_window_seconds < 1:
+        raise RuntimeError("Rate-limit request count and window must be positive integers.")
+    if not 1 <= config.rate_limit_max_entries <= 1_000_000:
+        raise RuntimeError("RATE_LIMIT_MAX_ENTRIES must be between 1 and 1000000.")
+    parse_trusted_proxy_networks(config.trusted_proxy_ips)
+
+
+def _validated_origin(value: str, *, setting_name: str, allowed_schemes: set[str]) -> str:
+    try:
+        parsed = urlsplit(value.strip())
+        _ = parsed.port
+    except ValueError as exc:
+        raise RuntimeError(f"{setting_name} must be a valid origin URL.") from exc
+    if (
+        parsed.scheme.lower() not in allowed_schemes
+        or not parsed.hostname
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.path not in {"", "/"}
+        or parsed.query
+        or parsed.fragment
+        or any(char in value for char in " \t\r\n;'")
+    ):
+        raise RuntimeError(f"{setting_name} must contain only approved origin URLs without paths or credentials.")
+    return f"{parsed.scheme.lower()}://{parsed.netloc}"
+
+
+def parse_csp_extra_connect_sources(value: str, environment: str) -> tuple[str, ...]:
+    entries = [item.strip() for item in value.split(",") if item.strip()]
+    if len(entries) > 64:
+        raise RuntimeError("CSP_EXTRA_CONNECT_SRC accepts at most 64 approved origins.")
+    allowed_schemes = {"https", "wss"}
+    if environment.strip().lower() not in {"production", "prod"}:
+        allowed_schemes |= {"http", "ws"}
+    sources = []
+    for item in entries:
+        origin = _validated_origin(
+            item, setting_name="CSP_EXTRA_CONNECT_SRC", allowed_schemes=allowed_schemes,
+        )
+        if origin not in sources:
+            sources.append(origin)
+    return tuple(sources)
+
+
+def build_content_security_policy(config: Settings = settings) -> str:
+    environment = config.environment.strip().lower()
+    allowed_schemes = {"https"} if environment in {"production", "prod"} else {"http", "https"}
+    frontend = _validated_origin(
+        config.frontend_origin, setting_name="FRONTEND_ORIGIN", allowed_schemes=allowed_schemes,
+    )
+    frontend_scheme, frontend_authority = frontend.split("://", 1)
+    connect_sources = ["'self'", "https://cdn.jsdelivr.net"]
+    if frontend_scheme == "https":
+        connect_sources.append(f"wss://{frontend_authority}")
+    elif environment not in {"production", "prod"}:
+        connect_sources.append(f"ws://{frontend_authority}")
+    connect_sources.extend(parse_csp_extra_connect_sources(config.csp_extra_connect_src, environment))
+    connect_src = " ".join(dict.fromkeys(connect_sources))
+    return "; ".join((
+        "default-src 'self'",
+        "base-uri 'self'",
+        "object-src 'none'",
+        "frame-ancestors 'none'",
+        "form-action 'self'",
+        "script-src 'self'",
+        "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
+        "font-src 'self' data: https://fonts.gstatic.com",
+        "img-src 'self' data: blob:",
+        f"connect-src {connect_src}",
+        "media-src 'self' blob:",
+        "worker-src 'self' blob:",
+    ))
+
+
+def validate_response_security_configuration(config: Settings = settings) -> None:
+    build_content_security_policy(config)
+
+
+@lru_cache(maxsize=16)
+def _trusted_proxy_networks(value: str) -> tuple[IPv4Network | IPv6Network, ...]:
+    return parse_trusted_proxy_networks(value)
+
+
+def is_trusted_proxy(address: IPv4Address | IPv6Address, networks: tuple[IPv4Network | IPv6Network, ...]) -> bool:
+    return any(address.version == network.version and address in network for network in networks)
+
+
+def resolve_client_ip(
+    peer_ip: str | None,
+    forwarded_for: str | None,
+    trusted_networks: tuple[IPv4Network | IPv6Network, ...],
+) -> str:
+    """Use X-Forwarded-For only for a trusted immediate peer and valid bounded chains."""
+    try:
+        peer = ipaddress.ip_address(peer_ip or "")
+    except ValueError:
+        return "unknown"
+
+    if not forwarded_for or not is_trusted_proxy(peer, trusted_networks):
+        return peer.compressed
+    if len(forwarded_for) > 2048:
+        return peer.compressed
+
+    raw_hops = [value.strip() for value in forwarded_for.split(",")]
+    if not raw_hops or len(raw_hops) > 32:
+        return peer.compressed
+    try:
+        hops = [ipaddress.ip_address(value) for value in raw_hops]
+    except ValueError:
+        return peer.compressed
+
+    current = peer
+    for hop in reversed(hops):
+        if not is_trusted_proxy(current, trusted_networks):
+            break
+        current = hop
+    return current.compressed
+
+
+class BoundedRateLimiter:
+    """Thread-safe fixed-window buckets with lazy expiry and a strict size cap."""
+
+    _CLEANUP_BUDGET = 64
+
+    def __init__(self) -> None:
+        self._entries: OrderedDict[tuple[str, str], deque[float]] = OrderedDict()
+        self._lock = threading.Lock()
+
+    def allow(
+        self,
+        client_ip: str,
+        path: str,
+        *,
+        now: float,
+        limit: int,
+        window_seconds: int,
+        max_entries: int,
+    ) -> bool:
+        cutoff = now - window_seconds
+        key = (client_ip, path)
+        with self._lock:
+            # Entries are ordered by most recent access, so expired inactive
+            # buckets can be removed from the front without a background task.
+            for _ in range(min(len(self._entries), self._CLEANUP_BUDGET)):
+                first_key = next(iter(self._entries))
+                first_bucket = self._entries[first_key]
+                if first_bucket and first_bucket[-1] > cutoff:
+                    break
+                self._entries.popitem(last=False)
+
+            while len(self._entries) > max_entries:
+                self._entries.popitem(last=False)
+
+            bucket = self._entries.get(key)
+            if bucket is not None:
+                while bucket and bucket[0] <= cutoff:
+                    bucket.popleft()
+                if not bucket:
+                    del self._entries[key]
+                    bucket = None
+                else:
+                    self._entries.move_to_end(key)
+
+            if bucket is None:
+                while len(self._entries) >= max_entries:
+                    self._entries.popitem(last=False)
+                bucket = deque()
+                self._entries[key] = bucket
+
+            if len(bucket) >= limit:
+                return False
+            bucket.append(now)
+            self._entries.move_to_end(key)
+            return True
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._entries)
+
+
+_request_windows = BoundedRateLimiter()
 
 
 class SecurityMiddleware(BaseHTTPMiddleware):
+    @staticmethod
+    def _apply_security_headers(request: Request, response):
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+        response.headers.setdefault("Permissions-Policy", "camera=(), geolocation=(), microphone=(self)")
+        response.headers.setdefault("Content-Security-Policy", build_content_security_policy())
+        if settings.environment.strip().lower() in {"production", "prod"} and request.url.scheme == "https":
+            response.headers.setdefault("Strict-Transport-Security", "max-age=31536000")
+        return response
+
     async def dispatch(self, request: Request, call_next):
-        if request.url.path.startswith("/api/") and request.method not in {"OPTIONS"}:
-            client_ip = request.headers.get("x-forwarded-for", request.client.host if request.client else "unknown")
-            bucket_key = f"{client_ip}:{request.url.path}"
-            now = time.time()
-            window_start = now - settings.rate_limit_window_seconds
-            timestamps = [stamp for stamp in _request_windows[bucket_key] if stamp >= window_start]
-            if len(timestamps) >= settings.rate_limit_requests:
-                return JSONResponse(
+        is_api_request = request.url.path.startswith("/api/")
+        is_public_health_request = request.url.path == "/health"
+        if (is_api_request or is_public_health_request) and request.method not in {"OPTIONS"}:
+            client_ip = self._client_ip(request)
+            if not _request_windows.allow(
+                client_ip,
+                request.url.path,
+                now=time.monotonic(),
+                limit=settings.rate_limit_requests,
+                window_seconds=settings.rate_limit_window_seconds,
+                max_entries=settings.rate_limit_max_entries,
+            ):
+                response = JSONResponse(
                     status_code=status.HTTP_429_TOO_MANY_REQUESTS,
                     content={"detail": "Rate limit exceeded"},
                 )
-            timestamps.append(now)
-            _request_windows[bucket_key] = timestamps
+                return self._apply_security_headers(request, response)
 
         response = await call_next(request)
 
-        if request.url.path.startswith("/api/"):
+        if is_api_request:
             await self._write_audit_log(request, response.status_code)
 
-        return response
+        return self._apply_security_headers(request, response)
+
+    @staticmethod
+    def _client_ip(request: Request) -> str:
+        peer_ip = request.client.host if request.client else None
+        networks = _trusted_proxy_networks(settings.trusted_proxy_ips)
+        return resolve_client_ip(peer_ip, request.headers.get("x-forwarded-for"), networks)
 
     async def _write_audit_log(self, request: Request, status_code: int) -> None:
-        client_ip = request.headers.get("x-forwarded-for", request.client.host if request.client else "unknown")
+        client_ip = self._client_ip(request)
         user_id = None
         role = "anonymous"
         session: Session = SessionLocal()

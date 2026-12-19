@@ -1,4 +1,4 @@
-"""Append-only evidence records for SIH26145 one-way safety reviews."""
+"""Append-only evidence records for one-way safety reviews."""
 from datetime import datetime, timezone
 
 from sqlalchemy import DateTime, ForeignKey, Index, Integer, JSON, String, Text

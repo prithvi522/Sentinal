@@ -1,4 +1,4 @@
-"""Authenticated APIs for passive SIH26145 data-transfer anomaly analysis."""
+"""Authenticated APIs for passive data-transfer anomaly analysis."""
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 

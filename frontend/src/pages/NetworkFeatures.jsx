@@ -168,7 +168,7 @@ export default function NetworkFeatures() {
   return <AppShell>
     <main className="space-y-5">
       <header className="glass-card border border-cyan/25 p-5">
-        <p className="text-xs uppercase tracking-[.28em] text-white/45">SIH26145 | MODULE 2</p>
+        <p className="text-xs uppercase tracking-[.28em] text-white/45">FEATURE 2</p>
         <h1 className="mt-2 font-display text-3xl text-cyan md:text-4xl">Network Feature Extraction</h1>
         <p className="mt-2 max-w-3xl text-sm text-white/60">Incremental, payload-free flow and sliding-window measurements from observed PCAP packets. These records contain features only; threat detection is a separate module.</p>
       </header>

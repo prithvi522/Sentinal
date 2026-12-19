@@ -130,7 +130,7 @@ export default function FeatureDemos() {
               <Beaker className="h-4 w-4" /> DEMONSTRATION MODE · SYNTHETIC FIXTURES
             </div>
             <h1 className="text-2xl font-semibold text-white md:text-3xl">Feature Demonstration Center</h1>
-            <p className="mt-2 text-sm leading-6 text-white/60">Run the existing SIH26145 processors against bounded offline fixtures. Each run uses a temporary workspace and isolated SQLite database. Results cannot become live alerts, incidents, models, IOC intelligence, benchmarks or safety reports.</p>
+            <p className="mt-2 text-sm leading-6 text-white/60">Run the existing security feature processors against bounded offline fixtures. Each run uses a temporary workspace and isolated SQLite database. Results cannot become live alerts, incidents, models, IOC intelligence, benchmarks or safety reports.</p>
           </div>
           <div className="flex flex-wrap gap-2">
             <button onClick={() => void load()} disabled={busy} className="inline-flex items-center gap-2 rounded-lg border border-white/15 px-3 py-2 text-sm text-white/75 hover:bg-white/5 disabled:opacity-40">

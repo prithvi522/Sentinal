@@ -1,4 +1,4 @@
-# SIH26145 Feature 3: DDoS Detection
+# Feature 3: DDoS Detection
 
 Feature 3 consumes Feature 2 packet updates from explicit passive live capture and PCAP replay actions. Historical analysis streams the retained Feature 1 packet metadata sidecar and does not reopen or reparse the source PCAP. Sources stay separated as `LIVE_SENSOR`, `PCAP_REPLAY`, and `HISTORICAL_CAPTURE`.
 
@@ -29,7 +29,7 @@ Baseline burst rules remain `INSUFFICIENT_DATA` until the configured number of o
 - Both the one-shot `/api/v1/unidirectional/analyze-pcap` upload and streaming `/api/v1/unidirectional/replay/pcap/start` use the packet-level replay path and the same Feature 3 window detector. The upload response's alert count is aggregated Feature 3 incidents, not per-flow heuristic events.
 - Starting live capture or PCAP replay starts the DDoS worker only when thresholds and protected networks are valid. Stopping the source drains and cancels the worker. Ordinary backend startup creates no DDoS worker.
 
-Alerts use the shared SIH `unidirectional_alert` channel and persist to the existing SIH alert and threat-event stores plus Feature 3 history. They include actual Feature 2 references and measured values, configured thresholds, flow/capture references, detector version, source provenance, severity, and a deterministic evidence-strength score. That score is not a statistically calibrated probability. SYN-ACK absence is never interpreted as a failed handshake. UDP reflection output is an indicator; no amplification ratio or attribution is claimed without request/response evidence.
+Alerts use the shared `unidirectional_alert` channel and persist to the existing alert and threat-event stores plus Feature 3 history. They include actual Feature 2 references and measured values, configured thresholds, flow/capture references, detector version, source provenance, severity, and a deterministic evidence-strength score. That score is not a statistically calibrated probability. SYN-ACK absence is never interpreted as a failed handshake. UDP reflection output is an indicator; no amplification ratio or attribution is claimed without request/response evidence.
 
 The legacy flow heuristic's confidence formula is `min(0.99, 0.45 + 0.5 * highest_detector_score + min(0.03 * detector_count, 0.09))`, rounded to three decimals. Its SYN rate score is `min(1, packets_per_second / 1500)` for the explicitly simulated path; a 1,000 PPS flow score with one detector yields 0.813 heuristic confidence and risk 67 (MEDIUM). This is an uncalibrated rule score, not a probability. Real packet/replay SYN-flood incidents are produced by Feature 3's configured destination windows, not this per-flow demo heuristic.
 

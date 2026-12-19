@@ -275,7 +275,7 @@ export default function AiMlEngine() {
     <main className="mx-auto max-w-7xl space-y-5 px-4 py-6 text-white sm:px-6">
       <header className="flex flex-wrap items-start justify-between gap-4">
         <div>
-          <p className="text-xs uppercase tracking-[0.25em] text-cyan/70">SIH26145 · Feature 9</p>
+          <p className="text-xs uppercase tracking-[0.25em] text-cyan/70">Feature 9</p>
           <h1 className="mt-2 flex items-center gap-3 font-display text-3xl"><BrainCircuit className="text-cyan" />Hybrid AI/ML Threat Detection Engine</h1>
           <p className="mt-2 max-w-3xl text-sm text-white/55">Versioned Feature 2 vectors feed explicitly trained models. Features 3–8 remain separate evidence and are correlated only with matching source, capture, flow, and time.</p>
         </div>

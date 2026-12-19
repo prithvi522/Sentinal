@@ -166,7 +166,7 @@ export default function DnsDetection() {
     <main className="mx-auto max-w-7xl space-y-5 p-4 text-white sm:p-6">
       <header className="glass-card flex flex-wrap items-start justify-between gap-4 border border-white/10 p-5">
         <div>
-          <p className="text-[10px] uppercase tracking-[.22em] text-cyan/70">SIH26145 · Feature 6</p>
+          <p className="text-[10px] uppercase tracking-[.22em] text-cyan/70">Feature 6</p>
           <h1 className="mt-1 flex items-center gap-2 font-display text-2xl text-white"><Globe2 className="text-cyan" /> DGA &amp; DNS Tunnelling Detection</h1>
           <p className="mt-2 max-w-4xl text-sm text-white/55">Passive DGA, tunnelling and configured DNS query anomaly indicators from visible metadata. Domain characteristics are evidence, not malware attribution; encrypted DNS content is never decrypted.</p>
         </div>

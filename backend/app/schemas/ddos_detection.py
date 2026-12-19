@@ -1,4 +1,4 @@
-"""Validated administrator configuration for the SIH26145 DDoS detector."""
+"""Validated administrator configuration for the DDoS detector."""
 from __future__ import annotations
 
 from typing import Literal

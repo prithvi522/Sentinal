@@ -235,9 +235,9 @@ export default function IncidentManagement() {
   return <AppShell>
     <main className="mx-auto max-w-7xl space-y-5 px-4 py-6 text-white sm:px-6">
       <header className="flex flex-wrap items-center justify-between gap-3">
-        <div><p className="text-xs uppercase tracking-[0.25em] text-cyan/70">SIH26145 · Feature 11</p>
+        <div><p className="text-xs uppercase tracking-[0.25em] text-cyan/70">Feature 11</p>
           <h1 className="mt-2 flex items-center gap-3 font-display text-3xl"><ClipboardList className="text-cyan" />Incident Management & Investigation</h1>
-          <p className="mt-2 max-w-3xl text-sm text-white/55">Incidents group persisted SIH detection evidence under an explicit correlation policy. They do not prove attacker identity or compromise and do not execute containment.</p>
+          <p className="mt-2 max-w-3xl text-sm text-white/55">Incidents group persisted detection evidence under an explicit correlation policy. They do not prove attacker identity or compromise and do not execute containment.</p>
         </div>
         <button className={button} disabled={loading} onClick={() => load(false)}><RefreshCw size={14} className="mr-1 inline" />Refresh</button>
       </header>

@@ -41,7 +41,7 @@ export default function CommandCenter() {
         api.get('/dashboard/metrics'),
         api.get('/unidirectional/overview'),
         api.get('/unidirectional/live/status'),
-        api.get('/health'),
+        api.get('/health', { validateStatus: (status) => status < 600 }),
       ]);
       if (!alive) return;
       if (security.status === 'fulfilled') setOverview(security.value);
@@ -55,7 +55,7 @@ export default function CommandCenter() {
     const socket = createAlertsSocket((evt) => {
       if (evt?.channel === 'unidirectional_alert' && evt.payload?.origin === 'sih26145' && evt.payload?.simulated !== true) {
         setAlerts((prev) => [{ ...evt.payload, event_type: evt.payload.threat_class || evt.payload.event_type || evt.payload.title || 'Security event', description: evt.payload.description || evt.payload.message || '', severity: evt.payload.severity || evt.payload.tone }, ...prev].slice(0, 12));
-        setActivity((prev) => [{ severity: evt.payload.severity || 'INFO', text: `${evt.payload.threat_class || 'SIH alert'} from flow ${evt.payload.flow_id || 'unknown'}` }, ...prev].slice(0, 12));
+        setActivity((prev) => [{ severity: evt.payload.severity || 'INFO', text: `${evt.payload.threat_class || 'Detection alert'} from flow ${evt.payload.flow_id || 'unknown'}` }, ...prev].slice(0, 12));
       }
       if (evt?.channel === 'notification' && evt.payload) {
         setAlerts((prev) => [{ ...evt.payload, system: true, origin: 'security_module', event_type: evt.payload.title || 'System notification', description: evt.payload.message || '' }, ...prev].slice(0, 12));
@@ -94,13 +94,13 @@ export default function CommandCenter() {
           <div className="glass-card p-5 border border-cyan/20 bg-black/30">
             <p className="text-xs uppercase tracking-[0.28em] text-white/40">Cybersecurity Command Center</p>
             <h1 className="font-display text-3xl md:text-5xl text-cyan mt-2">Security Operations Overview</h1>
-            <p className="text-white/65 mt-2 max-w-3xl">Security records, passive SIH telemetry, and local rule-based forecasts. Values are shown only when a source supplies them.</p>
+            <p className="text-white/65 mt-2 max-w-3xl">Security records, passive traffic telemetry, and local rule-based forecasts. Values are shown only when a source supplies them.</p>
           </div>
 
           <div className="grid gap-4 xl:grid-cols-12">
             <motion.div initial={{ opacity: 0, y: 8 }} animate={{ opacity: 1, y: 0 }} className="glass-card p-4 xl:col-span-5 border border-white/10">
               <div className="flex items-center justify-between mb-3">
-                <div><p className="text-xs uppercase tracking-[0.25em] text-white/40">Passive source</p><h2 className="font-display text-xl text-lime mt-1">Observed SIH status</h2></div>
+                <div><p className="text-xs uppercase tracking-[0.25em] text-white/40">Passive source</p><h2 className="font-display text-xl text-lime mt-1">Observed detection status</h2></div>
                 <MapPinned size={18} className="text-cyan" />
               </div>
               <div className="space-y-3 text-sm">
@@ -158,7 +158,7 @@ export default function CommandCenter() {
               <div className="flex items-center justify-between mb-3">
                 <div>
                   <p className="text-xs uppercase tracking-[0.25em] text-white/40">Live Threat Feed</p>
-                  <h2 className="font-display text-xl text-lime mt-1">SIH detection alerts</h2>
+                  <h2 className="font-display text-xl text-lime mt-1">Detection alerts</h2>
                 </div>
                 <Zap size={18} className="text-lime" />
               </div>
@@ -189,7 +189,7 @@ export default function CommandCenter() {
               <div className="flex items-center justify-between mb-3">
                 <div>
                   <p className="text-xs uppercase tracking-[0.25em] text-white/40">Observed Pipeline</p>
-                  <h2 className="font-display text-xl text-cyan mt-1">SIH measurements</h2>
+                  <h2 className="font-display text-xl text-cyan mt-1">Traffic measurements</h2>
                 </div>
                 <Gauge size={18} className="text-cyan" />
               </div>

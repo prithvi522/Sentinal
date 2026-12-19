@@ -1,4 +1,4 @@
-"""Evidence-only incident correlation and case workflow for SIH26145 Feature 11."""
+"""Evidence-only incident correlation and case workflow for Feature 11."""
 from __future__ import annotations
 
 import hashlib
@@ -707,7 +707,7 @@ class IncidentService:
                         category = categories[0] if len(categories) == 1 else "MULTI_CATEGORY" if categories else "UNAVAILABLE"
                         incident = ManagedIncident(
                             incident_id=incident_id, correlation_key=correlation_key,
-                            title="SIH Incident: " + (categories[0] if len(categories) == 1 else "Multiple Detection Categories" if categories else "Unclassified Detection"),
+                            title="SentinelAI Incident: " + (categories[0] if len(categories) == 1 else "Multiple Detection Categories" if categories else "Unclassified Detection"),
                             category=category, categories=categories, status="NEW",
                             severity=IncidentService._incident_severity(records),
                             first_observed_at=min((item.observed_at for item in records if item.observed_at), default=None),
@@ -766,7 +766,7 @@ class IncidentService:
                 observed.extend(item.observed_at for item in records if item.observed_at)
                 incident.first_observed_at = min(observed, default=incident.first_observed_at)
                 incident.last_observed_at = max(observed, default=incident.last_observed_at)
-                incident.title = "SIH Incident: " + (categories[0] if len(categories) == 1 else "Multiple Detection Categories" if categories else "Unclassified Detection")
+                incident.title = "SentinelAI Incident: " + (categories[0] if len(categories) == 1 else "Multiple Detection Categories" if categories else "Unclassified Detection")
                 evidence_ids = [row.evidence_id for row in all_evidence]
                 incident.evidence_summary = {
                     "evidence_count": len(all_evidence),
@@ -828,7 +828,7 @@ class IncidentService:
                     "confidence_semantics": "No incident confidence is calculated; source confidence remains attached to its immutable evidence record.",
                 }
                 incident.correlation_explanation = next_explanation
-                incident.title = "SIH Incident: " + (categories[0] if len(categories) == 1 else "Multiple Detection Categories" if categories else "Unclassified Detection")
+                incident.title = "SentinelAI Incident: " + (categories[0] if len(categories) == 1 else "Multiple Detection Categories" if categories else "Unclassified Detection")
                 next_case_summary = {
                     "title": incident.title, "category": incident.category, "categories": incident.categories,
                     "first_observed_at": _iso(incident.first_observed_at),

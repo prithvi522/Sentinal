@@ -1,4 +1,4 @@
-# SIH26145 Feature 11: Incident Management and Investigation
+# Feature 11: Incident Management and Investigation
 
 ## Architecture
 

@@ -57,7 +57,7 @@ export default function LiveAttackFeed() {
         </div>
 
         <div className="glass-card p-4">
-          <AlertTicker alerts={alerts} title="Simulated attack events" subtitle="DEMO / SIMULATED — excluded from SIH metrics" />
+          <AlertTicker alerts={alerts} title="Simulated attack events" subtitle="DEMO / SIMULATED — excluded from detection metrics" />
         </div>
       </div>
     </AppShell>

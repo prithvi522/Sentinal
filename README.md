@@ -146,9 +146,9 @@ git push -u origin main
 ```
 
 Use `git remote -v` to confirm the destination before pushing.
-# SIH26145 — Unidirectional Traffic Defense
+# Unidirectional Traffic Defense
 
-SentinelAI OS includes a flagship, passive **Unidirectional Defense** capability for SIH26145. It consumes PCAP-derived or synthetic flow metadata from a one-way data-diode boundary and performs DDoS, C2 beaconing, DGA/DNS tunnelling, encrypted-session metadata, reconnaissance, and exfiltration detection.
+SentinelAI OS includes a flagship, passive **Unidirectional Defense** capability. It consumes PCAP-derived or synthetic flow metadata from a one-way data-diode boundary and performs DDoS, C2 beaconing, DGA/DNS tunnelling, encrypted-session metadata, reconnaissance, and exfiltration detection.
 
 ```mermaid
 flowchart LR
@@ -168,7 +168,7 @@ Use `/unidirectional-defense` (the legacy `/unidirectional` route remains availa
 
 For a real deployment, run SentinelAI in the monitoring enclave and connect only its capture NIC to the receive side of the TAP/data diode. Set `UNIDIRECTIONAL_ALLOWED_INTERFACES` to that NIC and set `UNIDIRECTIONAL_PROTECTED_CIDRS` to the monitored-network CIDRs. These values make the interface boundary explicit and enable direction-aware exfiltration analysis. Leave no route, management tunnel, or mitigation integration from SentinelAI back to production.
 
-The live capture path uses a bounded capture queue and forwards changed aggregate flow metadata to bounded SIH workers. The accepted `POST /api/v1/unidirectional/ingest/flows` contract is the integration point for a NetFlow/IPFIX/sFlow collector or diode relay that normalizes exported records; SentinelAI does not establish a reverse connection to it.
+The live capture path uses a bounded capture queue and forwards changed aggregate flow metadata to bounded detection workers. The accepted `POST /api/v1/unidirectional/ingest/flows` contract is the integration point for a NetFlow/IPFIX/sFlow collector or diode relay that normalizes exported records; SentinelAI does not establish a reverse connection to it.
 
 ### Model and validation status
 

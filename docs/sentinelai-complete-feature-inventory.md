@@ -1,12 +1,12 @@
 # SentinelAI OS feature and route inventory
 
-Audit basis: original frontend routes and sidebar in `HEAD` before the portal redesign, the current `frontend/src/App.jsx`, page-level API calls, and `backend/app/api/v1/router.py`. The original router had 41 route definitions: 38 authenticated feature routes, two public auth routes, and a catch-all. Its sidebar had 31 destinations. It contained 24 non-SIH page components and the 13 SIH26145 pages below; `/unidirectional` and `/unidirectional-defense` are aliases to one original console page.
+Audit basis: original frontend routes and sidebar in `HEAD` before the portal redesign, the current `frontend/src/App.jsx`, page-level API calls, and `backend/app/api/v1/router.py`. The original router had 41 route definitions: 38 authenticated feature routes, two public auth routes, and a catch-all. Its sidebar had 31 destinations. It contained 24 other page components and the 13 security feature pages below; `/unidirectional` and `/unidirectional-defense` are aliases to one original console page.
 
 ## Restoration status
 
 - All original route paths remain registered. The original `/` dashboard element was replaced by the two-portal landing page; its original `Dashboard.jsx` page is again available to authenticated users at `/legacy-dashboard`.
 - All original pages and their existing API integrations remain in the source tree. The role redesign had reduced the sidebars to 11 administrator links and 7 analyst links, hiding many available pages. Role sidebars now group and search existing routes, with a mobile menu, active links, and breadcrumbs.
-- All 13 SIH26145 pages, route paths, backend router registrations, and services remain present. Both portals have navigation to the Feature 1–13 pages. Configuration and operational actions continue to rely on their existing API role checks.
+- All 13 feature pages, route paths, backend router registrations, and services remain present. Both portals have navigation to the Feature 1–13 pages. Configuration and operational actions continue to rely on their existing API role checks.
 - No backend routes, services, models, data or detection behavior were changed for this restoration.
 
 ## Original SentinelAI pages
@@ -41,7 +41,7 @@ Audit basis: original frontend routes and sidebar in `HEAD` before the portal re
 
 The original public auth paths `/login` and `/register` remain registered (`/login` now routes to the analyst portal). The role-specific portal sign-in routes are `/admin/login` and `/analyst/login`.
 
-## SIH26145 modules
+## Security feature modules
 
 | Feature | Frontend route | Page | Existing backend API namespace | Intended access |
 |---|---|---|---|---|
@@ -74,7 +74,7 @@ The original module pages are also reachable from the administrator's matching F
 
 ## Backend router registration inventory
 
-`backend/app/api/v1/router.py` registers the existing core namespaces: `/admin`, `/auth`, `/security`, `/intelligence`, `/prompt-firewall`, `/threats`, `/incidents`, `/copilot`, `/dashboard`, `/demo`, `/reports`, `/ws`, `/terminal`, `/simulate-attack`, `/phishing-detector`, `/log-analyzer`, `/malware-analyzer`, `/security-center`, and `/unidirectional`. It also registers the SIH26145 subrouters for DDoS, reconnaissance, botnet, DNS, encrypted traffic, exfiltration, AI/ML, threat intelligence, incidents, performance, safety, and `/realtime`.
+`backend/app/api/v1/router.py` registers the existing core namespaces: `/admin`, `/auth`, `/security`, `/intelligence`, `/prompt-firewall`, `/threats`, `/incidents`, `/copilot`, `/dashboard`, `/demo`, `/reports`, `/ws`, `/terminal`, `/simulate-attack`, `/phishing-detector`, `/log-analyzer`, `/malware-analyzer`, `/security-center`, and `/unidirectional`. It also registers the Feature 3–13 subrouters for DDoS, reconnaissance, botnet, DNS, encrypted traffic, exfiltration, AI/ML, threat intelligence, incidents, performance, safety, and `/realtime`.
 
 ## Pages requiring separate verification
 

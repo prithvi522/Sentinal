@@ -1,4 +1,4 @@
-# SIH26145 Feature 6: DGA and DNS Tunnelling Detection
+# Feature 6: DGA and DNS Tunnelling Detection
 
 ## Scope and safety
 

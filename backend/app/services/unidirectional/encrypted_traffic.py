@@ -1,4 +1,4 @@
-"""Passive, metadata-only SIH26145 TLS/QUIC analysis service."""
+"""Passive, metadata-only TLS/QUIC analysis service."""
 from __future__ import annotations
 
 import asyncio
@@ -845,7 +845,7 @@ class EncryptedTrafficEngine:
             intel_count, intel_status = None, f"UNAVAILABLE: {type(exc).__name__}: {exc}"
         finally:
             db.close()
-        return {"service": "SIH26145 Encrypted Traffic Analysis Engine", "detector_version": PARSER_VERSION,
+        return {"service": "Feature 7 Encrypted Traffic Analysis Engine", "detector_version": PARSER_VERSION,
                 "status": "available" if configuration and configuration.enabled else "unavailable",
                 "configuration_state": state, "configuration_valid": configuration is not None,
                 "configuration_enabled": configuration.enabled if configuration is not None else None,

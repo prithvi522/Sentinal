@@ -1,4 +1,4 @@
-"""Incremental, passive SIH26145 outbound-transfer anomaly analysis."""
+"""Incremental, passive outbound-transfer anomaly analysis."""
 from __future__ import annotations
 
 import asyncio
@@ -1279,7 +1279,7 @@ class DataExfiltrationDetectionEngine:
             state = "UNAVAILABLE"
         sources = {source: self.source_status(source) for source in SOURCES}
         return {
-            "service": "SIH26145 Data Exfiltration Detection Engine", "detector_version": DETECTOR_VERSION,
+            "service": "Feature 8 Data Exfiltration Detection Engine", "detector_version": DETECTOR_VERSION,
             "state": state, "configuration_valid": configuration is not None,
             "configuration_enabled": configuration.enabled if configuration is not None else None,
             "enabled_detectors": [name for name in (

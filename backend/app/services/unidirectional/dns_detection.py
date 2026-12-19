@@ -1049,7 +1049,7 @@ class DnsDetectionEngine:
             state = "UNAVAILABLE"
         sources = {name: self.source_status(name) for name in SOURCE_TYPES}
         return {
-            "service": "SIH26145 DGA and DNS Tunnelling Detection Engine", "detector_version": DETECTOR_VERSION,
+            "service": "Feature 6 DGA and DNS Tunnelling Detection Engine", "detector_version": DETECTOR_VERSION,
             "status": "available" if config is not None and config.enabled and parser_available
             else "disabled" if config is not None and not config.enabled else "unavailable",
             "configuration_state": state,

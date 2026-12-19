@@ -1,4 +1,4 @@
-"""Explicit offline PCAP replay through the bounded Feature 2 and SIH pipelines."""
+"""Explicit offline PCAP replay through the bounded Feature 2 and detection pipelines."""
 from __future__ import annotations
 
 import asyncio

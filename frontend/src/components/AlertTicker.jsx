@@ -28,7 +28,7 @@ function AlertTicker({ alerts = [], title = 'Live Threat Feed', subtitle = 'Real
             <div className="flex flex-wrap items-center justify-between gap-2">
               <p className="font-semibold text-danger uppercase tracking-wide">{alert.threat_class || alert.event_type}</p>
               <span className={`rounded border px-2 py-0.5 text-[10px] uppercase tracking-wider ${isSimulated ? 'border-amber-300/30 bg-amber-300/10 text-amber-200' : alert.origin === 'sih26145' ? 'border-cyan/30 bg-cyan/10 text-cyan' : 'border-white/15 text-white/55'}`}>
-                {isSimulated ? 'DEMO / SIMULATED' : alert.origin === 'sih26145' ? 'SIH26145 DETECTION' : alert.system ? 'SYSTEM NOTIFICATION' : 'SECURITY EVENT'}
+                {isSimulated ? 'DEMO / SIMULATED' : alert.origin === 'sih26145' ? 'SENTINELAI DETECTION' : alert.system ? 'SYSTEM NOTIFICATION' : 'SECURITY EVENT'}
               </span>
             </div>
             <p className="text-sm text-white/80">{alert.description}</p>

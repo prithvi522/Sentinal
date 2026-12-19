@@ -131,7 +131,7 @@ export default function OneWaySafety() {
       const { data } = await api.get(`${ROOT}/runs/${report.run_id}/export/${format}`, { responseType: 'blob' });
       const url = URL.createObjectURL(data);
       const anchor = document.createElement('a');
-      anchor.href = url; anchor.download = `sih-one-way-safety-${report.run_id}.${format}`; anchor.click();
+      anchor.href = url; anchor.download = `sentinelai-one-way-safety-${report.run_id}.${format}`; anchor.click();
       URL.revokeObjectURL(url);
       setNotice(`${format.toUpperCase()} report exported.`);
     } catch (error) { setNotice(getError(error)); }
@@ -215,7 +215,7 @@ export default function OneWaySafety() {
     <main className="mx-auto max-w-[1600px] space-y-5 p-4 pb-12 text-white md:p-7">
       <header className="flex flex-col justify-between gap-4 rounded-2xl border border-cyan/20 bg-gradient-to-br from-cyan/10 via-[#08101f] to-[#08101f] p-6 md:flex-row md:items-center">
         <div>
-          <div className="flex items-center gap-3"><Cable className="h-7 w-7 text-cyan" /><p className="text-[10px] uppercase tracking-[0.22em] text-cyan/80">SIH26145 · Feature 13</p></div>
+          <div className="flex items-center gap-3"><Cable className="h-7 w-7 text-cyan" /><p className="text-[10px] uppercase tracking-[0.22em] text-cyan/80">Feature 13</p></div>
           <h1 className="mt-2 text-2xl font-bold tracking-tight md:text-3xl">One-Way Safety Verification</h1>
           <p className="mt-2 max-w-3xl text-sm leading-6 text-white/55">Evidence-backed software review of passive capture, offline processing, outbound integrations and the boundary between monitoring and management.</p>
         </div>
@@ -254,7 +254,7 @@ export default function OneWaySafety() {
         <Section id="outbound-audit" title="3. Outbound Communication Audit" subtitle="Static references are classified by role; configured third-party services remain a separate trust decision.">
           <div className="space-y-3">{renderCheck('SOURCE.ACTIVE_CONNECTIONS')}
             <div className="grid gap-2 sm:grid-cols-2">{Object.entries(external).map(([name, configured]) => <div key={name} className="flex items-center justify-between rounded-lg border border-white/10 px-3 py-2 text-xs"><span className="text-white/65">{name}</span><Badge value={configured ? 'CONFIGURED' : 'UNCONFIGURED'} /></div>)}</div>
-            <p className="text-xs leading-5 text-amber-100/65">Legacy reputation enrichment can submit observed indicators when enabled. No provider request is made by this page. The SIH Feature 10 local IOC path is identified separately in the component boundary notes.</p>
+            <p className="text-xs leading-5 text-amber-100/65">Legacy reputation enrichment can submit observed indicators when enabled. No provider request is made by this page. Feature 10's local IOC path is identified separately in the component boundary notes.</p>
           </div>
         </Section>
 

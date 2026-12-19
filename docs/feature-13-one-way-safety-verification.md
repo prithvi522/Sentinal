@@ -1,4 +1,4 @@
-# SIH26145 Feature 13 — One-Way Safety Verification
+# Feature 13 — One-Way Safety Verification
 
 ## Purpose and limits
 
@@ -20,7 +20,7 @@ The application does not inspect or change firewall rules, routes, NIC modes, ca
 | External reputation integration | `ThreatIntelligence.enrich_ip` and `ThreatIntelligence.analyze_indicator` in `backend/app/services/threat_intelligence.py` | Optional VirusTotal, AbuseIPDB, Shodan, and ThreatFox requests can send observed public IP/domain indicators to configured providers. These calls are reachable from the legacy intelligence endpoint and security dashboard/threat-hunter workflows; they are not part of Feature 10's local IOC correlation service. The ThreatFox endpoint can be configured as a URL and is not constrained to a provider domain. Configured external calls therefore need a separate data-disclosure and routing review. |
 | Optional local AI integration | `summarize_with_ollama` in `backend/app/services/local_ai.py` | The helper can POST to `OLLAMA_BASE_URL` when invoked. No in-repository caller was found in the source search. The URL and payload trust boundary remain unclassified if that helper is enabled or invoked dynamically. |
 
-Feature 1's `LiveCaptureManager.start` opens Scapy `AsyncSniffer` only for an interface allowed by `UNIDIRECTIONAL_ALLOWED_INTERFACES`; it sends aggregate/packet metadata to existing sinks. Feature 1 PCAP ingestion and `PcapReplayManager._run` use `PcapReader` to read files. Those facts distinguish passive capture and offline replay from transmission, but do not establish a receive-only adapter. Feature 2 and Features 3–9 consume in-memory metadata/feature records. Feature 10 `SihThreatIntelligence` correlates locally imported IOC data. Feature 11 stores/correlates evidence in the application database. Feature 12 reads retained capture metadata or samples an existing sensor; its local `git rev-parse` subprocess reads revision metadata with a fixed command and shell disabled.
+Feature 1's `LiveCaptureManager.start` opens Scapy `AsyncSniffer` only for an interface allowed by `UNIDIRECTIONAL_ALLOWED_INTERFACES`; it sends aggregate/packet metadata to existing sinks. Feature 1 PCAP ingestion and `PcapReplayManager._run` use `PcapReader` to read files. Those facts distinguish passive capture and offline replay from transmission, but do not establish a receive-only adapter. Feature 2 and Features 3–9 consume in-memory metadata/feature records. Feature 10 correlates locally imported IOC data. Feature 11 stores/correlates evidence in the application database. Feature 12 reads retained capture metadata or samples an existing sensor; its local `git rev-parse` subprocess reads revision metadata with a fixed command and shell disabled.
 
 ### Management listeners
 

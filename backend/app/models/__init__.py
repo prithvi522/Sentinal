@@ -8,3 +8,4 @@ from app.models.botnet_detection import BotnetDetectionAlert, BotnetDetectionCon
 from app.models.dns_detection import DnsDetectionAlert, DnsDetectionConfig
 from app.models.encrypted_traffic import EncryptedFingerprintIntelligence, EncryptedTrafficAlert, EncryptedTrafficConfig, EncryptedTrafficObservation
 from app.models.exfiltration_detection import ExfiltrationDetectionAlert, ExfiltrationDetectionConfig, ExfiltrationDetectionRun, ExfiltrationFlowObservation
+from app.models.threat_map import ThreatMapGeolocationCache

@@ -196,7 +196,7 @@ export default function ExfiltrationDetection() {
   return <AppShell>
     <main className="mx-auto max-w-7xl space-y-5 px-4 py-5 text-white sm:px-6">
       <header className="flex flex-wrap items-start justify-between gap-3">
-        <div><p className="text-[10px] uppercase tracking-[0.24em] text-cyan/70">SIH26145 · Feature 8</p>
+        <div><p className="text-[10px] uppercase tracking-[0.24em] text-cyan/70">Feature 8</p>
           <h1 className="mt-1 flex items-center gap-2 text-xl font-semibold"><UploadCloud size={20} className="text-cyan" />Data Exfiltration Detection Engine</h1>
           <p className="mt-1 max-w-3xl text-xs text-white/50">Passive, evidence-backed transfer anomaly indicators. A large transfer alone is not confirmation of exfiltration.</p></div>
         <button type="button" onClick={() => load()} disabled={loading} className="inline-flex items-center gap-2 rounded border border-white/15 px-3 py-2 text-xs hover:border-cyan/50 disabled:opacity-50"><RefreshCw size={14} />Refresh</button>

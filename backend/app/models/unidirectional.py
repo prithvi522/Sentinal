@@ -1,4 +1,4 @@
-"""Dedicated, payload-free persistence for SIH26145 passive analysis."""
+"""Dedicated, payload-free persistence for passive analysis."""
 from datetime import datetime
 from sqlalchemy import DateTime, Float, Integer, JSON, String
 from sqlalchemy.orm import Mapped, mapped_column

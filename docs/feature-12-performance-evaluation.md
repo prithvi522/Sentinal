@@ -1,4 +1,4 @@
-# SIH26145 Feature 12: Performance Evaluation
+# Feature 12: Performance Evaluation
 
 Feature 12 is a read-only measurement module plus a bounded, administrator-started benchmark worker. It does not tune detection settings, run detectors on benchmark data, start live capture, or feed generated records into production detection. Run history is stored additively in `sih_performance_configuration` and `sih_performance_runs`; normal application startup creates these tables with the existing `Base.metadata.create_all` setup. No existing rows or tables are reset.
 

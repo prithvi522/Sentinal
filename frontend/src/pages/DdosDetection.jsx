@@ -243,7 +243,7 @@ export default function DdosDetection() {
   return <AppShell>
     <main className="space-y-5">
       <header className="glass-card border border-cyan/25 p-5">
-        <p className="text-xs uppercase tracking-[.28em] text-white/45">SIH26145 | MODULE 3</p>
+        <p className="text-xs uppercase tracking-[.28em] text-white/45">FEATURE 3</p>
         <h1 className="mt-2 font-display text-3xl text-cyan md:text-4xl">DDoS Detection Engine</h1>
         <p className="mt-2 max-w-4xl text-sm text-white/60">Incremental, passive indicators over Feature 2 packet metadata. Alerts retain source provenance and observed measurements. SYN-ACK absence, amplification ratios, and attacker intent are not inferred.</p>
       </header>
@@ -350,12 +350,12 @@ export default function DdosDetection() {
       </section>
 
       <section className="glass-card space-y-3 border border-white/10 p-4">
-        <div className="flex flex-wrap items-center justify-between gap-2"><div className="flex items-center gap-2"><AlertTriangle size={17} className="text-warning" /><h2 className="font-display text-xl text-white">Real SIH DDoS detection history</h2></div><span className="text-[10px] uppercase tracking-wider text-white/40">DEMO / SIMULATED events excluded</span></div>
+        <div className="flex flex-wrap items-center justify-between gap-2"><div className="flex items-center gap-2"><AlertTriangle size={17} className="text-warning" /><h2 className="font-display text-xl text-white">Observed DDoS detection history</h2></div><span className="text-[10px] uppercase tracking-wider text-white/40">DEMO / SIMULATED events excluded</span></div>
         {history.length ? <div className="space-y-3">{history.map((alert) => <article key={alert.alert_id} className="rounded-lg border border-cyan/15 bg-black/20 p-3">
           <div className="flex flex-wrap items-center justify-between gap-2"><div><p className="font-semibold text-cyan">{alert.detection_category} · {alert.severity}</p><p className="mt-1 break-all font-mono text-[10px] text-white/40">{alert.alert_id} · flow {alert.flow_id}</p></div><span className="rounded border border-cyan/20 px-2 py-1 text-[10px] text-cyan">{alert.source_type} · {formatNumber(alert.confidence_score * 100, 1)}% evidence strength</span></div>
           <div className="mt-2 grid gap-1 text-xs text-white/55 sm:grid-cols-3"><span>Observed {formatTime(alert.first_observation || alert.timestamp)} to {formatTime(alert.last_observation || alert.timestamp)}</span><span>Capture {alert.capture_id || 'Unavailable'}</span><span>Destination {alert.destination_ip} | {formatNumber(alert.contributing_packet_count, 0)} packets</span></div>
           <p className="mt-2 text-xs text-white/60">{alert.explanation}</p>{alert.severity_interpretation && <p className="mt-1 text-[10px] text-white/40">{alert.severity_interpretation}</p>}<Evidence alert={alert} />
-        </article>)}</div> : <div className="rounded border border-dashed border-white/15 p-6 text-center text-sm text-white/50">No actual SIH DDoS alerts have been retained.</div>}
+        </article>)}</div> : <div className="rounded border border-dashed border-white/15 p-6 text-center text-sm text-white/50">No observed DDoS alerts have been retained.</div>}
       </section>
       <p className="px-1 text-[10px] text-white/35">The engine observes metadata only. Source entropy and traffic concentration describe observed distributions; neither alone proves malicious activity. Software-level passive processing does not prove physical one-way isolation.</p>
     </main>

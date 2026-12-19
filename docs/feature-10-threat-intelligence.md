@@ -1,4 +1,4 @@
-# SIH26145 Feature 10: Threat Intelligence and IOC Correlation
+# Feature 10: Threat Intelligence and IOC Correlation
 
 ## Design and scope
 

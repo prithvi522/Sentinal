@@ -3,21 +3,31 @@ import { motion } from 'framer-motion';
 import { Database, Radio, ShieldAlert, ShieldCheck } from 'lucide-react';
 import AppShell from '../components/AppShell';
 import { api } from '../lib/api';
+import { useAuth } from '../context/AuthContext';
+import { assembleIntegrityHealth } from '../lib/integrityHealth';
 import { getSecurityCenterOverview } from '../lib/securityCenter';
 
 export default function IntegrityMonitor() {
+  const { user } = useAuth();
   const [health, setHealth] = useState(null);
   const [securityState, setSecurityState] = useState(null);
 
   useEffect(() => {
     let alive = true;
     const load = async () => {
-      const [healthResult, securityResult] = await Promise.allSettled([
-        api.get('/health'),
+      const [ingestionResult, captureResult, readinessResult, securityResult] = await Promise.allSettled([
+        api.get('/unidirectional/captures/health'),
+        api.get('/unidirectional/live/status'),
+        user?.role === 'admin'
+          ? api.get('/unidirectional/live/operations/status')
+          : Promise.resolve({ data: null }),
         getSecurityCenterOverview(),
       ]);
       if (!alive) return;
-      if (healthResult.status === 'fulfilled') setHealth(healthResult.value.data);
+      const ingestion = ingestionResult.status === 'fulfilled' ? ingestionResult.value.data : null;
+      const capture = captureResult.status === 'fulfilled' ? captureResult.value.data : null;
+      const readiness = readinessResult.status === 'fulfilled' ? readinessResult.value.data : null;
+      setHealth(assembleIntegrityHealth(ingestion, capture, readiness));
       if (securityResult.status === 'fulfilled') setSecurityState(securityResult.value.state);
     };
     void load();
@@ -26,7 +36,7 @@ export default function IntegrityMonitor() {
       alive = false;
       window.clearInterval(timer);
     };
-  }, []);
+  }, [user?.role]);
 
   const statusCards = [
     { label: 'Backend', value: health?.status, icon: ShieldCheck },
@@ -62,7 +72,7 @@ export default function IntegrityMonitor() {
             {[
               ['Packets received', health?.capture?.records_received],
               ['Packets validated', health?.capture?.records_validated],
-              ['SIH workers running', health?.sih_workers],
+              ['Detection workers running', health?.sih_workers],
               ['Database', health?.database],
               ['Metadata storage', health?.metadata_storage],
             ].map(([label, value]) => (

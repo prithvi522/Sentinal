@@ -216,7 +216,7 @@ export default function SihThreatIntelligence() {
   return <AppShell>
     <main className="mx-auto max-w-7xl space-y-5 px-4 py-6 text-white sm:px-6">
       <header className="flex flex-wrap items-center justify-between gap-3">
-        <div><p className="text-xs uppercase tracking-[0.25em] text-cyan/70">SIH26145 · Feature 10</p>
+        <div><p className="text-xs uppercase tracking-[0.25em] text-cyan/70">Feature 10</p>
           <h1 className="mt-2 flex items-center gap-3 font-display text-3xl"><Database className="text-cyan" />Threat Intelligence & IOC Correlation</h1>
           <p className="mt-2 max-w-3xl text-sm text-white/55">Local imported indicators are compared with observed metadata. A match confirms equality with an imported source record; it does not prove compromise.</p>
         </div>

@@ -1,4 +1,4 @@
-# SIH26145 Feature 9: Hybrid AI/ML threat assessment
+# Feature 9: Hybrid AI/ML Threat Assessment
 
 ## Scope and separation
 

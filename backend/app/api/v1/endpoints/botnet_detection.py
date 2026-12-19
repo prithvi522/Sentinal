@@ -1,4 +1,4 @@
-"""Authenticated APIs for SIH26145 passive Botnet C2 detection."""
+"""Authenticated APIs for passive Botnet C2 detection."""
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 

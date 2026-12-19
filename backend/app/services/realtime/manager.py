@@ -94,7 +94,7 @@ class LiveCaptureManager:
         self._deployment_interface_ids = deployment_interface_tokens()
 
     def set_flow_sink(self, sink: Any) -> None:
-        """Register the passive SIH flow consumer. The sink receives metadata only."""
+        """Register the passive flow consumer. The sink receives metadata only."""
         self._flow_sink = sink
 
     def set_packet_sink(self, sink: Any) -> None:
@@ -867,7 +867,7 @@ class LiveCaptureManager:
             await asyncio.sleep(settings.unidirectional_live_emit_interval_seconds)
 
     async def _emit_sih_flows(self) -> None:
-        """Forward only changed aggregate metadata into the shared SIH pipeline."""
+        """Forward only changed aggregate metadata into the shared detection pipeline."""
         if self._flow_sink is None:
             return
         with self._lock:

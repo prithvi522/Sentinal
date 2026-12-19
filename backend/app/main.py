@@ -13,14 +13,18 @@ if not os.environ.get("XDG_CONFIG_HOME"):
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 
 from app.api.v1.router import api_router
-from app.core.config import settings
+from app.core.config import settings, validate_jwt_secret
 from app.db.migrations import ensure_capture_directional_statistics_column, ensure_vulnerability_scan_owner_nullable
 from app.db.session import Base, SessionLocal, engine
 from app.models.traffic_capture import LiveCaptureSession
-from app.middleware.security import SecurityMiddleware
+from app.middleware.security import (
+    SecurityMiddleware,
+    validate_rate_limit_configuration,
+    validate_response_security_configuration,
+)
 from app.services.websocket_manager import ws_manager
 from app.services.unidirectional.engine import traffic_engine
 from app.services.unidirectional.replay import pcap_replay
@@ -82,7 +86,7 @@ def _submit_live_packet_to_sih(packet: dict) -> bool:
     segment = packet.pop("_encrypted_transport_segment", None)
     encrypted_packet = {**packet, "_encrypted_transport_segment": segment} if segment is not None else packet
     if packet.get("capture_timestamp_available") is False:
-        # General live telemetry keeps its display fallback, but SIH rates and
+        # General live telemetry keeps its display fallback, but detection rates and
         # alerts must only use a timestamp actually supplied by the capture.
         encrypted_packet["timestamp"] = None
     dispatch = live_detection_dispatcher.dispatch(
@@ -209,140 +213,35 @@ app.include_router(api_router, prefix="/api/v1")
 
 @app.get("/health")
 def health():
-    database_status = "connected"
-    completed_capture_at = None
+    database_available = True
     try:
         with engine.connect() as connection:
             connection.exec_driver_sql("SELECT 1")
-            try:
-                row = connection.exec_driver_sql(
-                    "SELECT completed_at FROM traffic_captures "
-                    "WHERE status = 'COMPLETED' AND completed_at IS NOT NULL "
-                    "ORDER BY completed_at DESC LIMIT 1"
-                ).first()
-                completed_capture_at = row[0].isoformat() if row and row[0] else None
-            except Exception:
-                # Older databases may not have the additive capture table yet.
-                completed_capture_at = None
     except Exception:
-        database_status = "unavailable"
-
-    capture_status = live_capture.status.lower()
-    pcap_status = ingestion.check_storage_health()
-    websocket_connections = len(ws_manager.active_connections)
+        database_available = False
     try:
-        approvals = _refresh_live_interface_approvals()
+        ingestion_available = ingestion.check_storage_health().get("status") == "healthy"
     except Exception:
-        approvals = {"approved": set(), "deployment": set()}
-    provider_status = live_capture.interfaces(approvals["approved"], approvals["deployment"])
-    provider_status["permission_status"] = live_capture.permission_status
-    provider_status["permission_interface"] = live_capture.permission_interface
-    live_sensor_available = bool(
-        provider_status.get("available")
-        and provider_status.get("allowlist_configured")
-        and provider_status.get("approved_interfaces")
+        ingestion_available = False
+
+    ready = database_available and ingestion_available
+    return JSONResponse(
+        status_code=200 if ready else 503,
+        content={
+            "status": "ready" if ready else "degraded",
+            "service": settings.app_name,
+            "backend": "responding",
+        },
     )
-    live_sensor_reason = provider_status.get("reason")
-    if provider_status.get("available") and not provider_status.get("approved_interfaces") and not live_sensor_reason:
-        live_sensor_reason = "No approved passive interface is available."
-    replay_available = pcap_status["status"] == "healthy"
-    ddos_status = ddos_detection_engine.status()
-    recon_status = recon_detection_engine.status()
-    botnet_status = botnet_detection_engine.status()
-    dns_status = dns_detection_engine.status()
-    encrypted_traffic_status = encrypted_traffic_engine.status()
-    exfiltration_status = exfiltration_detection_engine.status()
-    ai_ml_status = hybrid_ai_ml_engine.status()
-    worker_counts = {
-        "sih_analysis_tasks": sum(not task.done() for task in traffic_engine.worker_tasks),
-        **{f"live_{name}": count for name, count in live_capture.active_worker_counts().items()},
-        "feature_1_pcap_ingestion": int(ingestion.processing_active()),
-        "pcap_replay_task": int(bool(pcap_replay.task and not pcap_replay.task.done())),
-        "sih_ddos_detection": ddos_status["active_worker_count"],
-        "sih_recon_detection": recon_status["active_worker_count"],
-        "sih_botnet_detection": botnet_status["active_worker_count"],
-        "sih_dns_detection": dns_status["active_worker_count"],
-        "sih_encrypted_traffic_detection": encrypted_traffic_status["active_worker_count"],
-        "sih_data_exfiltration_detection": exfiltration_status["active_worker_count"],
-        "sih_ai_ml_inference": ai_ml_status["source_status"]["active_worker_count"],
-    }
-    successful_ingestions = [
-        (traffic_engine.last_successful_ingestion_at, "sih_flow_pipeline"),
-        (pcap_replay.last_successful_ingestion_at, "pcap_replay"),
-        (completed_capture_at, "completed_pcap_ingestion"),
-    ]
-    last_successful_ingestion = max(
-        (item for item in successful_ingestions if item[0]),
-        key=lambda item: item[0],
-        default=(None, None),
-    )
-    ready = database_status == "connected" and pcap_status["status"] == "healthy"
-    reasons = [pcap_status.get("reason")]
-    if database_status != "connected":
-        reasons.append("Database health query failed")
-    return {
-        "status": "ready" if ready else "degraded",
-        "service": settings.app_name,
-        "backend": "responding",
-        "database": database_status,
-        "capture": {
-            "status": capture_status,
-            "interface": live_capture.interface,
-            "interface_name": live_capture.interface_name,
-            "capture_session_id": live_capture.capture_session_id,
-            "records_received": live_capture.captured,
-            "bytes_received": live_capture.bytes_captured,
-            "records_processed": live_capture.processed,
-            "records_validated": live_capture.validated,
-            "queue_drops": live_capture.dropped,
-            "provider_drops": live_capture.provider_dropped_packets,
-            "processing_errors": live_capture.processing_errors,
-            "session_started_at": live_capture.started_at_utc.isoformat() if live_capture.started_at_utc else None,
-            "session_stopped_at": live_capture.stopped_at_utc.isoformat() if live_capture.stopped_at_utc else None,
-            "error": live_capture.error,
-            "last_received_packet_timestamp": live_capture.last_received_packet_timestamp,
-            "approved_interfaces": provider_status.get("approved_interfaces", []),
-            "provider": provider_status,
-            "permission_status": provider_status.get("permission_status", live_capture.permission_status),
-        },
-        "live_sensor": {
-            "available": live_sensor_available,
-            "status": "available" if live_sensor_available else "unavailable",
-            "reason": live_sensor_reason,
-        },
-        "pcap_replay": {
-            "available": replay_available,
-            "reason": None if replay_available else pcap_status.get("reason"),
-            "status": pcap_replay.overview(),
-        },
-        "pcap_parser": pcap_status["parser"],
-        "pcap_parser_reason": pcap_status.get("parser_reason"),
-        "ddos_detection": ddos_status,
-        "recon_detection": recon_status,
-        "botnet_detection": botnet_status,
-        "dns_detection": dns_status,
-        "encrypted_traffic_detection": encrypted_traffic_status,
-        "data_exfiltration_detection": exfiltration_status,
-        "live_detection_dispatch": live_detection_dispatcher.status(),
-        "hybrid_ai_ml_engine": ai_ml_status,
-        "metadata_storage": pcap_status["metadata_storage"],
-        "metadata_storage_reason": pcap_status.get("metadata_storage_reason"),
-        "reason": "; ".join(reason for reason in reasons if reason) or None,
-        "websocket": {
-            "status": "connected" if websocket_connections else "idle",
-            "active_connections": websocket_connections,
-        },
-        "sih_workers": worker_counts["sih_analysis_tasks"],
-        "worker_counts": worker_counts,
-        "active_worker_count": sum(worker_counts.values()),
-        "last_successful_ingestion_at": last_successful_ingestion[0],
-        "last_successful_ingestion_source": last_successful_ingestion[1],
-        "physical_one_way_isolation": "not_verified_by_software",
-    }
 
 
 @app.on_event("startup")
 async def on_startup():
+    # Reject unsafe security settings before create_all or migrations can touch
+    # the configured database.
+    validate_jwt_secret(settings.jwt_secret, settings.environment)
+    validate_rate_limit_configuration(settings)
+    validate_response_security_configuration(settings)
     Base.metadata.create_all(bind=engine)
     ensure_capture_directional_statistics_column(engine)
     ensure_vulnerability_scan_owner_nullable(engine)
@@ -350,7 +249,7 @@ async def on_startup():
     _refresh_live_interface_approvals()
     _recover_interrupted_live_capture_sessions()
     # The existing passive capture manager forwards only aggregate metadata into
-    # the SIH engine. It never gives the engine a transmit/control capability.
+    # the detection engine. It never gives the engine a transmit/control capability.
     # Worker tasks are acquired only by an authorized explicit capture, replay, or ingest action.
     live_capture.set_flow_sink(traffic_engine.submit)
     live_capture.set_packet_sink(_submit_live_packet_to_sih)
@@ -360,7 +259,21 @@ async def on_startup():
             await delegate(event)
             await hybrid_ai_ml_engine.observe_detector_event(event)
         return publish
-    ddos_detection_engine.set_broadcaster(feature9_broadcaster(traffic_engine.ws.broadcast_json))
+    async def publish_ddos_alert(event):
+        # Keep the existing admin traffic stream and notify the shared,
+        # role-validated alert stream so the analyst/admin Threat Map can
+        # recover the persisted record through its authenticated API.
+        await traffic_engine.ws.broadcast_json(event)
+        payload = event.get("payload") or event.get("data") or {}
+        await ws_manager.broadcast_json({
+            "type": "threat_map_refresh",
+            "channel": "threat_map_refresh",
+            "payload": {
+                "source_module": "FEATURE3",
+                "event_id": payload.get("alert_id") if isinstance(payload, dict) else None,
+            },
+        })
+    ddos_detection_engine.set_broadcaster(feature9_broadcaster(publish_ddos_alert))
     recon_detection_engine.set_broadcaster(feature9_broadcaster(ws_manager.broadcast_json))
     botnet_detection_engine.set_broadcaster(feature9_broadcaster(ws_manager.broadcast_json))
     dns_detection_engine.set_broadcaster(feature9_broadcaster(ws_manager.broadcast_json))

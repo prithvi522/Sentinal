@@ -1,4 +1,4 @@
-# SIH26145 Feature 7: Encrypted Traffic Metadata Analysis
+# Feature 7: Encrypted Traffic Metadata Analysis
 
 Feature 7 is a passive, metadata-only TLS and QUIC analyzer available at `/unidirectional-defense/encrypted-traffic`. It accepts packets from the existing live sensor, PCAP replay, or an explicit historical-analysis action. Source types and run IDs remain separate in status, flows, and alert history.
 

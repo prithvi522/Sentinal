@@ -1,4 +1,4 @@
-# SIH26145 Feature 5: passive Botnet C2 beaconing indicators
+# Feature 5: Passive Botnet C2 Beaconing Indicators
 
 ## Scope and claim
 

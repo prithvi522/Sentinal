@@ -1,4 +1,4 @@
-"""Strict request contracts for SIH incident administration and investigation."""
+"""Strict request contracts for incident administration and investigation."""
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, StrictStr, field_validator

@@ -155,7 +155,7 @@ export default function Dashboard() {
           <button onClick={manualRefresh} disabled={refreshing} className="px-4 py-2 rounded bg-cyan text-black font-semibold">
             {refreshing ? 'Refreshing...' : 'Refresh Dashboard'}
           </button>
-          <div className="text-sm text-white/50">Refreshes every 20 seconds and after observed SIH alerts.</div>
+          <div className="text-sm text-white/50">Refreshes every 20 seconds and after observed detection alerts.</div>
         </div>
 
         {loading && <div className="glass-card p-4">Loading stored security records...</div>}
@@ -243,7 +243,7 @@ export default function Dashboard() {
               <button onClick={() => navigate('/threat-map')} className="glass-card content-surface p-4 text-left border border-white/10 hover:border-cyan/40 transition">
                 <p className="text-white/45 text-xs uppercase tracking-[0.2em]">New Module</p>
                 <h3 className="font-display text-xl text-cyan mt-1">Threat Heatmap</h3>
-                <p className="text-white/60 text-sm mt-1">View only non-simulated SIH events with verified location provenance.</p>
+                <p className="text-white/60 text-sm mt-1">View only non-simulated security events with verified location provenance.</p>
               </button>
             </div>
 

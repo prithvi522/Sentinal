@@ -1,4 +1,4 @@
-# SIH26145 Network Feature Extraction
+# Feature 2: Network Feature Extraction
 
 Feature schema version `1.0` is produced by
 `app.services.unidirectional.features.StreamingFeatureExtractor`. Call

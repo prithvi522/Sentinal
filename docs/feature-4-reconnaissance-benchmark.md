@@ -1,4 +1,4 @@
-# SIH26145 reconnaissance replay benchmark
+# Feature 4 Reconnaissance Replay Benchmark
 
 Feature 4 uses the existing PCAP replay measurements. A run is tied to one dataset SHA-256, replay speed, Feature 2 limits, and reconnaissance configuration version. The response includes the host OS, architecture, processor, logical CPU count, Python version, capture size, measurement duration, and capture timestamp span so results can be reproduced and compared.
 

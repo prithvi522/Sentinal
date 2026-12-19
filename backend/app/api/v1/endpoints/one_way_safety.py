@@ -1,4 +1,4 @@
-"""Administrator-triggered, evidence-backed SIH26145 safety verification API."""
+"""Administrator-triggered, evidence-backed safety verification API."""
 from __future__ import annotations
 
 import csv
@@ -165,7 +165,7 @@ def export_report(run_id: str, format: str, db: Session = Depends(get_db), user:
     report = public_run(row, user.role == "admin")
     if not report.get("integrity", {}).get("stored_digest_matches"):
         raise HTTPException(status_code=409, detail="Report integrity check failed; export is blocked")
-    base = f"sih-one-way-safety-{row.run_id}"
+    base = f"sentinelai-one-way-safety-{row.run_id}"
     audit_event(db, user, "REPORT_EXPORTED", row.run_id, {"format": format.lower(), "finalized": row.finalized_at is not None})
     if format.lower() == "json":
         db.commit()

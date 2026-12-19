@@ -1,4 +1,4 @@
-"""Read-only software evidence collection for SIH26145 one-way safety reviews.
+"""Read-only software evidence collection for one-way safety reviews.
 
 This module never opens sockets, sends packets, launches probes, or starts workers.
 It parses source with ``ast``, reads application configuration, and snapshots the
@@ -49,9 +49,9 @@ COMPONENTS: tuple[dict[str, Any], ...] = (
     {"id": "FEATURE6", "name": "DGA and DNS detection", "plane": "MONITORING_DATA_PLANE", "files": ["backend/app/services/unidirectional/dns_detection.py"], "boundary": "Analyzes DNS evidence already present in capture metadata; it is not an active resolver."},
     {"id": "FEATURE7", "name": "Encrypted traffic metadata analysis", "plane": "MONITORING_DATA_PLANE", "files": ["backend/app/services/unidirectional/encrypted_traffic.py", "backend/app/services/unidirectional/encrypted_protocols.py"], "boundary": "Parses observed transport metadata and TLS/QUIC evidence in process."},
     {"id": "FEATURE8", "name": "Data exfiltration detection", "plane": "MONITORING_DATA_PLANE", "files": ["backend/app/services/unidirectional/exfiltration_detection.py"], "boundary": "Analyzes observed flow metadata; no response or mitigation operation is part of this service."},
-    {"id": "FEATURE9", "name": "Hybrid AI/ML inference", "plane": "MONITORING_DATA_PLANE", "files": ["backend/app/services/unidirectional/ai_ml_engine.py", "backend/app/services/unidirectional/model_inference.py", "backend/app/services/unidirectional/ml.py"], "boundary": "The SIH inference path consumes feature records and uses the configured model/runtime. External model services are not inferred safe by this inventory."},
-    {"id": "FEATURE10", "name": "Threat intelligence IOC correlation", "plane": "MONITORING_DATA_PLANE", "files": ["backend/app/services/sih_threat_intelligence.py", "backend/app/api/v1/endpoints/threat_intelligence_ioc.py"], "boundary": "SIH feeds and correlation operate on locally imported IOC records; source states no mandatory external lookups. The separate legacy reputation service is listed under management integrations."},
-    {"id": "FEATURE11", "name": "Incident management and evidence", "plane": "MONITORING_DATA_PLANE", "files": ["backend/app/services/incident_management.py", "backend/app/api/v1/endpoints/incident_management.py"], "boundary": "Correlates stored SIH evidence and writes incident records through the application database."},
+    {"id": "FEATURE9", "name": "Hybrid AI/ML inference", "plane": "MONITORING_DATA_PLANE", "files": ["backend/app/services/unidirectional/ai_ml_engine.py", "backend/app/services/unidirectional/model_inference.py", "backend/app/services/unidirectional/ml.py"], "boundary": "The inference path consumes feature records and uses the configured model/runtime. External model services are not inferred safe by this inventory."},
+    {"id": "FEATURE10", "name": "Threat intelligence IOC correlation", "plane": "MONITORING_DATA_PLANE", "files": ["backend/app/services/sih_threat_intelligence.py", "backend/app/api/v1/endpoints/threat_intelligence_ioc.py"], "boundary": "Feeds and correlation operate on locally imported IOC records; source states no mandatory external lookups. The separate legacy reputation service is listed under management integrations."},
+    {"id": "FEATURE11", "name": "Incident management and evidence", "plane": "MONITORING_DATA_PLANE", "files": ["backend/app/services/incident_management.py", "backend/app/api/v1/endpoints/incident_management.py"], "boundary": "Correlates stored detection evidence and writes incident records through the application database."},
     {"id": "FEATURE12", "name": "Performance evaluation", "plane": "MONITORING_DATA_PLANE", "files": ["backend/app/services/performance_evaluation.py", "backend/app/api/v1/endpoints/performance_evaluation.py"], "boundary": "Explicit benchmark action reads retained capture metadata or samples an already-active sensor; it does not start capture. Source includes a fixed local git revision subprocess call."},
 )
 
@@ -59,7 +59,7 @@ TRUST_BOUNDARIES: tuple[dict[str, str], ...] = (
     {"id": "monitoring_data_plane", "classification": "MONITORING_DATA_PLANE", "components": "Features 1–12", "description": "Passive capture and stored/offline packet processing, extraction, detection, inference, IOC correlation, incident evidence and benchmark analysis. This application boundary does not prove a receive-only NIC or physical isolation."},
     {"id": "application_management_plane", "classification": "MANAGEMENT_PLANE", "components": "FastAPI HTTP/WebSocket listeners, authentication/RBAC, administrator actions, dashboard and health endpoints", "description": "Expected inbound browser/application sessions. Server WebSocket messages are responses on client-established sessions, not connections to monitored endpoints. Current checked-in Docker Compose publishes backend 8000, PostgreSQL 5432, and frontend 5173; Dockerfile/development launcher bind the backend to 0.0.0.0. Actual reachability and firewall exposure still require host/deployment review."},
     {"id": "database_storage", "classification": "MANAGEMENT_PLANE_STORAGE", "components": "SQLAlchemy database engine and persisted metadata/configuration", "description": "Application database connection. This review reports backend type and a local SELECT 1 result without exposing connection strings or credentials."},
-    {"id": "external_reputation", "classification": "MANAGEMENT_EXTERNAL_INTEGRATION_REQUIRES_REVIEW", "components": "Legacy ThreatIntelligence.enrich_ip/analyze_indicator", "description": "When provider settings are present, calls VirusTotal, AbuseIPDB, Shodan and/or a configurable ThreatFox URL. Call sites are legacy intelligence/dashboard/threat-hunter workflows, not the SIH Feature 10 local IOC correlation engine. Indicator data may leave the host; the configurable endpoint is not constrained to an external trust domain."},
+    {"id": "external_reputation", "classification": "MANAGEMENT_EXTERNAL_INTEGRATION_REQUIRES_REVIEW", "components": "Legacy ThreatIntelligence.enrich_ip/analyze_indicator", "description": "When provider settings are present, calls VirusTotal, AbuseIPDB, Shodan and/or a configurable ThreatFox URL. Call sites are legacy intelligence/dashboard/threat-hunter workflows, not the Feature 10 local IOC correlation engine. Indicator data may leave the host; the configurable endpoint is not constrained to an external trust domain."},
     {"id": "local_ai_integration", "classification": "UNCLASSIFIED", "components": "local_ai.summarize_with_ollama", "description": "Optional HTTP client uses OLLAMA_BASE_URL, but no in-repository call site was found during this review. A configured URL or dynamic invocation requires operator review; its destination and data handling are not established here."},
 )
 
@@ -651,7 +651,7 @@ def build_verification_report(db: Session, reason: str, requester: User) -> dict
         "AST call-site scan plus reviewed source call-path classification; no API is invoked.", connection_result,
         active_connection_findings or ["No active connection API call sites found in scanned backend/app Python source."],
         ["The ThreatIntelligence service is reachable from legacy intelligence, dashboard and threat-hunter paths and may disclose observed indicators to configured providers.",
-         "The separate SIH Feature 10 correlation service uses local imported IOC records; it does not require a third-party lookup.",
+         "The separate Feature 10 correlation service uses local imported IOC records; it does not require a third-party lookup.",
          "The optional Ollama helper has no in-repository call site located; destination safety remains unclassified."],
     ))
     checks[-1]["observed_findings"] = active_connection_findings
@@ -775,7 +775,7 @@ def build_verification_report(db: Session, reason: str, requester: User) -> dict
     assessment = _assessment(checks, hardware["status"])
     revision = _get_revision()
     return {
-        "project": "SentinelAI OS — SIH26145 Feature 13 One-Way Safety Verification",
+        "project": "SentinelAI OS — Feature 13 One-Way Safety Verification",
         "run_id": str(uuid.uuid4()),
         "created_at": _now().isoformat() + "Z",
         "requested_by": requester.email,
@@ -870,7 +870,7 @@ def current_overview(db: Session, is_admin: bool) -> dict[str, Any]:
         },
         "hardware_assessment": _redacted_hardware(hardware, is_admin),
         "boundaries": list(TRUST_BOUNDARIES),
-        "project": "SentinelAI OS — SIH26145 Feature 13 One-Way Safety Verification",
+        "project": "SentinelAI OS — Feature 13 One-Way Safety Verification",
         "required_disclaimer": DISCLAIMER,
     }
 

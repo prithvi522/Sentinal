@@ -1,4 +1,4 @@
-"""Authenticated SIH Feature 11 incident dashboard and case-management API."""
+"""Authenticated Feature 11 incident dashboard and case-management API."""
 from datetime import datetime
 
 from fastapi import APIRouter, Depends, HTTPException, Query

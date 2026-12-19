@@ -179,7 +179,7 @@ export default function PerformanceEvaluation() {
       const { data } = await api.get(`/unidirectional/performance/benchmarks/${runId}/export/${format}`, { responseType: 'blob' });
       const link = document.createElement('a');
       link.href = URL.createObjectURL(data);
-      link.download = `sih-performance-${runId}.${format}`;
+      link.download = `sentinelai-performance-${runId}.${format}`;
       link.click();
       URL.revokeObjectURL(link.href);
     } catch (error) { setNotice(getDetail(error)); }
@@ -193,7 +193,7 @@ export default function PerformanceEvaluation() {
     <div className="h-full overflow-y-auto p-4 pb-24 text-white md:p-6">
       <div className="mx-auto max-w-7xl space-y-5">
         <header className="flex flex-wrap items-center justify-between gap-3">
-          <div><p className="text-xs uppercase tracking-[0.25em] text-cyan/70">SIH26145 · Feature 12</p>
+          <div><p className="text-xs uppercase tracking-[0.25em] text-cyan/70">Feature 12</p>
             <h1 className="mt-1 font-display text-3xl">Performance Evaluation</h1>
             <p className="mt-2 max-w-3xl text-sm text-white/50">Explicit, bounded measurements of retained metadata, the isolated Feature 2 extractor, and already active passive sensor counters.</p>
           </div>

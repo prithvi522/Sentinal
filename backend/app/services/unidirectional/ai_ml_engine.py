@@ -1,4 +1,4 @@
-"""Isolated, administrator-controlled hybrid AI/ML lifecycle for SIH26145."""
+"""Isolated, administrator-controlled hybrid AI/ML lifecycle."""
 from __future__ import annotations
 
 import asyncio
@@ -286,7 +286,7 @@ class HybridAiMlEngine:
     def _make_item(self, feature_record: dict[str, Any], *, source_type: str, source_run_id: str,
                    capture_id: str | None) -> dict[str, Any]:
         if feature_record.get("simulated") is True or str(feature_record.get("origin") or "").lower() in SIMULATED_ORIGINS:
-            raise FeatureVectorError("SIMULATED_INPUT_REJECTED", "Simulated or demo feature records are excluded from SIH Feature 9.")
+            raise FeatureVectorError("SIMULATED_INPUT_REJECTED", "Simulated or demo feature records are excluded from Feature 9.")
         vector = build_feature_vector(feature_record, capture_id=capture_id, source_type=source_type)
         vector["source_type"] = source_type
         if not vector.get("capture_id"):

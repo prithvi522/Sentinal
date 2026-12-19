@@ -28,7 +28,7 @@ def footer(canvas, doc):
     canvas.line(1.6 * cm, 1.35 * cm, 19.4 * cm, 1.35 * cm)
     canvas.setFont("Helvetica", 8)
     canvas.setFillColor(MUTED)
-    canvas.drawString(1.6 * cm, 0.85 * cm, "SENTINELAI OS  |  SIH26145  |  PASSIVE DEFENCE INTELLIGENCE")
+    canvas.drawString(1.6 * cm, 0.85 * cm, "SENTINELAI OS  |  PASSIVE DEFENCE INTELLIGENCE")
     canvas.drawRightString(19.4 * cm, 0.85 * cm, f"Page {doc.page}")
     canvas.restoreState()
 
@@ -81,7 +81,7 @@ def build():
     story = [Spacer(1, 2.0 * cm), p("SENTINELAI OS", ParagraphStyle("Brand", parent=body, textColor=CYAN, fontName="Helvetica-Bold", fontSize=12, alignment=TA_CENTER)),
              Spacer(1, 0.3 * cm), p("Passive Traffic Intelligence", title),
              p("Feature Guide and Working Capability Overview", ParagraphStyle("CoverSub", parent=subtitle, alignment=TA_CENTER)),
-             Spacer(1, 0.5 * cm), p("SIH26145 · Unidirectional Data-Diode Cybersecurity Pipeline", centered),
+             Spacer(1, 0.5 * cm), p("Unidirectional Data-Diode Cybersecurity Pipeline", centered),
              Spacer(1, 1.1 * cm),
              table([[p("OPERATING PRINCIPLE", body)], [p("Production traffic is observed through a one-way TAP or data diode. SentinelAI OS transforms passive packet and flow metadata into evidence-backed security intelligence, without probing, decrypting, blocking, or transmitting into the production network.", body)]], [17.8 * cm]),
              Spacer(1, 0.8 * cm), p("Working prototype · Streaming telemetry · Dashboard alerts · Metadata-only analysis", centered), PageBreak()]

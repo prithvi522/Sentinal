@@ -1,4 +1,4 @@
-"""Administrator-controlled SIH26145 performance evaluation API."""
+"""Administrator-controlled Feature 12 performance evaluation API."""
 from __future__ import annotations
 
 import csv
@@ -64,7 +64,7 @@ def performance_status(db: Session = Depends(get_db), user: User = Depends(reade
         database = "UNAVAILABLE"
         live = live_capture.performance_snapshot()
         return {
-            "module": "SIH26145 Feature 12", "status": "DEGRADED", "database": database,
+            "module": "Feature 12", "status": "DEGRADED", "database": database,
             "configuration": {"state": "UNAVAILABLE", "version": None, "values": None,
                               "errors": ["Benchmark database status could not be read."]},
             "history": {"state": "UNAVAILABLE", "run_count": None}, "active_run": None,
@@ -84,7 +84,7 @@ def performance_status(db: Session = Depends(get_db), user: User = Depends(reade
     live = live_capture.performance_snapshot()
     metadata_storage_exists = ingestion.CAPTURE_STORAGE_DIR.is_dir()
     return {
-        "module": "SIH26145 Feature 12",
+        "module": "Feature 12",
         "status": "READY" if database == "AVAILABLE" else "DEGRADED",
         "database": database,
         "configuration": {"state": "CONFIGURED" if config else "UNCONFIGURED",
@@ -218,7 +218,7 @@ def export_benchmark(run_id: str, format: str, db: Session = Depends(get_db), _:
     if row.state != "COMPLETED" or row.results is None:
         raise HTTPException(status_code=409, detail="Only completed benchmark reports can be exported")
     report = PerformanceCoordinator.public_run(row)
-    filename = f"sih-performance-{row.run_id}"
+    filename = f"sentinelai-performance-{row.run_id}"
     if format == "json":
         content = json.dumps(report, indent=2, ensure_ascii=False, allow_nan=False).encode("utf-8")
         return Response(content, media_type="application/json", headers={"Content-Disposition": f'attachment; filename="{filename}.json"'})
@@ -251,7 +251,7 @@ def export_benchmark(run_id: str, format: str, db: Session = Depends(get_db), _:
         document = SimpleDocTemplate(buffer, pagesize=A4, rightMargin=16 * mm, leftMargin=16 * mm,
                                      topMargin=15 * mm, bottomMargin=15 * mm)
         styles = getSampleStyleSheet()
-        content = [Paragraph("SentinelAI SIH26145 Performance Report", styles["Title"]),
+        content = [Paragraph("SentinelAI Performance Report · Feature 12", styles["Title"]),
                    Paragraph(f"Run: {escape(row.run_id)}", styles["Normal"]),
                    Paragraph(f"Source: {escape(row.source_classification)} | Feature: {escape(row.feature_code)} | State: {escape(row.state)}", styles["Normal"]),
                    Paragraph(f"Capture reference: {escape(row.capture_id or 'Not applicable')}", styles["Normal"]),

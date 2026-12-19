@@ -70,7 +70,7 @@ export default function UnidirectionalTraffic() {
     form.append('file', file);
     try {
       const { data: result } = await api.post('/unidirectional/analyze-pcap', form);
-      setError(`${result.packets_processed ?? 0} packets replayed; ${result.flows_analyzed ?? 0} flow records processed; ${result.alerts_generated ?? 0} aggregated SIH incidents generated.`);
+      setError(`${result.packets_processed ?? 0} packets replayed; ${result.flows_analyzed ?? 0} flow records processed; ${result.alerts_generated ?? 0} aggregated detection incidents generated.`);
       await load();
     } catch (err) {
       setError(err?.response?.data?.detail || 'PCAP analysis failed.');
@@ -249,7 +249,7 @@ export default function UnidirectionalTraffic() {
         <div className="glass-card content-surface p-5 border border-cyan/25">
           <div className="flex flex-col gap-4 xl:flex-row xl:items-end xl:justify-between">
             <div>
-              <p className="text-xs uppercase tracking-[.28em] text-white/45">SIH26145 · Passive metadata analysis</p>
+              <p className="text-xs uppercase tracking-[.28em] text-white/45">Passive metadata analysis</p>
               <h1 className="font-display text-3xl md:text-4xl text-cyan mt-2">Unidirectional Defense</h1>
               <p className="text-white/65 mt-2 max-w-3xl">Rule-based analysis of packet metadata from selected captures and configured passive sources. Physical one-way isolation is not verifiable by this software. Demo scenarios remain separate and labeled DEMO / SIMULATED.</p>
             </div>
@@ -377,7 +377,7 @@ export default function UnidirectionalTraffic() {
             <div>
               <p className="text-xs uppercase tracking-[.2em] text-white/45">Offline streaming verification</p>
               <h2 className="mt-1 font-display text-xl text-lime">PCAP replay · not a live sensor</h2>
-              <p className="mt-1 text-xs text-white/55">Reads the selected capture packet by packet, retains capture timestamps, builds bounded feature windows, and submits completed flows to SIH detection.</p>
+              <p className="mt-1 text-xs text-white/55">Reads the selected capture packet by packet, retains capture timestamps, builds bounded feature windows, and submits completed flows to the detection engines.</p>
             </div>
             <div className="flex flex-wrap items-center gap-2">
               <label className="cursor-pointer rounded border border-lime/40 px-3 py-2 text-sm text-lime">
@@ -394,7 +394,7 @@ export default function UnidirectionalTraffic() {
               {pcapReplay?.running && <button onClick={() => controlPcapReplay('cancel')} className="rounded border border-danger/40 px-3 py-2 text-sm text-danger">Cancel</button>}
             </div>
           </div>
-          <p className="mt-3 text-xs text-lime">State: {pcapReplay?.state || 'STOPPED'} | Packets: {pcapReplay?.metrics?.packets_processed ?? 0} | Feature windows: {pcapReplay?.metrics?.feature_windows_completed ?? 0} | Aggregated SIH DDoS incidents: {pcapReplay?.metrics?.alerts_generated ?? 0} | DDoS incident updates: {pcapReplay?.metrics?.alerts_updated ?? 0} | Recon incidents: {pcapReplay?.metrics?.reconnaissance?.alerts_generated ?? 0}</p>
+          <p className="mt-3 text-xs text-lime">State: {pcapReplay?.state || 'STOPPED'} | Packets: {pcapReplay?.metrics?.packets_processed ?? 0} | Feature windows: {pcapReplay?.metrics?.feature_windows_completed ?? 0} | Aggregated DDoS incidents: {pcapReplay?.metrics?.alerts_generated ?? 0} | DDoS incident updates: {pcapReplay?.metrics?.alerts_updated ?? 0} | Recon incidents: {pcapReplay?.metrics?.reconnaissance?.alerts_generated ?? 0}</p>
           {pcapReplay?.error && <p role="status" className="mt-2 text-sm text-warning">{pcapReplay.error}</p>}
           {pcapReplay?.metrics && <p className="mt-1 text-xs text-white/55">Replay processing throughput: {pcapReplay.metrics.processing_packets_per_second ?? pcapReplay.metrics.packets_per_second ?? 'Unavailable'} packets/s | {pcapReplay.metrics.megabits_per_second ?? 'Unavailable'} Mbps (backend wall-clock processing, not capture-time traffic rate) | capture timestamp span {pcapReplay.metrics.capture_timestamp_span_seconds ?? 'Unavailable'}s | avg packet processing {pcapReplay.metrics.average_packet_processing_latency_ms ?? 'Unavailable'} ms | peak sampled process working set {pcapReplay.metrics.process_working_set_peak_sampled_bytes ?? 'Unavailable'} bytes | queue peak {pcapReplay.metrics.queue_depth_peak_sampled ?? 'Unavailable'} | dropped records {pcapReplay.metrics.queue_drops_total ?? 'Unavailable'}</p>}
           {pcapReplay?.file_sha256 && <p className="mt-1 break-all text-[10px] text-white/40">Dataset SHA-256: {pcapReplay.file_sha256}</p>}
@@ -471,7 +471,7 @@ export default function UnidirectionalTraffic() {
                   <p className="text-white font-medium">{alert.threat_class}</p>
                   <span className={`rounded-full border px-2 py-0.5 text-xs ${tone[alert.severity] || 'text-white/70 border-white/20'}`}>{alert.severity}</span>
                   <span className="text-[10px] text-white/50">Heuristic evidence score {Math.round(alert.confidence * 1000) / 10}% | not a calibrated probability</span>
-                  <span className={`rounded border px-2 py-0.5 text-[10px] ${alert.source_kind === 'sih_replay' ? 'border-lime/30 text-lime' : 'border-cyan/30 text-cyan'}`}>{alert.source_kind === 'sih_replay' ? 'PCAP REPLAY · OFFLINE' : alert.source_kind === 'live_passive_feed' ? 'LIVE SENSOR' : 'SIH26145 DETECTION'}</span>
+                  <span className={`rounded border px-2 py-0.5 text-[10px] ${alert.source_kind === 'sih_replay' ? 'border-lime/30 text-lime' : 'border-cyan/30 text-cyan'}`}>{alert.source_kind === 'sih_replay' ? 'PCAP REPLAY · OFFLINE' : alert.source_kind === 'live_passive_feed' ? 'LIVE SENSOR' : 'SENTINELAI DETECTION'}</span>
                 </div>
                 <p className="text-white/55 text-sm mt-1">Time: {alert.timestamp || 'Unavailable'} · Flow ID: {alert.flow_id || 'Unavailable'}</p>
                 <p className="text-white/55 text-sm mt-1">{alert.source || 'Unavailable'} → {alert.destination || 'Unavailable'} · {alert.protocol || 'Unavailable'}</p>
@@ -484,7 +484,7 @@ export default function UnidirectionalTraffic() {
           </div>
         </div>
 
-        {demoAlerts.length > 0 && <section className="glass-card border border-amber-300/20 p-4"><p className="text-xs uppercase tracking-[.2em] text-amber-200">DEMO / SIMULATED · excluded from SIH detections</p><h2 className="font-display text-xl text-amber-100 mt-1">Scenario alerts</h2><div className="mt-3 space-y-2">{demoAlerts.map((alert) => <div key={alert.alert_id} className="rounded border border-amber-200/10 bg-black/20 p-3"><p className="font-medium text-white">{alert.threat_class} · {alert.severity} · {Math.round(alert.confidence * 100)}%</p><p className="mt-1 text-xs text-white/60">{alert.description || alert.recommended_action}</p><p className="mt-1 text-xs text-amber-100/70">{JSON.stringify(alert.supporting_features || alert.evidence?.signals || [])}</p></div>)}</div></section>}
+        {demoAlerts.length > 0 && <section className="glass-card border border-amber-300/20 p-4"><p className="text-xs uppercase tracking-[.2em] text-amber-200">DEMO / SIMULATED · excluded from observed detections</p><h2 className="font-display text-xl text-amber-100 mt-1">Scenario alerts</h2><div className="mt-3 space-y-2">{demoAlerts.map((alert) => <div key={alert.alert_id} className="rounded border border-amber-200/10 bg-black/20 p-3"><p className="font-medium text-white">{alert.threat_class} · {alert.severity} · {Math.round(alert.confidence * 100)}%</p><p className="mt-1 text-xs text-white/60">{alert.description || alert.recommended_action}</p><p className="mt-1 text-xs text-amber-100/70">{JSON.stringify(alert.supporting_features || alert.evidence?.signals || [])}</p></div>)}</div></section>}
       </div>
     </AppShell>
   );

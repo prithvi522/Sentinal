@@ -1172,7 +1172,7 @@ class BotnetDetectionEngine:
             run = self._runs.get(source_type) or self._latest_runs.get(source_type)
             sources[source_type] = self._run_status(run, source_type in self._runs)
         return {
-            "service": "SIH26145 Botnet Command and Control Detection Engine",
+            "service": "Feature 5 Botnet Command and Control Detection Engine",
             "health": "READY" if configuration is not None and configuration.enabled else config_state,
             "configuration_state": config_state,
             "configuration_valid": configuration is not None,

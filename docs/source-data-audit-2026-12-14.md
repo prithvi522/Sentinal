@@ -32,7 +32,7 @@
 |---|---|---|
 | `backend/app/services/demo_feed.py`, `backend/app/main.py` — `demo_feed_loop()` | Every 12 seconds picks from five fixed country/headline pairs, including a ransomware headline, and generates an alert count from 3 to 42. The loop starts at application startup. | Demo feed, not threat intelligence or observed network traffic. It is tagged `DEMO / SIMULATED` and sent on demo channels, but it still runs automatically. |
 | `backend/app/services/simulation.py`, `backend/app/main.py` — `simulation_loop()` | Generates a random example attack at the configured interval (8 seconds by default) and broadcasts it. The loop starts at application startup. | Explicitly tagged simulation data; timer-driven generation conflicts with the requirement not to generate notifications merely because a timer runs. |
-| `backend/app/services/attack_simulator.py`, `/simulate-attack` | Randomly selects one of six pre-scripted attacks and synthetic source/score fields after an explicit user request. | Legitimate user-triggered Attack Simulator demo; keep isolated and never count as observed SIH data. |
+| `backend/app/services/attack_simulator.py`, `/simulate-attack` | Randomly selects one of six pre-scripted attacks and synthetic source/score fields after an explicit user request. | Legitimate user-triggered Attack Simulator demo; keep isolated and never count as observed detection data. |
 | `backend/app/services/unidirectional/engine.py` | `synthetic_flow()`, `/demo/start`, `/replay/start`, `/dataset/generate`, and benchmark paths generate scenario flows. Demo analysis now uses separate demo lists/channels; synthetic benchmark output is separate from observed results. | Test/demo source. It must stay out of capture metrics and all production detection metrics. |
 | `frontend/src/pages/ThreatMap.jsx` | Seeds fixed countries, severities, timestamps, headlines, and attack counts before WebSocket data arrives. | Sample map content, not geographic detection evidence. |
 | `frontend/src/pages/NewUI.jsx` | Sets a fixed score, threat count, scan count, recommendations, and two sample events locally. | Explicit local demo page; no backend source is used. |
@@ -61,27 +61,27 @@ Automated fixtures are under `backend/tests`, including generated PCAP/PCAPNG ca
 ## E. Test-only fixtures
 
 - PCAP/PCAPNG test packets and database rows in `backend/tests/*` are automated fixtures.
-- The provenance tests verify separation of simulated and observed SIH paths and dashboard exclusion. Fixtures must remain test-scoped.
+- The provenance tests verify separation of simulated and observed detection paths and dashboard exclusion. Fixtures must remain test-scoped.
 
 ## Data-source and architecture status
 
-- **PCAP/PCAPNG:** the upload/history pipeline streams packet parsing into bounded feature state and persistent capture metadata. Its incremental capture worker does not currently submit capture-derived records to the SIH detection engine. The older `/unidirectional/analyze-pcap` endpoint does call the engine after extracting the capture flows.
-- **Passive interface:** a Scapy `AsyncSniffer` manager exists and forwards normalized metadata to the bounded SIH worker queue. Runtime status was STOPPED; no interface was allow-listed. It sets `LIVE` after sniffer startup, before validating that any packet has arrived. The code cannot prove a physical data-diode boundary.
+- **PCAP/PCAPNG:** the upload/history pipeline streams packet parsing into bounded feature state and persistent capture metadata. Its incremental capture worker does not currently submit capture-derived records to the detection engine. The older `/unidirectional/analyze-pcap` endpoint does call the engine after extracting the capture flows.
+- **Passive interface:** a Scapy `AsyncSniffer` manager exists and forwards normalized metadata to the bounded detection worker queue. Runtime status was STOPPED; no interface was allow-listed. It sets `LIVE` after sniffer startup, before validating that any packet has arrived. The code cannot prove a physical data-diode boundary.
 - **Normalized flow API:** `/unidirectional/ingest/flows` accepts caller-supplied normalized records. It is an adapter entry point, not a NetFlow/IPFIX/sFlow exporter listener. No template-aware IPFIX or sample-aware sFlow parser was found.
-- **WebSockets:** live manager and SIH WebSocket routes exist. The application was not listening on localhost during this audit, so no runtime connection was verified.
+- **WebSockets:** live manager and detection WebSocket routes exist. The application was not listening on localhost during this audit, so no runtime connection was verified.
 - **Threat intelligence:** configured providers are called on demand for indicators/IPs; there is no verified feed polling, provenance/expiry record, or last-successful-update status in the audited implementation.
 - **AI:** provider selection and local fallbacks exist. Provider configuration is not an availability check, and AI fallback text is not security evidence.
-- **Metrics:** passive capture has actual packet/byte/queue/drop counters while running. SIH retained flow metrics are computed from engine state, but the reported flow rate is not a timed rate. Host CPU/memory and detector latency are not measured by the SIH pipeline.
+- **Metrics:** passive capture has actual packet/byte/queue/drop counters while running. Retained flow metrics are computed from engine state, but the reported flow rate is not a timed rate. Host CPU/memory and detector latency are not measured by the detection pipeline.
 
 ## Audit conclusion
 
-The SIH UI currently combines genuine PCAP-derived features and optional passive capture with startup-generated demo telemetry, fixed fallbacks, and heuristic reputation/score values. No live sensor or backend API was available in the audited runtime. The first implementation target is the SIH dashboard/data path: remove invented operational values, stop automatic demo producers from feeding runtime channels, expose actual source/measurement availability, and preserve explicit user-triggered demos. This audit does not establish that all listed data adapters or all six detection categories are production-ready.
+The UI currently combines genuine PCAP-derived features and optional passive capture with startup-generated demo telemetry, fixed fallbacks, and heuristic reputation/score values. No live sensor or backend API was available in the audited runtime. The first implementation target is the dashboard/data path: remove invented operational values, stop automatic demo producers from feeding runtime channels, expose actual source/measurement availability, and preserve explicit user-triggered demos. This audit does not establish that all listed data adapters or all six detection categories are production-ready.
 
 ## Post-audit implementation status
 
-- Removed startup scheduling for the demo attack feed, simulated attack event loop, and synthetic SOC activity loop. The user-triggered Attack Simulator and SIH demo controls remain available and continue using their explicit simulated channels.
+- Removed startup scheduling for the demo attack feed, simulated attack event loop, and synthetic SOC activity loop. The user-triggered Attack Simulator and feature demo controls remain available and continue using their explicit simulated channels.
 - Replaced generated Command Center country/count rows and Threat Map seed events with observed source status and verified-location-only events. Host CPU, memory, firewall, AI load, active-scan, and integrity values now remain unavailable until a real provider exists.
-- The SIH overview now reports rolling rates only after a measurable observation window, actual running worker count, retained flow count, protected-CIDR status, and an explicit statement that software cannot verify physical isolation. Passive capture requires an allow-listed interface and reports waiting for traffic until packet metadata validates.
+- The traffic overview now reports rolling rates only after a measurable observation window, actual running worker count, retained flow count, protected-CIDR status, and an explicit statement that software cannot verify physical isolation. Passive capture requires an allow-listed interface and reports waiting for traffic until packet metadata validates.
 - Empty threat-prediction and recommendation inputs no longer produce a default score or positive “normal” claim. Threat reputation no longer assigns a score, country, ASN, VPN/proxy/Tor result, or safe/malicious verdict without a provider response.
 - Backend health and the read-only terminal status command query the database, parser, and metadata storage instead of returning fixed healthy text. Audit-log module cards describe the last audited API request, not dependency health.
 - Removed prefilled operator logs, code, and telemetry from the pages changed in this pass and removed the timer-based Analyst progress display. User-triggered input is labeled as submitted analysis, not a live network detection.
@@ -89,7 +89,7 @@ The SIH UI currently combines genuine PCAP-derived features and optional passive
 ### Remaining source limitations after the changes
 
 - No NetFlow, IPFIX, or sFlow receiver was added. The normalized-flow endpoint remains a metadata adapter endpoint; PCAP uploads remain offline files.
-- PCAP capture processing still does not automatically enter the SIH detection engine. The existing `/unidirectional/analyze-pcap` path can run the SIH engine after parsing.
+- PCAP capture processing still does not automatically enter the detection engine. The existing `/unidirectional/analyze-pcap` path can run the engine after parsing.
 - No passive interface was allow-listed in the audit environment. The Scapy environment also reported no libpcap provider; no live capture was started or verified during this implementation.
 - Provider API keys and external provider connectivity were not verified. Threat-intelligence values without an actual provider response are now reported as unavailable.
 - The dashboard security score is a derived snapshot with the formula returned by the API; it is not a measured host-integrity or detection-accuracy result. Host metrics, physical data-diode guarantees, and real firewall enforcement remain unconnected.

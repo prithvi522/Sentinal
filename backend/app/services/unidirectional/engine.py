@@ -1,4 +1,4 @@
-"""SIH26145 passive flow engine: metadata in, intelligence out; no return traffic."""
+"""Passive flow engine: metadata in, intelligence out; no return traffic."""
 from __future__ import annotations
 import asyncio, hashlib, math, time, uuid
 from collections import Counter, deque
@@ -197,7 +197,7 @@ class PassiveTrafficEngine:
   return {"alert_id":f"ALT-{datetime.now(timezone.utc):%Y}-{uuid.uuid4().hex[:6].upper()}","timestamp":f["timestamp"],"flow_id":f["flow_id"],"threat_class":x["class"],"severity":sev,"severity_interpretation":"Rounded risk score thresholds: CRITICAL >= 90, HIGH >= 75, MEDIUM >= 50, otherwise LOW.","confidence":round(min(.99,.45+x["score"]*.5+min(len(ds)*.03,.09)),3),"confidence_interpretation":"Uncalibrated heuristic ensemble score; not a statistical probability.","confidence_formula":"min(0.99, 0.45 + 0.5 * highest_detector_score + min(0.03 * detector_count, 0.09)); rounded to three decimals.","risk_score":risk,"source":f["source_ip"],"destination":f["destination_ip"],"protocol":f["protocol"],"evidence":{"signals":[d["evidence"] for d in ds],"final_score":x["score"]},"detection_method":"+".join(d["method"] for d in ds),"model":"ensemble-v1","metadata_only":True,"recommended_action":"Investigate observed endpoint and preserve evidence. This passive system cannot issue containment commands."}
  def persist(self,a):
   db=SessionLocal()
-  try:db.add(ThreatEvent(event_type=a["threat_class"],source_ip=a["source"],severity=a["severity"],confidence=a["confidence"],description="Passive SIH26145 unidirectional detection",event_metadata=a));db.add(UnidirectionalAlert(alert_id=a["alert_id"],flow_id=a["flow_id"],threat_class=a["threat_class"],severity=a["severity"],confidence=a["confidence"],risk_score=a["risk_score"],source_ip=a["source"],destination_ip=a["destination"],protocol=a["protocol"],evidence=a["evidence"],detection_method=a["detection_method"],model_name=a["model"]));db.commit()
+  try:db.add(ThreatEvent(event_type=a["threat_class"],source_ip=a["source"],severity=a["severity"],confidence=a["confidence"],description="Passive unidirectional detection",event_metadata=a));db.add(UnidirectionalAlert(alert_id=a["alert_id"],flow_id=a["flow_id"],threat_class=a["threat_class"],severity=a["severity"],confidence=a["confidence"],risk_score=a["risk_score"],source_ip=a["source"],destination_ip=a["destination"],protocol=a["protocol"],evidence=a["evidence"],detection_method=a["detection_method"],model_name=a["model"]));db.commit()
   finally:db.close()
  def persist_flow(self,f):
   db=SessionLocal()
@@ -222,6 +222,6 @@ class PassiveTrafficEngine:
  async def benchmark(self,flows):
   t=time.perf_counter()
   for _ in range(flows):await self.analyse(self.synthetic_flow("normal"),simulation="benchmark",source="sih_benchmark")
-  s=time.perf_counter()-t;r={"timestamp":datetime.now(timezone.utc).isoformat(),"flows_tested":flows,"elapsed_seconds":round(s,4),"measured_flows_per_second":round(flows/max(s,.000001),2),"origin":"sih_benchmark","simulated":True,"label":"DEMO / SIMULATED","dataset_type":"synthetic-demo","note":"Synthetic demo workload only; excluded from observed SIH flow, detection counts, and real benchmark results. This is not a detection-accuracy or production-capacity result."};self.demo_benchmarks.appendleft(r)
+  s=time.perf_counter()-t;r={"timestamp":datetime.now(timezone.utc).isoformat(),"flows_tested":flows,"elapsed_seconds":round(s,4),"measured_flows_per_second":round(flows/max(s,.000001),2),"origin":"sih_benchmark","simulated":True,"label":"DEMO / SIMULATED","dataset_type":"synthetic-demo","note":"Synthetic demo workload only; excluded from observed traffic, detection counts, and real benchmark results. This is not a detection-accuracy or production-capacity result."};self.demo_benchmarks.appendleft(r)
   return r
 traffic_engine=PassiveTrafficEngine()

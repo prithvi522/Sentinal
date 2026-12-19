@@ -1,4 +1,4 @@
-"""Offline-only SIH Feature 10 repository and capture correlation service."""
+"""Offline-only Feature 10 repository and capture correlation service."""
 from __future__ import annotations
 
 import asyncio
@@ -491,11 +491,33 @@ class SihThreatIntelligence:
     async def _run_correlation_job(self, job_id: str, cancel_event: threading.Event) -> None:
         try:
             await asyncio.to_thread(self._run_correlation_job_sync, job_id, cancel_event)
+            await self._publish_map_refresh_if_confirmed(job_id)
         finally:
             self._jobs.pop(job_id, None)
             self._cancel_events.pop(job_id, None)
             if self._active_job_id == job_id:
                 self._active_job_id = None
+
+    async def _publish_map_refresh_if_confirmed(self, job_id: str) -> None:
+        """Invalidate authenticated map views after confirmed IOC rows persist."""
+        db = SessionLocal()
+        try:
+            job = db.get(ThreatIntelCorrelationJob, job_id)
+            if job is None or job.state != "COMPLETED" or job.matches < 1:
+                return
+            from app.services.websocket_manager import ws_manager
+
+            await ws_manager.broadcast_json({
+                "type": "threat_map_refresh",
+                "channel": "threat_map_refresh",
+                "payload": {"source_module": "FEATURE10", "job_id": job_id},
+            })
+        except Exception:
+            # Persisted correlations remain available to the bounded polling
+            # recovery path when the shared alert socket is unavailable.
+            return
+        finally:
+            db.close()
 
     def _run_correlation_job_sync(self, job_id: str, cancel_event: threading.Event) -> None:
         configuration, _, errors = self.load_configuration()
