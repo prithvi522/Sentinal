@@ -160,3 +160,41 @@ class EnforcementAuditEvent(EnforcementBase):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     client_address: Mapped[str | None] = mapped_column(String(100), nullable=True)
     event_metadata: Mapped[dict] = mapped_column(JSON, nullable=False)
+
+
+class EnforcementLeaseHandoffRecord(EnforcementBase):
+    """Application-side outbox record for the separate watchdog SQLite store."""
+
+    __tablename__ = "enforcement_lease_handoffs"
+    __table_args__ = (
+        UniqueConstraint("idempotency_request_id", name="uq_enforcement_lease_handoff_request"),
+        UniqueConstraint("operation_id", name="uq_enforcement_lease_handoff_operation"),
+        CheckConstraint("length(binding_digest_sha256) = 64", name="ck_enforcement_lease_binding_digest"),
+        CheckConstraint(
+            "state IN ('PENDING', 'ACKNOWLEDGED', 'RECONCILIATION_REQUIRED')",
+            name="ck_enforcement_lease_handoff_state",
+        ),
+        CheckConstraint(
+            "(state = 'ACKNOWLEDGED' AND acknowledgement_json IS NOT NULL AND acknowledged_at IS NOT NULL) "
+            "OR (state <> 'ACKNOWLEDGED' AND acknowledgement_json IS NULL AND acknowledged_at IS NULL)",
+            name="ck_enforcement_lease_handoff_ack_fields",
+        ),
+        Index("ix_enforcement_lease_handoff_state_updated", "state", "updated_at"),
+    )
+
+    handoff_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    idempotency_request_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    operation_id: Mapped[str] = mapped_column(ForeignKey("enforcement_operations.operation_id", ondelete="RESTRICT"), nullable=False)
+    approval_id: Mapped[str] = mapped_column(ForeignKey("enforcement_approvals.approval_id", ondelete="RESTRICT"), nullable=False)
+    requesting_admin_user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="RESTRICT"), nullable=False)
+    claim_request_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    binding_digest_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    binding_json: Mapped[dict] = mapped_column(JSON, nullable=False)
+    state: Mapped[str] = mapped_column(String(32), nullable=False, default="PENDING")
+    watchdog_store_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    acknowledgement_digest_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    acknowledgement_json: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    last_error_code: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    acknowledged_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

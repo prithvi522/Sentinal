@@ -16,13 +16,16 @@ import sqlite3
 import threading
 from datetime import datetime, timedelta, timezone
 from enum import Enum
+from pathlib import Path
 from typing import Any, Callable, Protocol
-from uuid import UUID
+from uuid import UUID, NAMESPACE_URL, uuid4, uuid5
 
 from pydantic import Field, StrictInt, StrictStr, ValidationError, model_validator
 
 from app.services.enforcement.contracts import StrictContract, ValidationIssue, ValidationResult
-from app.services.enforcement.local_firewall_helper import HelperApproval
+from app.services.enforcement.authorization_proof import (
+    HelperAuthorizationProof,
+)
 from app.services.enforcement.windows_firewall import (
     WindowsLocalFirewallPolicy,
     canonical_sha256,
@@ -64,6 +67,7 @@ class HelperResultCode(str, Enum):
 
 
 class HelperAuditEvent(StrictContract):
+    event_id: UUID
     event_type: str = Field(pattern=r"^[A-Z0-9_]{1,80}$")
     occurred_at: datetime
     request_id: str | None = Field(default=None, max_length=36)
@@ -71,6 +75,13 @@ class HelperAuditEvent(StrictContract):
     operation: HelperOperation | None = None
     result_code: str = Field(pattern=r"^[A-Z0-9_]{1,80}$")
     caller_authorized: bool
+    approval_id: UUID | None = None
+    policy_digest_sha256: str | None = Field(default=None, pattern=r"^[a-fA-F0-9]{64}$")
+    preview_digest_sha256: str | None = Field(default=None, pattern=r"^[a-fA-F0-9]{64}$")
+    handoff_id: UUID | None = None
+    binding_digest_sha256: str | None = Field(default=None, pattern=r"^[a-fA-F0-9]{64}$")
+    rollback_claim_id: UUID | None = None
+    evidence_digest_sha256: str | None = Field(default=None, pattern=r"^[a-fA-F0-9]{64}$")
 
 
 class HelperAuditSink(Protocol):
@@ -88,6 +99,103 @@ class StructuredLoggerAuditSink:
         _audit_logger.info("helper_audit %s", event.model_dump_json())
 
 
+class SqliteHelperAuditSink:
+    """Append-only, idempotent helper audit store requiring explicit provisioning.
+
+    This is durable against ordinary process restart with SQLite FULL sync; it
+    is not tamper-proof against a local administrator or storage compromise.
+    """
+
+    durable = True
+    SCHEMA_VERSION = 1
+
+    def __init__(self, path: str):
+        self.path = str(Path(path).resolve())
+        self._lock = threading.RLock()
+        if not Path(self.path).is_file():
+            raise RuntimeError("helper audit database is missing; explicit provisioning is required")
+        try:
+            with self._connect() as connection:
+                self._validate_schema(connection)
+        except sqlite3.DatabaseError as exc:
+            raise RuntimeError("helper audit database is inaccessible or corrupted") from exc
+
+    @classmethod
+    def provision(cls, path: str) -> "SqliteHelperAuditSink":
+        target = Path(path).resolve()
+        target.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            with target.open("xb"):
+                pass
+        except FileExistsError as exc:
+            raise RuntimeError("refusing to provision over an existing helper audit database") from exc
+        try:
+            with sqlite3.connect(str(target), timeout=5, isolation_level="IMMEDIATE") as connection:
+                connection.execute("PRAGMA synchronous=FULL")
+                connection.execute(
+                    "CREATE TABLE helper_audit_meta (singleton INTEGER PRIMARY KEY CHECK(singleton=1), "
+                    "store_id TEXT NOT NULL, schema_version INTEGER NOT NULL)"
+                )
+                connection.execute(
+                    "CREATE TABLE helper_audit_events (event_id TEXT PRIMARY KEY, payload_json TEXT NOT NULL)"
+                )
+                connection.execute(
+                    "INSERT INTO helper_audit_meta(singleton, store_id, schema_version) VALUES (1, ?, ?)",
+                    (str(uuid4()), cls.SCHEMA_VERSION),
+                )
+                connection.execute(f"PRAGMA user_version={cls.SCHEMA_VERSION}")
+        except (OSError, sqlite3.DatabaseError) as exc:
+            raise RuntimeError("explicit helper audit provisioning did not complete") from exc
+        return cls(str(target))
+
+    def _connect(self) -> sqlite3.Connection:
+        uri = Path(self.path).as_uri() + "?mode=rw"
+        connection = sqlite3.connect(uri, timeout=5, isolation_level="IMMEDIATE", uri=True)
+        connection.execute("PRAGMA synchronous=FULL")
+        return connection
+
+    @classmethod
+    def _validate_schema(cls, connection: sqlite3.Connection) -> None:
+        meta_cols = {row[1] for row in connection.execute("PRAGMA table_info(helper_audit_meta)")}
+        event_cols = {row[1] for row in connection.execute("PRAGMA table_info(helper_audit_events)")}
+        meta = connection.execute("SELECT store_id, schema_version FROM helper_audit_meta WHERE singleton=1").fetchall()
+        if (
+            connection.execute("PRAGMA user_version").fetchone()[0] != cls.SCHEMA_VERSION
+            or not {"singleton", "store_id", "schema_version"}.issubset(meta_cols)
+            or not {"event_id", "payload_json"}.issubset(event_cols)
+            or len(meta) != 1 or meta[0][1] != cls.SCHEMA_VERSION
+        ):
+            raise RuntimeError("helper audit database identity or schema is inconsistent")
+
+    def record(self, event: HelperAuditEvent) -> None:
+        payload = event.model_dump_json()
+        try:
+            with self._lock, self._connect() as connection:
+                prior = connection.execute(
+                    "SELECT payload_json FROM helper_audit_events WHERE event_id=?", (str(event.event_id),),
+                ).fetchone()
+                if prior is not None:
+                    old_event = json.loads(prior[0])
+                    new_event = json.loads(payload)
+                    old_event.pop("occurred_at", None)
+                    new_event.pop("occurred_at", None)
+                    if old_event != new_event:
+                        raise RuntimeError("helper audit event ID was reused with different content")
+                    return
+                connection.execute(
+                    "INSERT INTO helper_audit_events(event_id, payload_json) VALUES (?, ?)",
+                    (str(event.event_id), payload),
+                )
+            with self._lock, self._connect() as connection:
+                saved = connection.execute(
+                    "SELECT payload_json FROM helper_audit_events WHERE event_id=?", (str(event.event_id),),
+                ).fetchone()
+            if saved is None or saved[0] != payload:
+                raise RuntimeError("helper audit event did not survive readback")
+        except sqlite3.DatabaseError as exc:
+            raise RuntimeError("durable helper audit write failed") from exc
+
+
 class _EmptyPayload(StrictContract):
     pass
 
@@ -96,15 +204,9 @@ class _PolicyPayload(StrictContract):
     policy: WindowsLocalFirewallPolicy
 
 
-class HelperApprovalV2(HelperApproval):
-    administrator_user_id: StrictInt = Field(gt=0)
-    policy_digest_sha256: StrictStr = Field(pattern=r"^[a-fA-F0-9]{64}$")
-    target_id: StrictStr = Field(min_length=1, max_length=128)
-
-
 class _ApplyPayload(StrictContract):
     policy: WindowsLocalFirewallPolicy
-    approval: HelperApprovalV2
+    authorization: HelperAuthorizationProof
 
 
 class HelperRequest(StrictContract):
@@ -186,6 +288,7 @@ class ProtectedKeyProvider(Protocol):
 
 class HelperReplayStore(Protocol):
     def claim(self, request_id: UUID, nonce: UUID, expires_at: datetime, now: datetime) -> bool: ...
+    def claim_authorization(self, proof: HelperAuthorizationProof, now: datetime) -> bool: ...
 
 
 class SqliteHelperReplayStore:
@@ -196,20 +299,75 @@ class SqliteHelperReplayStore:
     This store is not a Phase 3/application database migration.
     """
 
+    SCHEMA_VERSION = 2
+
     def __init__(self, path: str):
-        self.path = path
-        self._lock = threading.Lock()
-        with self._connect() as connection:
-            connection.execute(
-                "CREATE TABLE IF NOT EXISTS helper_replay ("
-                "request_id TEXT PRIMARY KEY, nonce TEXT NOT NULL UNIQUE, expires_at TEXT NOT NULL)"
-            )
+        self.path = str(Path(path).resolve())
+        self._lock = threading.RLock()
+        if not Path(self.path).is_file():
+            raise RuntimeError("helper replay database is missing; explicit provisioning is required")
+        try:
+            with self._connect() as connection:
+                self._validate_schema(connection)
+        except sqlite3.DatabaseError as exc:
+            raise RuntimeError("helper replay database is inaccessible or corrupted") from exc
+
+    @classmethod
+    def provision(cls, path: str) -> "SqliteHelperReplayStore":
+        target = Path(path).resolve()
+        target.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            with target.open("xb"):
+                pass
+        except FileExistsError as exc:
+            raise RuntimeError("refusing to provision over an existing replay database") from exc
+        try:
+            with sqlite3.connect(str(target), timeout=5, isolation_level="IMMEDIATE") as connection:
+                connection.execute("PRAGMA synchronous=FULL")
+                connection.execute(
+                    "CREATE TABLE helper_state_meta (singleton INTEGER PRIMARY KEY CHECK(singleton=1), "
+                    "store_id TEXT NOT NULL, schema_version INTEGER NOT NULL)"
+                )
+                connection.execute(
+                    "CREATE TABLE helper_replay (request_id TEXT PRIMARY KEY, nonce TEXT NOT NULL UNIQUE, expires_at TEXT NOT NULL)"
+                )
+                connection.execute(
+                    "CREATE TABLE helper_authorizations (authorization_id TEXT PRIMARY KEY, operation_id TEXT NOT NULL, "
+                    "approval_id TEXT NOT NULL, purpose TEXT NOT NULL, request_id TEXT NOT NULL UNIQUE, proof_mac TEXT NOT NULL, "
+                    "claimed_at TEXT NOT NULL, UNIQUE(operation_id, purpose))"
+                )
+                connection.execute(
+                    "INSERT INTO helper_state_meta(singleton, store_id, schema_version) VALUES (1, ?, ?)",
+                    (str(uuid4()), cls.SCHEMA_VERSION),
+                )
+                connection.execute(f"PRAGMA user_version={cls.SCHEMA_VERSION}")
+        except (OSError, sqlite3.DatabaseError) as exc:
+            raise RuntimeError("explicit helper replay-store provisioning did not complete") from exc
+        return cls(str(target))
 
     def _connect(self) -> sqlite3.Connection:
-        connection = sqlite3.connect(self.path, timeout=5, isolation_level="IMMEDIATE")
+        uri = Path(self.path).as_uri() + "?mode=rw"
+        connection = sqlite3.connect(uri, timeout=5, isolation_level="IMMEDIATE", uri=True)
         connection.execute("PRAGMA synchronous=FULL")
         connection.execute("PRAGMA foreign_keys=ON")
         return connection
+
+    @classmethod
+    def _validate_schema(cls, connection: sqlite3.Connection) -> None:
+        if connection.execute("PRAGMA user_version").fetchone()[0] != cls.SCHEMA_VERSION:
+            raise RuntimeError("helper replay database schema version is incompatible")
+        required = {
+            "helper_state_meta": {"singleton", "store_id", "schema_version"},
+            "helper_replay": {"request_id", "nonce", "expires_at"},
+            "helper_authorizations": {"authorization_id", "operation_id", "approval_id", "purpose", "request_id", "proof_mac", "claimed_at"},
+        }
+        for table, expected in required.items():
+            actual = {row[1] for row in connection.execute(f"PRAGMA table_info({table})")}
+            if not expected.issubset(actual):
+                raise RuntimeError("helper replay database schema is incomplete")
+        meta = connection.execute("SELECT store_id, schema_version FROM helper_state_meta WHERE singleton=1").fetchall()
+        if len(meta) != 1 or meta[0][1] != cls.SCHEMA_VERSION:
+            raise RuntimeError("helper replay database identity is missing or inconsistent")
 
     def claim(self, request_id: UUID, nonce: UUID, expires_at: datetime, now: datetime) -> bool:
         with self._lock, self._connect() as connection:
@@ -218,6 +376,21 @@ class SqliteHelperReplayStore:
                 connection.execute(
                     "INSERT INTO helper_replay(request_id, nonce, expires_at) VALUES (?, ?, ?)",
                     (str(request_id), str(nonce), _utc_text(expires_at)),
+                )
+            except sqlite3.IntegrityError:
+                return False
+            return True
+
+    def claim_authorization(self, proof: HelperAuthorizationProof, now: datetime) -> bool:
+        """Persist one use of each approval/operation authorization permanently."""
+        with self._lock, self._connect() as connection:
+            try:
+                connection.execute(
+                    "INSERT INTO helper_authorizations(authorization_id, operation_id, approval_id, purpose, request_id, proof_mac, claimed_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (str(proof.binding.handoff_id) + ":" + str(proof.request_id), str(proof.binding.operation_id),
+                     str(proof.binding.approval_id), proof.purpose.value, str(proof.request_id), proof.proof_mac,
+                     _utc_text(now)),
                 )
             except sqlite3.IntegrityError:
                 return False
@@ -274,7 +447,7 @@ class HelperOperationAdapter(Protocol):
     def status(self) -> dict[str, Any]: ...
     def validate(self, policy: WindowsLocalFirewallPolicy) -> dict[str, Any]: ...
     def preview(self, operation_id: UUID, policy: WindowsLocalFirewallPolicy) -> dict[str, Any]: ...
-    def apply_approved(self, operation_id: UUID, policy: WindowsLocalFirewallPolicy, approval: HelperApprovalV2) -> dict[str, Any]: ...
+    def apply_approved(self, operation_id: UUID, policy: WindowsLocalFirewallPolicy, authorization: HelperAuthorizationProof) -> dict[str, Any]: ...
     def verify(self, operation_id: UUID) -> dict[str, Any]: ...
     def rollback(self, operation_id: UUID) -> dict[str, Any]: ...
 
@@ -298,7 +471,7 @@ class DisabledHelperAdapter:
     def preview(self, operation_id: UUID, policy: WindowsLocalFirewallPolicy) -> dict[str, Any]:
         return {"available": False, "reason": "Firewall preview adapter is not configured."}
 
-    def apply_approved(self, operation_id: UUID, policy: WindowsLocalFirewallPolicy, approval: HelperApproval) -> dict[str, Any]:
+    def apply_approved(self, operation_id: UUID, policy: WindowsLocalFirewallPolicy, authorization: HelperAuthorizationProof) -> dict[str, Any]:
         return {"applied": False, "reason": "Firewall operation adapter is not configured."}
 
     def verify(self, operation_id: UUID) -> dict[str, Any]:
@@ -309,11 +482,17 @@ class DisabledHelperAdapter:
 
 
 class ApprovalVerifier(Protocol):
-    def verify(self, approval: HelperApprovalV2, operation_id: UUID, policy_digest: str, now: datetime) -> bool: ...
+    def verify(
+        self, proof: HelperAuthorizationProof, *, request_id: UUID, operation_id: UUID,
+        policy_digest_sha256: str, target_host_identity: str, now: datetime,
+    ) -> bool: ...
 
 
 class DenyUnconfiguredApprovalVerifier:
-    def verify(self, approval: HelperApprovalV2, operation_id: UUID, policy_digest: str, now: datetime) -> bool:
+    def verify(
+        self, proof: HelperAuthorizationProof, *, request_id: UUID, operation_id: UUID,
+        policy_digest_sha256: str, target_host_identity: str, now: datetime,
+    ) -> bool:
         return False
 
 
@@ -371,17 +550,21 @@ class Phase4HelperDispatcher:
             now = _utc(self.clock())
             issued = _utc(request.issued_at)
             expires = _utc(request.expires_at)
-            if issued > now + timedelta(seconds=MAX_CLOCK_SKEW_SECONDS) or now >= expires:
+            if (
+                issued > now + timedelta(seconds=MAX_CLOCK_SKEW_SECONDS)
+                or now >= expires
+                or (now - issued).total_seconds() > MAX_REQUEST_LIFETIME_SECONDS
+            ):
                 raise HelperProtocolError("REQUEST_EXPIRED", "helper request is not within its valid time window")
             if not self.mac.verify_request(request):
                 raise HelperProtocolError("AUTHENTICATION_FAILED", "helper request authentication failed")
             if not self.replay_store.claim(request.request_id, request.nonce, expires, now):
                 raise HelperProtocolError("REPLAY_REJECTED", "helper request ID or nonce has already been used")
-            self._audit(request_id, operation_id, operation, "REQUEST_ACCEPTED", caller_authorized, now)
+            self._audit(request_id, operation_id, operation, "REQUEST_ACCEPTED", caller_authorized, now, request)
             try:
                 result, payload = self._dispatch(request, now)
             except Exception as exc:
-                self._audit(request_id, operation_id, operation, "DISPATCH_FAILED", caller_authorized, now)
+                self._audit(request_id, operation_id, operation, "DISPATCH_FAILED", caller_authorized, now, request)
                 raise HelperProtocolError("OPERATION_FAILED", f"helper operation failed ({type(exc).__name__})") from exc
             response_values = {
                 "protocol_version": PHASE4_PROTOCOL_VERSION,
@@ -392,10 +575,10 @@ class Phase4HelperDispatcher:
                 "payload": payload,
             }
             response = HelperResponse(**response_values, response_mac=self.mac.sign_response(response_values))
-            self._audit(request_id, operation_id, operation, f"RESULT_{result.value}", caller_authorized, now)
+            self._audit(request_id, operation_id, operation, f"RESULT_{result.value}", caller_authorized, now, request)
             return response.model_dump_json().encode("utf-8")
         except HelperProtocolError as exc:
-            self._audit(request_id, operation_id, operation, exc.code, caller_authorized, self.clock())
+            self._audit(request_id, operation_id, operation, exc.code, caller_authorized, self.clock(), request if "request" in locals() else None)
             raise
 
     def _audit(
@@ -406,9 +589,18 @@ class Phase4HelperDispatcher:
         result_code: str,
         caller_authorized: bool,
         occurred_at: datetime,
+        request: HelperRequest | None = None,
     ) -> None:
         try:
+            payload = request.payload if request is not None else {}
+            authorization = payload.get("authorization", {}) if isinstance(payload, dict) else {}
+            binding = authorization.get("binding", {}) if isinstance(authorization, dict) else {}
+            event_id = (
+                uuid5(NAMESPACE_URL, f"sentinelai-helper:{request_id}:{result_code}")
+                if request_id else uuid4()
+            )
             self.audit_sink.record(HelperAuditEvent(
+                event_id=event_id,
                 event_type="HELPER_REQUEST",
                 occurred_at=_utc(occurred_at),
                 request_id=request_id,
@@ -416,6 +608,11 @@ class Phase4HelperDispatcher:
                 operation=operation,
                 result_code=result_code,
                 caller_authorized=caller_authorized,
+                approval_id=binding.get("approval_id"),
+                policy_digest_sha256=binding.get("policy_digest_sha256"),
+                preview_digest_sha256=binding.get("preview_digest_sha256"),
+                handoff_id=binding.get("handoff_id"),
+                binding_digest_sha256=binding.get("binding_digest_sha256"),
             ))
         except Exception:
             # Audit-sink failures fail closed for operations; no request may
@@ -437,24 +634,32 @@ class Phase4HelperDispatcher:
         if request.operation == HelperOperation.APPLY_APPROVED:
             assert isinstance(payload, _ApplyPayload) and request.operation_id is not None
             validated_policy = WindowsLocalFirewallPolicy.model_validate(payload.policy.model_dump(mode="python"))
-            approval = payload.approval
+            authorization = payload.authorization
             digest = canonical_sha256(validated_policy.model_dump(mode="json"))
-            if not getattr(self.audit_sink, "durable", False):
+            if getattr(self.audit_sink, "durable", False) is not True:
                 return HelperResultCode.REJECTED, {"applied": False, "reason": "durable helper audit is not configured"}
             if (
-                approval.expires_at.tzinfo is None
-                or now >= _utc(approval.expires_at)
-                or approval.policy_digest_sha256.casefold() != digest.casefold()
-                or approval.target_id != validated_policy.target_id
-                or not self.approval_verifier.verify(approval, request.operation_id, digest, now)
+                not self.approval_verifier.verify(
+                    authorization, request_id=request.request_id, operation_id=request.operation_id,
+                    policy_digest_sha256=digest, target_host_identity=validated_policy.target_id, now=now,
+                )
+                or not self.replay_store.claim_authorization(authorization, now)
             ):
-                return HelperResultCode.REJECTED, {"applied": False, "reason": "approval is expired, unbound, or not independently authorized"}
-            return HelperResultCode.UNAVAILABLE, self.adapter.apply_approved(request.operation_id, validated_policy, approval)
+                return HelperResultCode.REJECTED, {"applied": False, "reason": "approval proof, lease acknowledgement, or single-use authorization is invalid"}
+            begin_apply = getattr(self.approval_verifier, "begin_apply", None)
+            if not callable(begin_apply) or not begin_apply(authorization):
+                return HelperResultCode.REJECTED, {"applied": False, "reason": "watchdog lease could not be atomically moved to APPLYING"}
+            return HelperResultCode.UNAVAILABLE, self.adapter.apply_approved(request.operation_id, validated_policy, authorization)
         if request.operation == HelperOperation.VERIFY:
             assert request.operation_id is not None
             return HelperResultCode.UNAVAILABLE, self.adapter.verify(request.operation_id)
         assert request.operation == HelperOperation.ROLLBACK and request.operation_id is not None
-        return HelperResultCode.UNAVAILABLE, self.adapter.rollback(request.operation_id)
+        if getattr(self.audit_sink, "durable", False) is not True:
+            return HelperResultCode.REJECTED, {"rolled_back": False, "reason": "durable helper audit is not configured"}
+        return HelperResultCode.REJECTED, {
+            "rolled_back": False,
+            "reason": "manual helper rollback authorization is not configured; watchdog rollback remains separate",
+        }
 
 
 def _utc(value: datetime) -> datetime:

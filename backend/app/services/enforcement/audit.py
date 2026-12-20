@@ -9,9 +9,19 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Protocol
 from uuid import UUID, NAMESPACE_URL, uuid5
 
+from pydantic import ValidationError
 from sqlalchemy import exists, select, update
 from sqlalchemy.exc import IntegrityError, OperationalError, SQLAlchemyError
 from sqlalchemy.orm import Session
+
+from app.services.enforcement.lease_handoff import (
+    LeaseHandoffBinding,
+    LeaseHandoffSnapshot,
+    LeaseHandoffState,
+    WatchdogLeaseAcknowledgement,
+    acknowledgement_digest,
+    serialize_handoff,
+)
 
 
 APPROVAL_LIFETIME_SECONDS = 30
@@ -97,6 +107,14 @@ class EnforcementAuditStore(Protocol):
 
     def load_action(self, action_id: UUID) -> dict[str, Any] | None: ...
 
+    def begin_lease_handoff(self, binding: LeaseHandoffBinding) -> LeaseHandoffSnapshot: ...
+
+    def acknowledge_lease_handoff(
+        self, binding: LeaseHandoffBinding, acknowledgement: WatchdogLeaseAcknowledgement,
+    ) -> LeaseHandoffSnapshot: ...
+
+    def pending_lease_handoffs(self) -> tuple[LeaseHandoffBinding, ...]: ...
+
 
 def utc_naive(value: datetime | None = None) -> datetime:
     instant = value or datetime.now(timezone.utc)
@@ -130,6 +148,12 @@ def _models():
     from app.models.user import User
 
     return EnforcementApprovalRecord, EnforcementAuditEvent, EnforcementOperationRecord, EnforcementPreviewRecord, User
+
+
+def _lease_handoff_model():
+    from app.models.enforcement import EnforcementLeaseHandoffRecord
+
+    return EnforcementLeaseHandoffRecord
 
 
 def _event_row(
@@ -750,6 +774,308 @@ class SQLAlchemyEnforcementAuditStore:
             raise ApprovalPersistenceError("Durable operation storage is unavailable.") from exc
         finally:
             self.db.rollback()
+
+    def begin_lease_handoff(self, binding: LeaseHandoffBinding) -> LeaseHandoffSnapshot:
+        """Persist the application-side outbox row before contacting watchdog SQLite."""
+        self._require_supported_atomicity()
+        Approval, _, Operation, _, User = _models()
+        Handoff = _lease_handoff_model()
+        binding_json = serialize_handoff(binding)
+        digest = binding.binding_digest_sha256
+        now = utc_naive(binding.requested_at)
+        try:
+            with self.db.begin():
+                admin = self.db.get(User, binding.requesting_admin_user_id)
+                approval = self.db.get(Approval, str(binding.approval_id))
+                operation = self.db.get(Operation, str(binding.operation_id))
+                if admin is None or not admin.is_active or admin.role != "admin":
+                    raise ApprovalRejected("An active administrator is required for a lease handoff.")
+                if approval is None or operation is None:
+                    raise ApprovalRejected("Claimed approval or operation record is unavailable.")
+                if (
+                    approval.status != "CLAIMED"
+                    or approval.claimed_by_operation_id != str(binding.operation_id)
+                    or approval.claim_request_id != str(binding.claim_request_id)
+                    or approval.requesting_admin_user_id != binding.requesting_admin_user_id
+                    or operation.state != "REQUESTED"
+                    or operation.claim_request_id != str(binding.claim_request_id)
+                    or operation.approval_id != str(binding.approval_id)
+                    or operation.policy_digest_sha256.casefold() != binding.policy_digest_sha256.casefold()
+                    or operation.preview_digest_sha256.casefold() != binding.preview_digest_sha256.casefold()
+                    or operation.target_host_identity != binding.target_host_identity
+                    or operation.target_scope_id != binding.target_scope_id
+                    or approval.policy_digest_sha256.casefold() != binding.policy_digest_sha256.casefold()
+                    or approval.preview_digest_sha256.casefold() != binding.preview_digest_sha256.casefold()
+                    or approval.target_host_identity != binding.target_host_identity
+                    or approval.target_scope_id != binding.target_scope_id
+                    or utc_naive(approval.expires_at) <= now
+                ):
+                    raise ApprovalRejected("Lease handoff does not match a current single-use claimed approval.")
+                intended_expiry = operation.intended_expiry
+                if intended_expiry is None or utc_naive(binding.rollback_deadline) > utc_naive(intended_expiry):
+                    raise ApprovalRejected("Lease deadline is absent or exceeds the approved operation lease.")
+
+                record = self.db.query(Handoff).filter(Handoff.operation_id == str(binding.operation_id)).one_or_none()
+                if record is not None:
+                    if (
+                        record.handoff_id != str(binding.handoff_id)
+                        or record.idempotency_request_id != str(binding.idempotency_request_id)
+                        or record.binding_digest_sha256 != digest
+                        or record.binding_json != binding_json
+                    ):
+                        raise ApprovalRejected("Operation already has a different lease handoff binding.")
+                    if record.state == LeaseHandoffState.RECONCILIATION_REQUIRED.value:
+                        record.state = LeaseHandoffState.PENDING.value
+                        record.last_error_code = None
+                        record.updated_at = now
+                        _event_row(
+                            self.db, "LEASE_HANDOFF_RETRY", binding.requesting_admin_user_id, None,
+                            {"handoff_id": str(binding.handoff_id), "binding_digest_sha256": digest},
+                            approval_id=str(binding.approval_id), operation_id=str(binding.operation_id),
+                            preview_id=approval.preview_id,
+                            event_id=_event_uuid("LEASE_HANDOFF_RETRY", str(binding.idempotency_request_id)),
+                            created_at=now,
+                        )
+                    return self._lease_handoff_snapshot(record)
+
+                record = Handoff(
+                    handoff_id=str(binding.handoff_id),
+                    idempotency_request_id=str(binding.idempotency_request_id),
+                    operation_id=str(binding.operation_id),
+                    approval_id=str(binding.approval_id),
+                    requesting_admin_user_id=binding.requesting_admin_user_id,
+                    claim_request_id=str(binding.claim_request_id),
+                    binding_digest_sha256=digest,
+                    binding_json=binding_json,
+                    state=LeaseHandoffState.PENDING.value,
+                    created_at=now,
+                    updated_at=now,
+                )
+                self.db.add(record)
+                _event_row(
+                    self.db, "LEASE_HANDOFF_REQUESTED", binding.requesting_admin_user_id, None,
+                    {"handoff_id": str(binding.handoff_id), "idempotency_request_id": str(binding.idempotency_request_id),
+                     "binding_digest_sha256": digest},
+                    approval_id=str(binding.approval_id), operation_id=str(binding.operation_id),
+                    preview_id=approval.preview_id,
+                    event_id=_event_uuid("LEASE_HANDOFF_REQUESTED", str(binding.idempotency_request_id)),
+                    created_at=now,
+                )
+                return self._lease_handoff_snapshot(record)
+        except (ApprovalRejected, UnsupportedDatabaseAtomicity):
+            self.db.rollback()
+            raise
+        except SQLAlchemyError as exc:
+            self.db.rollback()
+            raise ApprovalPersistenceError("Lease handoff request could not be durably persisted.") from exc
+
+    def acknowledge_lease_handoff(
+        self, binding: LeaseHandoffBinding, acknowledgement: WatchdogLeaseAcknowledgement,
+    ) -> LeaseHandoffSnapshot:
+        self._require_supported_atomicity()
+        Handoff = _lease_handoff_model()
+        if (
+            acknowledgement.handoff_id != binding.handoff_id
+            or acknowledgement.operation_id != binding.operation_id
+            or acknowledgement.idempotency_request_id != binding.idempotency_request_id
+            or acknowledgement.binding_digest_sha256.casefold() != binding.binding_digest_sha256.casefold()
+            or acknowledgement.acknowledgement_digest_sha256.casefold() != acknowledgement_digest(
+                binding, acknowledgement.watchdog_store_id, acknowledgement.acknowledged_at,
+            ).casefold()
+        ):
+            raise ApprovalRejected("Watchdog acknowledgement is invalid or does not match the durable handoff request.")
+        now = utc_naive(acknowledgement.acknowledged_at)
+        try:
+            with self.db.begin():
+                record = self.db.get(Handoff, str(binding.handoff_id))
+                if record is None or record.binding_digest_sha256 != binding.binding_digest_sha256:
+                    raise ApprovalRejected("Pending lease handoff record is missing or has changed.")
+                if record.state == LeaseHandoffState.ACKNOWLEDGED.value:
+                    if record.acknowledgement_json != acknowledgement.model_dump(mode="json"):
+                        raise ApprovalRejected("A different watchdog acknowledgement is already recorded.")
+                    return self._lease_handoff_snapshot(record)
+                if record.state not in {
+                    LeaseHandoffState.PENDING.value,
+                    LeaseHandoffState.RECONCILIATION_REQUIRED.value,
+                }:
+                    raise ApprovalRejected("Lease handoff is not in a recoverable state.")
+                record.state = LeaseHandoffState.ACKNOWLEDGED.value
+                record.watchdog_store_id = str(acknowledgement.watchdog_store_id)
+                record.acknowledgement_digest_sha256 = acknowledgement.acknowledgement_digest_sha256
+                record.acknowledgement_json = acknowledgement.model_dump(mode="json")
+                record.acknowledged_at = now
+                record.updated_at = now
+                record.last_error_code = None
+                _event_row(
+                    self.db, "WATCHDOG_LEASE_ACKNOWLEDGED", record.requesting_admin_user_id, None,
+                    {"handoff_id": record.handoff_id, "binding_digest_sha256": record.binding_digest_sha256,
+                     "watchdog_store_id": record.watchdog_store_id,
+                     "acknowledgement_digest_sha256": record.acknowledgement_digest_sha256},
+                    approval_id=record.approval_id, operation_id=record.operation_id,
+                    preview_id=record.binding_json.get("preview_id"),
+                    event_id=_event_uuid("WATCHDOG_LEASE_ACKNOWLEDGED", record.handoff_id),
+                    created_at=now,
+                )
+                return self._lease_handoff_snapshot(record)
+        except (ApprovalRejected, UnsupportedDatabaseAtomicity):
+            self.db.rollback()
+            raise
+        except SQLAlchemyError as exc:
+            self.db.rollback()
+            raise ApprovalPersistenceError("Watchdog acknowledgement could not be durably persisted.") from exc
+
+    def fail_lease_handoff(self, binding: LeaseHandoffBinding, code: str) -> None:
+        Handoff = _lease_handoff_model()
+        try:
+            with self.db.begin():
+                record = self.db.get(Handoff, str(binding.handoff_id))
+                if record is None or record.binding_digest_sha256 != binding.binding_digest_sha256:
+                    raise ApprovalPersistenceError("Cannot mark a missing or mismatched lease handoff for reconciliation.")
+                if record.state == LeaseHandoffState.ACKNOWLEDGED.value:
+                    return
+                record.state = LeaseHandoffState.RECONCILIATION_REQUIRED.value
+                record.last_error_code = code[:80]
+                record.updated_at = utc_naive()
+                _event_row(
+                    self.db, "LEASE_HANDOFF_RECONCILIATION_REQUIRED", record.requesting_admin_user_id, None,
+                    {"handoff_id": record.handoff_id, "binding_digest_sha256": record.binding_digest_sha256,
+                     "error_code": record.last_error_code},
+                    approval_id=record.approval_id, operation_id=record.operation_id,
+                    event_id=_event_uuid("LEASE_HANDOFF_RECONCILIATION_REQUIRED", f"{record.handoff_id}:{code}"),
+                )
+        except SQLAlchemyError as exc:
+            self.db.rollback()
+            raise ApprovalPersistenceError("Lease handoff failure state could not be persisted.") from exc
+
+    def pending_lease_handoffs(self) -> tuple[LeaseHandoffBinding, ...]:
+        Handoff = _lease_handoff_model()
+        try:
+            records = self.db.query(Handoff).filter(
+                Handoff.state.in_((LeaseHandoffState.PENDING.value, LeaseHandoffState.RECONCILIATION_REQUIRED.value))
+            ).order_by(Handoff.created_at, Handoff.handoff_id).all()
+            result = tuple(LeaseHandoffBinding.model_validate(record.binding_json) for record in records)
+            self.db.rollback()
+            return result
+        except (SQLAlchemyError, ValueError) as exc:
+            self.db.rollback()
+            raise ApprovalPersistenceError("Pending lease handoffs could not be read safely.") from exc
+
+    def get_lease_handoff(self, handoff_id: UUID) -> LeaseHandoffSnapshot | None:
+        Handoff = _lease_handoff_model()
+        try:
+            record = self.db.get(Handoff, str(handoff_id))
+            snapshot = self._lease_handoff_snapshot(record) if record else None
+            self.db.rollback()
+            return snapshot
+        except (SQLAlchemyError, ValueError) as exc:
+            self.db.rollback()
+            raise ApprovalPersistenceError("Lease handoff state could not be read safely.") from exc
+
+    def claim_helper_authorization(self, approval_id: UUID, request_id: UUID, now: datetime) -> dict[str, Any]:
+        """Durably bind one helper APPLY request to a claimed approval and acked lease."""
+        self._require_supported_atomicity()
+        Approval, _, Operation, _, User = _models()
+        Handoff = _lease_handoff_model()
+        if now.tzinfo is None:
+            raise ApprovalRejected("Helper authorization issuance time must be timezone-aware.")
+        instant = utc_naive(now)
+        try:
+            with self.db.begin():
+                approval = self.db.get(Approval, str(approval_id))
+                operation = self.db.get(Operation, approval.operation_id) if approval else None
+                handoff = self.db.query(Handoff).filter(Handoff.operation_id == (operation.operation_id if operation else "")).one_or_none()
+                admin = self.db.get(User, approval.requesting_admin_user_id) if approval else None
+                if (
+                    approval is None or operation is None or handoff is None
+                    or admin is None or not admin.is_active or admin.role != "admin"
+                    or approval.status != "CLAIMED"
+                    or approval.claimed_by_operation_id != approval.operation_id
+                    or operation.state != "REQUESTED"
+                    or handoff.state != LeaseHandoffState.ACKNOWLEDGED.value
+                    or approval.expires_at <= instant
+                    or operation.claim_request_id != approval.claim_request_id
+                    or handoff.claim_request_id != approval.claim_request_id
+                    or handoff.approval_id != approval.approval_id
+                ):
+                    raise ApprovalRejected("A current claimed approval and acknowledged watchdog lease are required.")
+                try:
+                    binding = LeaseHandoffBinding.model_validate(handoff.binding_json)
+                except (ValidationError, ValueError, TypeError) as exc:
+                    raise ApprovalRejected("Persisted lease handoff binding is invalid.") from exc
+                if (
+                    handoff.binding_digest_sha256 != binding.binding_digest_sha256
+                    or str(binding.approval_id) != approval.approval_id
+                    or str(binding.operation_id) != operation.operation_id
+                    or str(binding.claim_request_id) != approval.claim_request_id
+                    or binding.requesting_admin_user_id != approval.requesting_admin_user_id
+                    or binding.policy_digest_sha256.casefold() != approval.policy_digest_sha256.casefold()
+                    or binding.policy_digest_sha256.casefold() != operation.policy_digest_sha256.casefold()
+                    or binding.preview_digest_sha256.casefold() != approval.preview_digest_sha256.casefold()
+                    or binding.preview_digest_sha256.casefold() != operation.preview_digest_sha256.casefold()
+                    or binding.target_host_identity != approval.target_host_identity
+                    or binding.target_host_identity != operation.target_host_identity
+                    or binding.target_scope_id != approval.target_scope_id
+                    or binding.target_scope_id != operation.target_scope_id
+                    or utc_naive(binding.approval_expires_at) != utc_naive(approval.expires_at)
+                    or operation.intended_expiry is None
+                    or utc_naive(binding.rollback_deadline) > utc_naive(operation.intended_expiry)
+                ):
+                    raise ApprovalRejected("Persisted watchdog lease no longer matches the current approval and operation.")
+                if operation.helper_correlation_id not in (None, str(request_id)):
+                    raise ApprovalRejected("A different helper request already consumed this operation authorization.")
+                if operation.helper_correlation_id is None:
+                    operation.helper_correlation_id = str(request_id)
+                    operation.updated_at = instant
+                    _event_row(
+                        self.db, "HELPER_AUTHORIZATION_ISSUED", approval.requesting_admin_user_id, None,
+                        {"request_id": str(request_id), "handoff_id": handoff.handoff_id,
+                         "binding_digest_sha256": handoff.binding_digest_sha256,
+                         "watchdog_acknowledgement_digest_sha256": handoff.acknowledgement_digest_sha256},
+                        approval_id=approval.approval_id, operation_id=operation.operation_id,
+                        preview_id=approval.preview_id,
+                        event_id=_event_uuid("HELPER_AUTHORIZATION_ISSUED", str(operation.operation_id)),
+                        created_at=instant,
+                    )
+                if handoff.acknowledgement_json is None:
+                    raise ApprovalRejected("Acknowledged handoff is missing its watchdog receipt.")
+                try:
+                    acknowledgement = WatchdogLeaseAcknowledgement.model_validate(handoff.acknowledgement_json)
+                except (ValidationError, ValueError, TypeError) as exc:
+                    raise ApprovalRejected("Persisted watchdog acknowledgement is invalid.") from exc
+                if (
+                    acknowledgement.handoff_id != binding.handoff_id
+                    or acknowledgement.operation_id != binding.operation_id
+                    or acknowledgement.idempotency_request_id != binding.idempotency_request_id
+                    or acknowledgement.binding_digest_sha256 != binding.binding_digest_sha256
+                    or str(acknowledgement.watchdog_store_id) != handoff.watchdog_store_id
+                    or acknowledgement.acknowledgement_digest_sha256 != handoff.acknowledgement_digest_sha256
+                    or acknowledgement.acknowledgement_digest_sha256 != acknowledgement_digest(
+                        binding, acknowledgement.watchdog_store_id, acknowledgement.acknowledged_at,
+                    )
+                ):
+                    raise ApprovalRejected("Persisted watchdog acknowledgement does not match the exact lease.")
+                return {
+                    "binding": binding.model_dump(mode="json"),
+                    "acknowledgement": acknowledgement.model_dump(mode="json"),
+                }
+        except (ApprovalRejected, UnsupportedDatabaseAtomicity):
+            self.db.rollback()
+            raise
+        except SQLAlchemyError as exc:
+            self.db.rollback()
+            raise ApprovalPersistenceError("Helper authorization proof could not be durably claimed.") from exc
+
+    @staticmethod
+    def _lease_handoff_snapshot(record) -> LeaseHandoffSnapshot:
+        return LeaseHandoffSnapshot(
+            binding=LeaseHandoffBinding.model_validate(record.binding_json),
+            state=record.state,
+            acknowledgement=(
+                WatchdogLeaseAcknowledgement.model_validate(record.acknowledgement_json)
+                if record.acknowledgement_json else None
+            ),
+            last_error_code=record.last_error_code,
+        )
 
     def load_action(self, action_id: UUID) -> dict[str, Any] | None:
         # Phase 3 records are request metadata, not proof of a firewall action.

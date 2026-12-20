@@ -19,6 +19,7 @@ def _enforcement_tables():
     from app.models.enforcement import (
         EnforcementApprovalRecord,
         EnforcementAuditEvent,
+        EnforcementLeaseHandoffRecord,
         EnforcementOperationRecord,
         EnforcementPreviewRecord,
     )
@@ -28,11 +29,12 @@ def _enforcement_tables():
         EnforcementApprovalRecord.__table__,
         EnforcementOperationRecord.__table__,
         EnforcementAuditEvent.__table__,
+        EnforcementLeaseHandoffRecord.__table__,
     )
 
 
 def ensure_local_enforcement_persistence(engine: Engine) -> None:
-    """Explicit additive migration for Phase 3 records, never Base.create_all."""
+    """Explicit additive migration for enforcement records, never Base.create_all."""
     if engine.dialect.name not in _ENFORCEMENT_SUPPORTED_DIALECTS:
         raise RuntimeError(
             f"Local enforcement persistence is unsupported for database dialect {engine.dialect.name}."

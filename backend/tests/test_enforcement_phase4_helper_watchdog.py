@@ -10,7 +10,15 @@ from uuid import uuid4
 import pytest
 from pydantic import ValidationError
 
-from app.services.enforcement.local_firewall_helper import HelperApproval
+from app.services.enforcement.authorization_proof import (
+    AuthorizationProofIssuer,
+    AuthorizationProofVerifier,
+)
+from app.services.enforcement.lease_handoff import (
+    LeaseHandoffBinding,
+    WatchdogLeaseAcknowledgement,
+    acknowledgement_digest,
+)
 from app.services.enforcement.phase4_helper import (
     DisabledHelperAdapter,
     HelperAuditEvent,
@@ -21,6 +29,7 @@ from app.services.enforcement.phase4_helper import (
     HelperResponse,
     HelperResultCode,
     Phase4HelperDispatcher,
+    SqliteHelperAuditSink,
     SqliteHelperReplayStore,
 )
 from app.services.enforcement.rollback_watchdog import (
@@ -82,22 +91,6 @@ class FakeAdapter:
         return {"verified": False}
 
 
-class AllowApproval:
-    def verify(self, approval, operation_id, policy_digest, now):
-        return True
-
-
-class SingleUseApprovalVerifier:
-    def __init__(self):
-        self.claimed = set()
-
-    def verify(self, approval, operation_id, policy_digest, now):
-        if approval.approval_id in self.claimed:
-            return False
-        self.claimed.add(approval.approval_id)
-        return True
-
-
 class CaptureAudit:
     durable = True
 
@@ -151,15 +144,56 @@ def make_request(key, operation=HelperOperation.STATUS, payload=None, operation_
 
 
 def make_dispatcher(tmp_path, *, adapter=None, approval_verifier=None, audit_sink=None, clock=lambda: NOW):
+    replay_path = tmp_path / "helper-replay.sqlite3"
+    if not replay_path.exists():
+        SqliteHelperReplayStore.provision(str(replay_path))
     return Phase4HelperDispatcher(
         allowed_caller_sid=CALLER_SID,
         key_provider=TestKey(),
-        replay_store=SqliteHelperReplayStore(str(tmp_path / "helper-replay.sqlite3")),
+        replay_store=SqliteHelperReplayStore(str(replay_path)),
         adapter=adapter,
         approval_verifier=approval_verifier,
         audit_sink=audit_sink,
         clock=clock,
     )
+
+
+def make_binding(operation_id=None, now=None, policy_digest="b" * 64, target="local-host-1"):
+    now = now or datetime.now(timezone.utc)
+    operation_id = operation_id or uuid4()
+    return LeaseHandoffBinding(
+        handoff_id=uuid4(),
+        idempotency_request_id=uuid4(),
+        approval_id=uuid4(),
+        operation_id=operation_id,
+        claim_request_id=uuid4(),
+        requesting_admin_user_id=5,
+        policy_digest_sha256=policy_digest,
+        preview_digest_sha256="c" * 64,
+        target_host_identity=target,
+        target_scope_id="test-scope",
+        requested_at=now,
+        approval_expires_at=now + timedelta(minutes=2),
+        rollback_deadline=now + timedelta(seconds=90),
+        owned_rule_names=(f"SentinelAI-{operation_id.hex}-00",),
+    )
+
+
+class FakeProofSource:
+    def __init__(self, binding, acknowledgement):
+        self.binding = binding
+        self.acknowledgement = acknowledgement
+        self.request_id = None
+
+    def claim_helper_authorization(self, approval_id, request_id, now):
+        assert approval_id == self.binding.approval_id
+        if self.request_id not in (None, request_id):
+            raise ValueError("helper authorization is single-use")
+        self.request_id = request_id
+        return {
+            "binding": self.binding.model_dump(mode="json"),
+            "acknowledgement": self.acknowledgement.model_dump(mode="json"),
+        }
 
 
 def test_phase4_protocol_authenticates_identity_mac_and_response(tmp_path):
@@ -221,103 +255,117 @@ def test_phase4_rejects_versions_operations_unknown_fields_and_large_requests(tm
 def test_phase4_nested_policy_validation_and_explicit_approval_gate(tmp_path):
     policy = make_policy()
     adapter = FakeAdapter()
-    dispatcher = make_dispatcher(
-        tmp_path, adapter=adapter, approval_verifier=AllowApproval(), audit_sink=CaptureAudit(),
+    now = datetime.now(timezone.utc)
+    digest = __import__("app.services.enforcement.windows_firewall", fromlist=["canonical_sha256"]).canonical_sha256(
+        policy.model_dump(mode="json")
     )
-    invalid_request = make_request(TestKey(), HelperOperation.VALIDATE, {"policy": policy.model_dump(mode="json")})
+    binding = make_binding(now=now, policy_digest=digest)
+    watchdog_store = SqliteWatchdogStore.provision(str(tmp_path / "watchdog.sqlite3"))
+    acknowledgement = watchdog_store.ensure_lease(binding)
+    source = FakeProofSource(binding, acknowledgement)
+    request_id = uuid4()
+    proof = AuthorizationProofIssuer(source, TestKey()).issue(binding.approval_id, request_id, now)
+    dispatcher = make_dispatcher(
+        tmp_path, adapter=adapter,
+        approval_verifier=AuthorizationProofVerifier(TestKey(), watchdog_store), audit_sink=CaptureAudit(),
+        clock=lambda: now + timedelta(milliseconds=5),
+    )
+    invalid_request = make_request(
+        TestKey(), HelperOperation.VALIDATE, {"policy": policy.model_dump(mode="json")},
+        issued_at=now, expires_at=now + timedelta(seconds=10),
+    )
     invalid_payload = invalid_request.model_dump(mode="json")
     invalid_payload["payload"]["policy"]["shell"] = "blocked"
     with pytest.raises(HelperProtocolError, match="malformed"):
         dispatcher.handle(json.dumps(invalid_payload).encode(), CALLER_SID)
 
-    operation_id = uuid4()
-    digest = __import__("app.services.enforcement.windows_firewall", fromlist=["canonical_sha256"]).canonical_sha256(
-        policy.model_dump(mode="json")
-    )
-    approval = HelperApproval(
-        approval_id=uuid4(), administrator_user_id=5, preview_id=uuid4(),
-        policy_digest_sha256=digest, target_id=policy.target_id,
-        expires_at=NOW + timedelta(minutes=1),
-    )
     request = make_request(
         TestKey(), HelperOperation.APPLY_APPROVED,
-        {"policy": policy.model_dump(mode="json"), "approval": approval.model_dump(mode="json")},
-        operation_id,
+        {"policy": policy.model_dump(mode="json"), "authorization": proof.model_dump(mode="json")},
+        binding.operation_id, request_id=request_id, issued_at=now,
+        expires_at=proof.expires_at,
     )
     response = HelperResponse.model_validate_json(dispatcher.handle(request.model_dump_json().encode(), CALLER_SID))
     assert response.result == HelperResultCode.UNAVAILABLE
-    assert adapter.calls == [("APPLY_APPROVED", operation_id)]
+    assert adapter.calls == [("APPLY_APPROVED", binding.operation_id)]
+    assert watchdog_store.get(binding.operation_id).state == WatchdogState.APPLYING
 
-    mismatched = approval.model_copy(update={"policy_digest_sha256": "e" * 64})
-    bad_digest = make_request(
+    with pytest.raises(HelperProtocolError, match="already been used"):
+        dispatcher.handle(request.model_dump_json().encode(), CALLER_SID)
+
+    other_request_id = uuid4()
+    other_binding = make_binding(now=now, policy_digest=digest, target="other-host")
+    other_ack = watchdog_store.ensure_lease(other_binding)
+    other_proof = AuthorizationProofIssuer(FakeProofSource(other_binding, other_ack), TestKey()).issue(
+        other_binding.approval_id, other_request_id, now,
+    )
+    bad_request = make_request(
         TestKey(), HelperOperation.APPLY_APPROVED,
-        {"policy": policy.model_dump(mode="json"), "approval": mismatched.model_dump(mode="json")},
-        uuid4(),
+        {"policy": policy.model_dump(mode="json"), "authorization": other_proof.model_dump(mode="json")},
+        binding.operation_id, request_id=other_request_id, issued_at=now,
+        expires_at=proof.expires_at,
     )
-    rejected_digest = HelperResponse.model_validate_json(
-        dispatcher.handle(bad_digest.model_dump_json().encode(), CALLER_SID)
-    )
-    assert rejected_digest.result == HelperResultCode.REJECTED
-    assert adapter.calls == [("APPLY_APPROVED", operation_id)]
+    rejected = HelperResponse.model_validate_json(dispatcher.handle(bad_request.model_dump_json().encode(), CALLER_SID))
+    assert rejected.result == HelperResultCode.REJECTED
+    assert adapter.calls == [("APPLY_APPROVED", binding.operation_id)]
 
+    no_audit_dir = tmp_path / "no-durable-audit"
     no_durable_audit = make_dispatcher(
-        tmp_path, adapter=adapter, approval_verifier=AllowApproval(),
+        no_audit_dir, adapter=adapter,
+        approval_verifier=AuthorizationProofVerifier(TestKey(), watchdog_store),
+        clock=lambda: now + timedelta(milliseconds=5),
     )
     request_without_audit = make_request(
         TestKey(), HelperOperation.APPLY_APPROVED,
-        {"policy": policy.model_dump(mode="json"), "approval": approval.model_dump(mode="json")},
-        uuid4(),
+        {"policy": policy.model_dump(mode="json"), "authorization": proof.model_dump(mode="json")},
+        binding.operation_id, request_id=request_id, issued_at=now, expires_at=proof.expires_at,
     )
     audit_rejected = HelperResponse.model_validate_json(
         no_durable_audit.handle(request_without_audit.model_dump_json().encode(), CALLER_SID)
     )
     assert audit_rejected.result == HelperResultCode.REJECTED
-    assert adapter.calls == [("APPLY_APPROVED", operation_id)]
+    assert adapter.calls == [("APPLY_APPROVED", binding.operation_id)]
 
-    deny_dir = tmp_path / "deny"
-    deny_dir.mkdir()
-    deny_dispatcher = make_dispatcher(deny_dir, adapter=adapter)
-    denied = make_request(
-        TestKey(), HelperOperation.APPLY_APPROVED,
-        {"policy": policy.model_dump(mode="json"), "approval": approval.model_dump(mode="json")},
-        uuid4(),
-    )
-    rejected = HelperResponse.model_validate_json(deny_dispatcher.handle(denied.model_dump_json().encode(), CALLER_SID))
-    assert rejected.result == HelperResultCode.REJECTED
-    assert adapter.calls == [("APPLY_APPROVED", operation_id)]
+    assert adapter.calls == [("APPLY_APPROVED", binding.operation_id)]
 
 
-def test_phase4_requires_approval_payload_and_rejects_duplicate_approval_claim(tmp_path):
+def test_helper_audit_write_failure_blocks_apply_before_adapter_dispatch(tmp_path):
     policy = make_policy()
-    policy_digest = __import__("app.services.enforcement.windows_firewall", fromlist=["canonical_sha256"]).canonical_sha256(
+    now = datetime.now(timezone.utc)
+    digest = __import__("app.services.enforcement.windows_firewall", fromlist=["canonical_sha256"]).canonical_sha256(
         policy.model_dump(mode="json")
     )
-    approval = HelperApproval(
-        approval_id=uuid4(), administrator_user_id=5, preview_id=uuid4(),
-        policy_digest_sha256=policy_digest, target_id=policy.target_id,
-        expires_at=NOW + timedelta(minutes=1),
+    binding = make_binding(now=now, policy_digest=digest)
+    watchdog_store = SqliteWatchdogStore.provision(str(tmp_path / "watchdog.sqlite3"))
+    acknowledgement = watchdog_store.ensure_lease(binding)
+    request_id = uuid4()
+    proof = AuthorizationProofIssuer(FakeProofSource(binding, acknowledgement), TestKey()).issue(
+        binding.approval_id, request_id, now,
     )
-    invalid = make_request(TestKey()).model_dump(mode="json")
-    invalid["operation"] = "APPLY_APPROVED"
-    invalid["operation_id"] = str(uuid4())
-    invalid["payload"] = {"policy": policy.model_dump(mode="json")}
-    with pytest.raises(HelperProtocolError, match="malformed"):
-        make_dispatcher(tmp_path).handle(json.dumps(invalid).encode(), CALLER_SID)
-
     adapter = FakeAdapter()
-    verifier = SingleUseApprovalVerifier()
-    (tmp_path / "once").mkdir()
+
+    class BrokenDurableAudit:
+        durable = True
+
+        def record(self, _event):
+            raise OSError("test-only audit storage failure")
+
     dispatcher = make_dispatcher(
-        tmp_path / "once", adapter=adapter, approval_verifier=verifier, audit_sink=CaptureAudit(),
+        tmp_path, adapter=adapter,
+        approval_verifier=AuthorizationProofVerifier(TestKey(), watchdog_store),
+        audit_sink=BrokenDurableAudit(), clock=lambda: now + timedelta(milliseconds=1),
     )
-    payload = {"policy": policy.model_dump(mode="json"), "approval": approval.model_dump(mode="json")}
-    first = make_request(TestKey(), HelperOperation.APPLY_APPROVED, payload, uuid4())
-    second = make_request(TestKey(), HelperOperation.APPLY_APPROVED, payload, uuid4())
-    first_result = HelperResponse.model_validate_json(dispatcher.handle(first.model_dump_json().encode(), CALLER_SID))
-    second_result = HelperResponse.model_validate_json(dispatcher.handle(second.model_dump_json().encode(), CALLER_SID))
-    assert first_result.result == HelperResultCode.UNAVAILABLE
-    assert second_result.result == HelperResultCode.REJECTED
-    assert adapter.calls == [("APPLY_APPROVED", first.operation_id)]
+    request = make_request(
+        TestKey(), HelperOperation.APPLY_APPROVED,
+        {"policy": policy.model_dump(mode="json"), "authorization": proof.model_dump(mode="json")},
+        binding.operation_id, request_id=request_id, issued_at=now, expires_at=proof.expires_at,
+    )
+
+    with pytest.raises(HelperProtocolError, match="audit event could not be recorded"):
+        dispatcher.handle(request.model_dump_json().encode(), CALLER_SID)
+
+    assert adapter.calls == []
+    assert watchdog_store.get(binding.operation_id).state == WatchdogState.SCHEDULED
 
 
 def test_pipe_acl_is_sid_scoped_and_transport_is_not_started_by_provider(tmp_path):
@@ -382,31 +430,49 @@ class FakeRollbackAdapter:
     def __init__(self, *, fail_first=False, readback=None):
         self.calls = []
         self.fail_first = fail_first
-        self.readback = readback or RollbackReadback(ownership_verified=True, evidence_digest_sha256="a" * 64)
+        self.readback = readback
 
     def remove_owned_rules(self, operation_id, expected_rule_names):
         self.calls.append((operation_id, expected_rule_names))
         if self.fail_first:
             self.fail_first = False
             raise OSError("simulated interrupted rollback")
-        return self.readback
+        return self.readback or RollbackReadback(
+            ownership_verified=False,
+            operation_id=operation_id,
+            target_host_identity="unavailable",
+            binding_digest_sha256="0" * 64,
+            observed_at=datetime.now(timezone.utc),
+            remaining_owned_rule_names=expected_rule_names,
+        )
 
 
 def test_watchdog_durable_restart_and_verified_idempotent_rollback(tmp_path):
     path = str(tmp_path / "watchdog.sqlite3")
     operation_id = uuid4()
-    now = NOW
-    rule_names = (f"SentinelAI-{operation_id.hex}-00",)
-    store = SqliteWatchdogStore(path)
+    now = datetime.now(timezone.utc)
+    binding = make_binding(operation_id, now, policy_digest="f" * 64)
+    rule_names = binding.owned_rule_names
+    with pytest.raises(WatchdogStateError, match="missing"):
+        SqliteWatchdogStore(path)
+    store = SqliteWatchdogStore.provision(path)
     first_adapter = FakeRollbackAdapter(fail_first=True)
-    watchdog = IndependentRollbackWatchdog(store, first_adapter, clock=lambda: now + timedelta(seconds=90))
-    assert watchdog.schedule(operation_id, "b" * 64, now, now + timedelta(seconds=90), rule_names)
+    watchdog = IndependentRollbackWatchdog(store, first_adapter, audit_sink=CaptureAudit(), clock=lambda: now + timedelta(seconds=91))
+    acknowledgement = watchdog.schedule(binding)
+    assert acknowledgement.binding_digest_sha256 == binding.binding_digest_sha256
     assert watchdog.mark_applying(operation_id)
     assert watchdog.run_once()[0].code == "ROLLBACK_INTERRUPTED"
 
     restarted_store = SqliteWatchdogStore(path)
-    adapter_after_restart = FakeRollbackAdapter()
-    restarted = IndependentRollbackWatchdog(restarted_store, adapter_after_restart, clock=lambda: now + timedelta(seconds=91))
+    adapter_after_restart = FakeRollbackAdapter(readback=RollbackReadback(
+        ownership_verified=True,
+        operation_id=operation_id,
+        target_host_identity=binding.target_host_identity,
+        binding_digest_sha256=binding.binding_digest_sha256,
+        observed_at=now + timedelta(seconds=91),
+        evidence_digest_sha256="a" * 64,
+    ))
+    restarted = IndependentRollbackWatchdog(restarted_store, adapter_after_restart, audit_sink=CaptureAudit(), clock=lambda: now + timedelta(seconds=91))
     result = restarted.run_once()[0]
     assert result.state == WatchdogState.ROLLED_BACK
     assert result.evidence_digest_sha256 == "a" * 64
@@ -416,17 +482,22 @@ def test_watchdog_durable_restart_and_verified_idempotent_rollback(tmp_path):
 
 
 def test_watchdog_requires_bound_actual_apply_readback_before_active(tmp_path):
-    store = SqliteWatchdogStore(str(tmp_path / "apply-readback.sqlite3"))
-    watchdog = IndependentRollbackWatchdog(store)
+    now = datetime.now(timezone.utc)
     operation_id = uuid4()
-    rule_names = (f"SentinelAI-{operation_id.hex}-00",)
-    assert watchdog.schedule(operation_id, "f" * 64, NOW, NOW + timedelta(seconds=60), rule_names)
+    binding = make_binding(operation_id, now, policy_digest="f" * 64)
+    store = SqliteWatchdogStore.provision(str(tmp_path / "apply-readback.sqlite3"))
+    watchdog = IndependentRollbackWatchdog(store, clock=lambda: now)
+    watchdog.schedule(binding)
+    rule_names = binding.owned_rule_names
     assert watchdog.mark_applying(operation_id)
     wrong = ApplyReadback(
         ownership_verified=True,
+        operation_id=operation_id,
+        target_host_identity=binding.target_host_identity,
+        binding_digest_sha256=binding.binding_digest_sha256,
         effective_rule_names=rule_names,
         policy_digest_sha256="e" * 64,
-        observed_at=NOW,
+        observed_at=now,
         evidence_digest_sha256="1" * 64,
     )
     assert not watchdog.mark_active_after_verified_readback(operation_id, wrong)
@@ -441,16 +512,18 @@ def test_watchdog_requires_bound_actual_apply_readback_before_active(tmp_path):
 
 def test_watchdog_rejects_missing_corrupt_metadata_and_ownership_mismatch(tmp_path):
     path = str(tmp_path / "watchdog.sqlite3")
-    store = SqliteWatchdogStore(path)
+    store = SqliteWatchdogStore.provision(path)
     adapter = FakeRollbackAdapter()
-    watchdog = IndependentRollbackWatchdog(store, adapter, clock=lambda: NOW + timedelta(minutes=10))
+    now = datetime.now(timezone.utc)
+    watchdog = IndependentRollbackWatchdog(store, adapter, audit_sink=CaptureAudit(), clock=lambda: now + timedelta(minutes=10))
     missing = watchdog.rollback_one(uuid4())
     assert missing.code == "STATE_MISSING"
     assert not adapter.calls
 
     operation_id = uuid4()
-    names = (f"SentinelAI-{operation_id.hex}-00",)
-    assert watchdog.schedule(operation_id, "c" * 64, NOW, NOW + timedelta(seconds=10), names)
+    binding = make_binding(operation_id, now)
+    names = binding.owned_rule_names
+    watchdog.schedule(binding)
     with sqlite3.connect(path) as connection:
         connection.execute(
             "UPDATE watchdog_operations SET owned_rule_names=? WHERE operation_id=?",
@@ -461,8 +534,11 @@ def test_watchdog_rejects_missing_corrupt_metadata_and_ownership_mismatch(tmp_pa
     assert not adapter.calls
 
     second_id = uuid4()
-    second_names = (f"SentinelAI-{second_id.hex}-00",)
-    assert watchdog.schedule(second_id, "d" * 64, NOW, NOW + timedelta(seconds=10), second_names)
+    second_binding = make_binding(second_id, now).model_copy(update={
+        "rollback_deadline": now + timedelta(seconds=10),
+    })
+    second_names = second_binding.owned_rule_names
+    watchdog.schedule(second_binding)
     expiring_health = watchdog.health()
     assert not expiring_health.available
     assert expiring_health.active_count == 1
@@ -470,10 +546,14 @@ def test_watchdog_rejects_missing_corrupt_metadata_and_ownership_mismatch(tmp_pa
     assert expiring_health.corrupt_record_count == 1
     mismatch_adapter = FakeRollbackAdapter(readback=RollbackReadback(
         ownership_verified=False,
+        operation_id=second_id,
+        target_host_identity=second_binding.target_host_identity,
+        binding_digest_sha256=second_binding.binding_digest_sha256,
+        observed_at=now + timedelta(seconds=11),
         remaining_owned_rule_names=second_names,
         unowned_or_unexpected_rule_names=("unrelated-rule",),
     ))
-    mismatch = IndependentRollbackWatchdog(store, mismatch_adapter, clock=lambda: NOW + timedelta(seconds=11))
+    mismatch = IndependentRollbackWatchdog(store, mismatch_adapter, audit_sink=CaptureAudit(), clock=lambda: now + timedelta(seconds=11))
     result = mismatch.rollback_one(second_id)
     assert result.state == WatchdogState.UNVERIFIED
     assert result.code == "ROLLBACK_READBACK_FAILED"
@@ -482,12 +562,20 @@ def test_watchdog_rejects_missing_corrupt_metadata_and_ownership_mismatch(tmp_pa
 
 
 def test_watchdog_lease_and_operation_ownership_validation(tmp_path):
-    watchdog = IndependentRollbackWatchdog(SqliteWatchdogStore(str(tmp_path / "watchdog.sqlite3")))
+    path = str(tmp_path / "watchdog.sqlite3")
+    watchdog = IndependentRollbackWatchdog(SqliteWatchdogStore.provision(path))
     operation_id = uuid4()
+    now = datetime.now(timezone.utc)
+    base = make_binding(operation_id, now)
     with pytest.raises(ValueError, match="lease"):
-        watchdog.schedule(operation_id, "a" * 64, NOW, NOW + timedelta(seconds=301), (f"SentinelAI-{operation_id.hex}-00",))
+        long_lease = base.model_copy(update={
+            "approval_expires_at": now + timedelta(seconds=400),
+            "rollback_deadline": now + timedelta(seconds=301),
+        })
+        watchdog.schedule(long_lease)
     with pytest.raises(ValueError, match="track"):
-        watchdog.schedule(operation_id, "a" * 64, NOW, NOW + timedelta(seconds=5), ("SentinelAI-unrelated-00",))
+        invalid_names = base.model_copy(update={"owned_rule_names": ("SentinelAI-unrelated-00",)})
+        watchdog.schedule(invalid_names)
     default_result = DisabledOwnedFirewallRollbackAdapter().remove_owned_rules(
         uuid4(), (f"SentinelAI-{uuid4().hex}-00",),
     )
