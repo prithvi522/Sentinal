@@ -181,6 +181,18 @@ class PcapReplayManager:
                 "capture_id": self._run_id, "metrics": {}, "flows": [],
             }
         encrypted_metrics = encrypted_source.get("metrics") or {}
+        if exfiltration_source.get("capture_id") != self._run_id:
+            configuration_state = str(exfiltration_status.get("state") or "UNAVAILABLE").upper()
+            if configuration_state not in {"UNCONFIGURED", "INVALID", "DISABLED", "UNAVAILABLE"}:
+                configuration_state = "UNAVAILABLE" if self._exfiltration_start_reason else "WAITING_FOR_TRAFFIC"
+            exfiltration_source = {
+                "state": configuration_state,
+                "reason": self._exfiltration_start_reason or "; ".join(exfiltration_status.get("configuration_errors", [])) or None,
+                "capture_id": self._run_id,
+                "packets_processed": 0,
+                "outbound_bytes": None,
+                "metrics": {},
+            }
         botnet_elapsed = botnet_source.get("processing_duration_seconds") or 0.0
         alert_count = max(0, ddos_metrics["alerts_generated"] - self._ddos_metrics_start.get("alerts_generated", 0))
         alert_latency_total = max(0.0, ddos_metrics["alert_generation_latency_ms_total"] - self._ddos_metrics_start.get("alert_generation_latency_ms_total", 0.0))
@@ -297,7 +309,7 @@ class PcapReplayManager:
                 },
                 "data_exfiltration_detection": {
                     "state": exfiltration_source.get("state", "WAITING_FOR_TRAFFIC" if self._run_id is None else "UNAVAILABLE"),
-                    "reason": self._exfiltration_start_reason,
+                    "reason": exfiltration_source.get("reason", self._exfiltration_start_reason),
                     "source_run_id": exfiltration_source.get("source_run_id"),
                     "capture_id": exfiltration_source.get("capture_id"),
                     "packets_processed": exfiltration_source.get("packets_processed", 0),
@@ -354,6 +366,7 @@ class PcapReplayManager:
         file_name: str,
         file_sha256: str,
         speed: float,
+        capture_id: str | None = None,
         owns_file: bool = True,
     ) -> dict[str, Any]:
         if self._state in self.ACTIVE_STATES:
@@ -363,7 +376,7 @@ class PcapReplayManager:
         if speed < 0 or speed > 100:
             raise ValueError("Replay speed must be between 0 (as fast as possible) and 100x")
 
-        self._run_id = __import__("uuid").uuid4().hex
+        self._run_id = capture_id or __import__("uuid").uuid4().hex
         self._recon_started = False
         self._recon_start_reason = None
         self._botnet_started = False
@@ -543,6 +556,7 @@ class PcapReplayManager:
                 "payload": feature,
             })
             raw = {
+                "capture_id": self._run_id,
                 "flow_id": f"{record['flow_id']}:window:{window_index}",
                 "timestamp": record["last_observation"],
                 "source_ip": flow["source_ip"],

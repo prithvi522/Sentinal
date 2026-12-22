@@ -37,7 +37,7 @@ Audit basis: original frontend routes and sidebar in `HEAD` before the portal re
 | Terminal Console | `/terminal-console` | `TerminalConsole.jsx` | `/terminal/exec` | Administrator only; backend requires admin |
 | Threat Hunter | `/threat-hunter` | `ThreatHunter.jsx` | `/threats/hunt` | Authenticated admin or analyst |
 | Incident Response | `/incident-response` | `IncidentResponse.jsx` | `/incidents/plan`, `/reports/generate/incident` | Authenticated admin or analyst; action-specific API permissions still apply |
-| Security Copilot | `/copilot` | `Copilot.jsx` | `/copilot` | Authenticated admin or analyst |
+| Security Copilot | `/copilot` | `Copilot.jsx` | `/copilot/chat`, `/copilot/capabilities`, `/copilot/capabilities/run` | Authenticated admin or analyst; 19 read-only local evidence actions have individual backend tests. |
 
 The original public auth paths `/login` and `/register` remain registered (`/login` now routes to the analyst portal). The role-specific portal sign-in routes are `/admin/login` and `/analyst/login`.
 

@@ -1,4 +1,6 @@
+import asyncio
 import hashlib
+import shutil
 from pathlib import Path
 from uuid import uuid4
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile, WebSocket, WebSocketDisconnect
@@ -11,7 +13,7 @@ from app.db.session import get_db
 from app.models.incident_management import IncidentCorrelationRun, ManagedIncident
 from app.models.one_way_safety import SafetyVerificationRun
 from app.models.performance_evaluation import PerformanceBenchmarkConfiguration, PerformanceBenchmarkRun
-from app.models.traffic_capture import LiveCaptureInterfaceApproval, LiveCaptureSession
+from app.models.traffic_capture import LiveCaptureInterfaceApproval, LiveCaptureSession, TrafficCapture
 from app.models.user import User
 from app.services.unidirectional.engine import SCENARIOS, traffic_engine
 from app.schemas.unidirectional import LiveCaptureInterfaceApprovalRequest, NormalizedFlow, ReplayRequest
@@ -821,9 +823,13 @@ async def ingest_flow_records(payload: FlowBatch, _: User = Depends(get_current_
     return {"accepted": accepted, "queue_depth": traffic_engine.queue.qsize(), "read_only": True}
 
 @router.post("/analyze-pcap")
-async def analyze_pcap(file: UploadFile = File(...), user: User = Depends(get_current_user)):
+async def analyze_pcap(
+    file: UploadFile = File(...),
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
     """Analyze uploaded captures through the packet-level replay and Feature 3 pipeline."""
-    await pcap_replay_start(file=file, speed=0, _=user)
+    await pcap_replay_start(file=file, speed=0, _=user, db=db)
     replay_task = pcap_replay.task
     if replay_task is not None:
         await replay_task
@@ -858,6 +864,7 @@ async def pcap_replay_start(
     file: UploadFile = File(...),
     speed: float = Form(settings.unidirectional_replay_speed, ge=0, le=100),
     _: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
 ):
     if pcap_replay.overview()["running"]:
         raise HTTPException(status_code=409, detail="A PCAP replay is already running")
@@ -871,9 +878,13 @@ async def pcap_replay_start(
     await file.seek(0)
     if not ingestion.is_supported_pcap_signature(signature):
         raise HTTPException(status_code=415, detail="File signature is not PCAP or PCAPNG")
+    if ingestion.processing_active():
+        raise HTTPException(status_code=409, detail="Another Feature 1 capture is currently processing")
 
     ingestion.CAPTURE_STORAGE_DIR.mkdir(parents=True, exist_ok=True)
-    replay_path = ingestion.CAPTURE_STORAGE_DIR / f"replay-{uuid4().hex}{suffix}"
+    capture_id = str(uuid4())
+    replay_path = ingestion.CAPTURE_STORAGE_DIR / f"replay-{capture_id.replace('-', '')}{suffix}"
+    feature1_path = ingestion.CAPTURE_STORAGE_DIR / f"{capture_id}.upload"
     digest = hashlib.sha256()
     file_size = 0
     try:
@@ -890,22 +901,58 @@ async def pcap_replay_start(
         replay_path.unlink(missing_ok=True)
         raise
     try:
+        from app.api.v1.endpoints.traffic_ingestion import _prune_history
+
+        _prune_history(db)
+        capture = TrafficCapture(
+            capture_id=capture_id,
+            file_name=filename[:255],
+            status="QUEUED",
+            file_size_bytes=file_size,
+        )
+        db.add(capture)
+        db.commit()
+        db.refresh(capture)
+        await asyncio.to_thread(shutil.copyfile, replay_path, feature1_path)
+        if not ingestion.start_processing(capture_id, feature1_path):
+            db.delete(capture)
+            db.commit()
+            feature1_path.unlink(missing_ok=True)
+            replay_path.unlink(missing_ok=True)
+            raise HTTPException(status_code=409, detail="Another Feature 1 capture started processing; retry after it completes")
+
         await traffic_engine.start_workers("pcap_replay")
         return await pcap_replay.start(
             replay_path,
             file_name=filename,
             file_sha256=digest.hexdigest(),
             speed=speed,
+            capture_id=capture_id,
             owns_file=True,
         )
+    except HTTPException:
+        raise
     except ValueError as exc:
+        ingestion.cancel_processing(capture_id)
         replay_path.unlink(missing_ok=True)
         await traffic_engine.stop_workers("pcap_replay")
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except RuntimeError as exc:
+        ingestion.cancel_processing(capture_id)
         replay_path.unlink(missing_ok=True)
         await traffic_engine.stop_workers("pcap_replay")
         raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except Exception as exc:
+        ingestion.cancel_processing(capture_id)
+        replay_path.unlink(missing_ok=True)
+        feature1_path.unlink(missing_ok=True)
+        db.rollback()
+        capture = db.get(TrafficCapture, capture_id)
+        if capture is not None and capture.status == "QUEUED":
+            db.delete(capture)
+            db.commit()
+        await traffic_engine.stop_workers("pcap_replay")
+        raise HTTPException(status_code=503, detail=f"PCAP replay could not initialize the linked Feature 1 capture: {type(exc).__name__}") from exc
 
 
 @router.post("/replay/pcap/pause")

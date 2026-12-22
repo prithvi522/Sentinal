@@ -14,7 +14,7 @@ from app.api.deps import get_current_user
 from app.api.v1.endpoints import ddos_detection as ddos_endpoint
 from app.api.v1.endpoints import unidirectional as unidirectional_endpoint
 from app.core.config import settings
-from app.db.session import Base
+from app.db.session import Base, get_db
 from app.models.ddos_detection import DdosDetectionAlert
 from app.models.threat_event import ThreatEvent
 from app.models.traffic_capture import TrafficCapture
@@ -615,7 +615,10 @@ def test_single_packet_pcap_flow_has_no_invented_flow_or_syn_rate(tmp_path):
 
 
 def test_one_hundred_syn_pcap_generates_destination_window_incidents(database, protected_cidrs, tmp_path, monkeypatch):
-    from app.services.unidirectional import ingestion, replay as replay_module
+    from app.services.unidirectional import (
+        ai_ml_engine, botnet_detection, dns_detection, encrypted_traffic,
+        exfiltration_detection, ingestion, recon_detection, replay as replay_module,
+    )
 
     monkeypatch.setattr(settings, "protected_network_cidrs", "198.51.100.10/32")
     protected_networks._parse_cidr_list.cache_clear()
@@ -653,11 +656,23 @@ def test_one_hundred_syn_pcap_generates_destination_window_incidents(database, p
     monkeypatch.setattr(unidirectional_endpoint, "traffic_engine", traffic_engine)
     monkeypatch.setattr(unidirectional_endpoint, "pcap_replay", replay_manager)
     monkeypatch.setattr(ingestion, "CAPTURE_STORAGE_DIR", tmp_path / "temporary-captures")
+    for module in (ai_ml_engine, botnet_detection, dns_detection, encrypted_traffic,
+                   exfiltration_detection, ingestion, recon_detection):
+        monkeypatch.setattr(module, "SessionLocal", database)
 
     app = FastAPI()
     app.include_router(unidirectional_endpoint.router, prefix="/api/v1/unidirectional")
     admin = User(id=10, email="admin@test.invalid", full_name="Admin", password_hash="unused", role="admin", is_active=True)
     app.dependency_overrides[get_current_user] = lambda: admin
+
+    def get_test_db():
+        db = database()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    app.dependency_overrides[get_db] = get_test_db
 
     capture_bytes = capture_path.read_bytes()
     with TestClient(app) as client:

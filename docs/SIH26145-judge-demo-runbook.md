@@ -1,0 +1,112 @@
+# SIH26145 judge demonstration runbook
+
+This runbook separates verified software demonstrations from hardware/provider checks. It does not assert that capture, detector configuration, database records, or external providers are ready on a particular installation. Use an isolated development database and a harmless, authorized capture file for a replay demonstration.
+
+## 1. Start the local stack
+
+Follow the existing [quick start](../README_RUN.md). From the repository root, activate the project's backend virtual environment if present, then:
+
+```powershell
+Set-Location E:\sentinel\frontend
+npm run dev
+```
+
+The checked-in dev launcher starts the backend and Vite frontend. Stop the stack with `Ctrl+C`. Do not point a demonstration instance at an unreviewed production database.
+
+## 2. Check backend and frontend health
+
+1. Open `http://localhost:8000/health`. This is an HTTP liveness/readiness response; a 200 response does not prove live capture, detector configuration, or physical isolation.
+2. Open `http://localhost:5173/` and sign in through the portal matching the account's database role.
+3. Check `/integrity-monitor` and the authenticated live-readiness panels. Record the actual provider, approved interfaces, capture state, workers, and error reasons. Do not interpret missing fields as zero or healthy.
+4. Confirm the browser console and API responses contain no 401/403/404/422 or connection errors before starting a demonstration.
+
+## 3. Choose a source mode
+
+Use the source mode shown in each result:
+
+- **PCAP_REPLAY:** preferred for a repeatable, offline demo. Select a lawfully obtained harmless `.pcap` or `.pcapng`; confirm the displayed capture ID, file hash/provenance where available, packet count, byte count, and completion state.
+- **LIVE_SENSOR:** only if the target machine reports a real available provider, an explicitly approved passive interface, and successful capture permission. The live UI must show an actual session ID and increasing packet/byte counters from received records. Do not call a replay live.
+- **HISTORICAL_ANALYSIS:** select an already completed capture and show its historical observation time and capture ID.
+- **SYNTHETIC_DEMO:** use Feature Demo Center only as an isolated demonstration. Keep the `DEMONSTRATION MODE` / `SYNTHETIC_FIXTURE` label visible and do not use its outputs as operational security evidence, model training evidence, or live metrics.
+
+## 4. Demonstrate Feature 1 and Feature 2
+
+For PCAP replay, upload the capture through Traffic Ingestion and wait for the actual capture job to finish. Show:
+
+- the returned capture ID, source mode and completion status;
+- packets/bytes and packet/flow counters from the capture result;
+- replay progress and any queue drops or parsing errors;
+- at least one Feature 2 flow with original timestamp, source provenance, packet/byte counts and explicit metric availability;
+- protected-network direction only if an administrator has configured valid CIDRs.
+
+For live capture, perform the same evidence check plus provider/interface/permission status and a fresh live session ID. Do not initiate a capture solely for this runbook without local authorization. Never send packets to verify capture.
+
+### Phase 5 deterministic replay verification (test-only)
+
+No genuine PCAP/PCAPNG file is present in the repository, so the current reproducible end-to-end check is generated fixtures and must remain labelled `SYNTHETIC_FIXTURE`. From `E:\sentinel\backend`, run:
+
+```powershell
+$env:PYTHONPATH='.'
+$env:XDG_CONFIG_HOME=Join-Path $env:TEMP 'sentinel-phase5-scapy'
+python -m pytest -p no:cacheprovider -q tests/test_pcap_e2e_pipeline.py
+```
+
+The test writes `synthetic-phase5-syn.pcap` (374 bytes) and `synthetic-phase5-syn.pcapng` (488 bytes) under pytest's temporary directory, then removes them. Each contains five 54-byte Ethernet/IP/TCP packets plus its capture-format headers. Packets are TCP SYN observations from `198.51.100.20:41000` to `192.0.2.10:80`, with capture timestamps from `1700000000.000` through `1700000000.200` UTC (50 ms spacing). Test-only protected configuration is `192.0.2.0/24`; it is not an operational project setting.
+
+Expected verified test behavior for each format: Feature 1 completes five packets / 270 packet bytes; Feature 2 yields one inbound TCP flow with capture-time duration 0.2 seconds and original timestamps; Feature 3 uses a temporary test configuration and emits four evidence-backed DDoS alerts, one per configured observation window, tied to the same capture ID. Features 4–8 remain unconfigured and do not claim alerts. A locally supplied IOC is marked synthetic and correlated against that capture; Feature 11 creates an evidence-linked incident; four Copilot read-only queries retrieve the persisted flow, alert, IOC-correlation and incident evidence. The test asserts no replay queue drops and that replay workers stop. These are generated-fixture test results, not genuine PCAP or live-sensor results. The full focused/backend/frontend test results are recorded in the final Phase 5 report.
+
+## 5. Demonstrate Features 3–8
+
+Use the selected capture/replay history and a valid administrator-saved configuration for each detector. Do not assume a default threshold. For every resulting alert, open its evidence and show timestamp, source mode, capture/run ID, flow references, threat category, measured inputs, configured window and severity. If the capture does not satisfy the configured detector conditions, show the empty result honestly; do not substitute Feature Demo Center results for a real capture.
+
+The existing isolated Feature Demo Center can demonstrate detector code paths without importing synthetic results into operational records. It is explicitly a synthetic mode.
+
+## 6. Demonstrate Feature 9 AI/ML
+
+1. Use actual completed capture groups and verified labels; do not use demo fixtures.
+2. Show dataset provenance and group-separated train/validation/test split.
+3. Start training explicitly as an administrator, then show the actual job and evaluation metrics.
+4. Promote only after the validation policy succeeds. Show model ID, version, artifact integrity and real lifecycle state.
+5. Run inference on an eligible explicit capture and show source provenance.
+
+If no dataset or promoted model is present, show `MODEL_NOT_READY` / the current real status. Do not report accuracy, model readiness, or alerting without measured evidence.
+
+## 7. Demonstrate Feature 10 IOC correlation
+
+1. As an administrator, import a lawful local IOC file, review parsing errors, approve the feed, and explicitly enable it.
+2. Run correlation only against an eligible completed capture.
+3. Show indicator type/value, feed/import provenance, observed flow/capture, match status, expiry and truncation flag.
+4. State that local equality matching is not an independent reputation verdict.
+
+External VirusTotal, ThreatFox, AbuseIPDB or Shodan calls are optional and require separately configured credentials, egress authorization, and a data-disclosure review. They are not required for local IOC correlation.
+
+## 8. Demonstrate Feature 11 incident investigation
+
+Save an administrator-approved correlation policy and explicitly run correlation against persisted eligible evidence. Show the incident ID, source records, rules applied, missing evidence, timeline/audit entries, analyst assignment or notes, and status change. A capture ID or matching severity alone is not a correlation proof. Use the existing authorization policy for analyst actions.
+
+## 9. Demonstrate Copilot capabilities
+
+Open `/copilot` and show the registry returned by `GET /api/v1/copilot/capabilities`. Run a capability using an existing record identifier (flow, alert, capture, IOC, or incident) and inspect the result's status, evidence, and provenance. The capability registry currently exposes 19 tested read-only local actions. They do not call external providers or execute enforcement. If an identifier has no record, the correct result is `NO_DATA`.
+
+The free-form chat endpoint is a separate optional AI-provider/fallback path. Do not present generated prose as measured detection evidence.
+
+## 10. Demonstrate Threat Map and attack graph
+
+Show only persisted operational events and provider-verified public-IP coordinates. Private, loopback, multicast, invalid or unresolved IPs must have no fabricated location. If no configured GeoIP database/provider or verified event coordinates exist, show unresolved/empty map status. For graph edges, open the source alert/IOC/incident references and show their evidence and provenance.
+
+## 11. Demonstrate Feature 12 performance
+
+Run a benchmark only in a disposable development database with an authorized PCAP or the clearly labelled synthetic benchmark workload. Save the actual configuration, hardware/software environment, duration, flow count, throughput, latency percentiles, resource use, queue depth, drops and errors returned by the benchmark. Preserve the result as generated-workload or capture-replay evidence. The SIH target of 15,000 flows/s and 100 Mbps is a target; no such result is asserted by this runbook.
+
+The PCAP replay benchmark script is documented in [live traffic readiness](live-traffic-readiness.md). Do not run a benchmark against the configured operational database without separate approval.
+
+## 12. Export evidence
+
+Use each module's existing report/export route where available. Verify the export's record ID, timestamps, provenance, source mode, evidence references and missing-data fields against the UI/API. Feature 13 supports JSON/CSV and PDF when the optional existing PDF library is installed. Copilot's security report action currently returns a structured alert JSON result; it is not a PDF exporter.
+
+## 13. Safety and physical isolation
+
+Feature 13 can produce software-source and test evidence only. Show the report's `NOT_TESTED` / `INCONCLUSIVE` checks and hardware status. Physical one-way isolation requires inspection of the actual diode/TAP, cabling, ports, receive-only interface, management network and independent evidence by an authorized reviewer. A software test, NIC capture, dashboard label, SPAN port, or this runbook cannot prove a physical diode.
+
+Optional lockdown/enforcement remains **NO-GO**. Do not install a helper, create a pipe/service/task, inspect or change firewall state, or connect detections to enforcement during the judge demonstration.
+

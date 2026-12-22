@@ -11,12 +11,19 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from scapy.all import Ether, IP, TCP, wrpcap
 from scapy.utils import PcapNgWriter
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
 
 from app.api.deps import get_current_user
 from app.api.v1.endpoints import unidirectional as unidirectional_endpoint
 from app.core.config import settings
+from app.db.session import Base, get_db
 from app.models.user import User
-from app.services.unidirectional import ingestion
+from app.services.unidirectional import (
+    ai_ml_engine, botnet_detection, ddos_detection, dns_detection,
+    encrypted_traffic, engine as traffic_engine_module, exfiltration_detection,
+    ingestion, recon_detection,
+)
 from app.services.realtime.manager import LiveCaptureManager
 from app.services.unidirectional.engine import PassiveTrafficEngine
 from app.services.unidirectional.replay import PcapReplayManager
@@ -256,6 +263,18 @@ def test_authenticated_http_replay_endpoint_processes_uploaded_capture(tmp_path,
     capture_path = tmp_path / "http-replay.pcap"
     packets = _write_pcap(capture_path)
     monkeypatch.setattr(ingestion, "CAPTURE_STORAGE_DIR", tmp_path / "server-files")
+    database_engine = create_engine(
+        f"sqlite:///{tmp_path / 'http-replay-test.sqlite'}",
+        connect_args={"check_same_thread": False},
+    )
+    factory = sessionmaker(autocommit=False, autoflush=False, bind=database_engine)
+    for module in (
+        ai_ml_engine, botnet_detection, ddos_detection, dns_detection,
+        encrypted_traffic, exfiltration_detection, recon_detection, traffic_engine_module,
+    ):
+        monkeypatch.setattr(module, "SessionLocal", factory)
+    Base.metadata.create_all(database_engine)
+    monkeypatch.setattr(ingestion, "SessionLocal", factory)
     engine = PassiveTrafficEngine()
     engine.persist_flow = lambda _flow: None
     engine.persist = lambda _alert: None
@@ -268,6 +287,14 @@ def test_authenticated_http_replay_endpoint_processes_uploaded_capture(tmp_path,
     app.dependency_overrides[get_current_user] = lambda: User(
         id=1, email="analyst@example.test", full_name="Test Analyst", password_hash="not-used"
     )
+    def get_test_db():
+        db = factory()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    app.dependency_overrides[get_db] = get_test_db
     with TestClient(app) as client, capture_path.open("rb") as source:
         response = client.post(
             "/api/v1/unidirectional/replay/pcap/start",
@@ -294,4 +321,7 @@ def test_authenticated_http_replay_endpoint_processes_uploaded_capture(tmp_path,
         assert status["metrics"]["queue_drops_total"] == 0
         assert status["live_sensor_metrics_separate"] is True
         assert not list((tmp_path / "server-files").glob("replay-*"))
-    asyncio.run(engine.shutdown())
+    try:
+        asyncio.run(engine.shutdown())
+    finally:
+        database_engine.dispose()
