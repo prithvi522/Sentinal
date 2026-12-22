@@ -214,7 +214,7 @@ def test_synthetic_pcap_links_feature1_feature2_detectors_iocs_incidents_and_cop
         "metrics": ddos_status["source_metrics"].get("PCAP_REPLAY"),
         "latest_observations": ddos_status.get("latest_observations", {}).get("PCAP_REPLAY"),
     }
-    assert len(ddos_alerts) == 4  # one evidence-backed incident for each configured observation window
+    assert len(ddos_alerts) == 1  # one destination/category incident across overlapping windows
     assert all(alert["capture_id"] == capture_id for alert in ddos_alerts)
     assert all(alert["evidence"] for alert in ddos_alerts)
     assert all(alert["timestamp"] and alert["flow_id"] for alert in ddos_alerts)
@@ -223,6 +223,8 @@ def test_synthetic_pcap_links_feature1_feature2_detectors_iocs_incidents_and_cop
     assert all(alert["detector_version"] and alert["source_type"] == "PCAP_REPLAY" for alert in ddos_alerts)
     assert all(alert["detection_method"] and alert["flow_ids"] and alert["directional_flow_references"] for alert in ddos_alerts)
     assert all("not a calibrated probability" in alert["evidence"]["confidence_interpretation"].lower() for alert in ddos_alerts)
+    assert ddos_alerts[0]["observation_windows_seconds"] == [1, 5, 10, 60]
+    assert set(ddos_alerts[0]["evidence"]["window_observations"]) == {"1", "5", "10", "60"}
 
     # Only the saved Feature 3 configuration is eligible in this synthetic test.
     # The replay status reports all other modules as unconfigured, not as zero alerts.

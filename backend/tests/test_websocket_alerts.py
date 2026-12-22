@@ -82,7 +82,7 @@ def alert_socket_client(tmp_path, monkeypatch):
             }, "PCAP_REPLAY", capture_id=capture_id)
         await detector.stop_source("PCAP_REPLAY")
         alerts = detector.history(limit=10, capture_id=capture_id)
-        return {"published": len(alerts) == 2, "alert_count": len(alerts)}
+        return {"published": len(alerts) == 1, "alert_count": len(alerts)}
 
     client = TestClient(app)
     try:
@@ -120,7 +120,7 @@ def test_authenticated_roles_complete_handshake_deliver_alert_and_disconnect(ale
     ) as socket:
         assert len(ws_manager.active_connections) == baseline_connections + 1
         publish_result = client.post("/_test/publish-alert").json()
-        assert publish_result == {"published": True, "alert_count": 2}
+        assert publish_result == {"published": True, "alert_count": 1}
         event = socket.receive_json()
         assert event["channel"] == "unidirectional_alert"
         assert event["payload"]["origin"] == "sih26145"

@@ -40,6 +40,8 @@ export default function DetectionManagementHub() {
             <div className="mt-2 grid gap-1 text-[11px] text-white/55 sm:grid-cols-2">
               <p>Configuration saved: {component?.configuration_saved == null ? 'Unavailable' : component.configuration_saved ? 'Yes' : 'No'}</p>
               <p>Configuration valid: {component?.configuration_valid == null ? 'Unavailable' : component.configuration_valid ? 'Yes' : 'No'}</p>
+              <p>Configuration version: {component?.configuration_version ?? 'Unavailable'}</p>
+              <p>Configuration updated (UTC): {component?.configuration_updated_at || 'Unavailable'}</p>
               <p>Configuration eligible: {component?.configuration_eligible_for_live_sensor == null ? 'Unavailable' : component.configuration_eligible_for_live_sensor ? 'Yes' : 'No'}</p>
               <p>LIVE_SENSOR eligible: {component?.live_sensor_eligible == null ? 'Unavailable' : component.live_sensor_eligible ? 'Yes' : 'No'}</p>
               <p>Worker: {component?.worker_status || 'Unavailable'} · {component?.worker_count ?? 'Unavailable'}</p>

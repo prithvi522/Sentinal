@@ -15,7 +15,7 @@ from app.api.v1.endpoints import ddos_detection as ddos_endpoint
 from app.api.v1.endpoints import unidirectional as unidirectional_endpoint
 from app.core.config import settings
 from app.db.session import Base, get_db
-from app.models.ddos_detection import DdosDetectionAlert
+from app.models.ddos_detection import DdosDetectionAlert, DdosDetectionConfig
 from app.models.threat_event import ThreatEvent
 from app.models.traffic_capture import TrafficCapture
 from app.models.unidirectional import UnidirectionalAlert
@@ -110,6 +110,30 @@ def test_threshold_schema_requires_explicit_values_and_supported_windows():
     assert valid.observation_windows_seconds == [1, 5, 10, 60]
 
 
+def test_live_readiness_exposes_persisted_configuration_version_and_timestamp(database, protected_cidrs):
+    engine = ddos_module.DdosDetectionEngine(queue_capacity=8)
+    version = engine.persist_configuration(_config(volumetric={
+        "enabled": True, "minimum_packets": 2,
+        "minimum_packets_per_second": 10, "severity": "HIGH",
+    }), updated_by="admin@test.invalid")
+    db = database()
+    try:
+        metadata = unidirectional_endpoint._detection_configuration_metadata(db, DdosDetectionConfig)
+    finally:
+        db.close()
+    component = unidirectional_endpoint._live_detector_component("feature_3", "Feature 3", {
+        "configuration_valid": True,
+        "configured": True,
+        "configuration_version": metadata["configuration_version"],
+        "configuration_updated_at": metadata["configuration_updated_at"],
+        "enabled_detectors": ["volumetric"],
+        "active_sources": [],
+        "sources": {},
+    }, None)
+    assert version == component["configuration_version"] == 1
+    assert component["configuration_updated_at"].endswith("Z")
+
+
 def test_metrics_are_published_at_configured_packet_counts_for_each_replay_run(database, protected_cidrs):
     engine = ddos_module.DdosDetectionEngine(queue_capacity=16)
     engine.persist_configuration(_config(
@@ -172,7 +196,7 @@ def test_volumetric_detection_is_evidence_backed_and_persisted(database, protect
 
     asyncio.run(run())
     alerts = engine.history(limit=10)
-    assert len(alerts) == 4
+    assert len(alerts) == 1
     alert = alerts[0]
     assert alert["threat_class"] == "DDOS"
     assert alert["detection_category"] == "VOLUMETRIC_SURGE"
@@ -182,6 +206,8 @@ def test_volumetric_detection_is_evidence_backed_and_persisted(database, protect
     assert alert["origin"] == "sih26145"
     assert alert["confidence_score"] >= 0.5
     assert alert["evidence"]["items"]
+    assert alert["observation_windows_seconds"] == [1, 5, 10, 60]
+    assert set(alert["evidence"]["window_observations"]) == {"1", "5", "10", "60"}
     assert any(item["feature"] == "inbound_packets_per_second" and item["observed_value"] == pytest.approx(40)
                for item in alert["evidence"]["items"])
     assert alert["flow_id"]
@@ -189,12 +215,13 @@ def test_volumetric_detection_is_evidence_backed_and_persisted(database, protect
 
     db = database()
     try:
-        assert db.query(DdosDetectionAlert).count() == 4
-        assert db.query(UnidirectionalAlert).count() == 4
+        assert db.query(DdosDetectionAlert).count() == 1
+        assert db.query(UnidirectionalAlert).count() == 1
         rows = db.query(ThreatEvent).all()
-        assert len(rows) == 4
+        assert len(rows) == 1
         assert all(row.event_metadata["source_type"] == "PCAP_REPLAY" for row in rows)
         assert all(row.event_metadata["simulated"] is False for row in rows)
+        assert rows[0].event_metadata["observation_windows_seconds"] == [1, 5, 10, 60]
     finally:
         db.close()
 
@@ -433,7 +460,8 @@ def test_udp_reflection_is_only_an_indicator_with_configured_ports(database, pro
     asyncio.run(run())
     asyncio.run(run_configured_ports())
     alerts = engine.history(limit=10, capture_id="reflector-run-2")
-    assert len(alerts) == 4
+    assert len(alerts) == 1
+    assert alerts[0]["observation_windows_seconds"] == [1, 5, 10, 60]
     assert alerts[0]["detection_category"] == "UDP_REFLECTION_AMPLIFICATION_INDICATOR"
     assert "not confirmed" in alerts[0]["explanation"].lower()
     assert not engine.history(limit=10, capture_id="reflector-run")
@@ -533,8 +561,8 @@ def test_historical_capture_api_uses_retained_feature1_metadata(database, protec
     assert result["capture_id"] == "retained-capture-1"
     assert result["packets_processed"] == 3
     assert result["metadata_complete"] is True
-    assert result["alerts_generated"] == 8
-    assert result["alert_count_total"] == 8
+    assert result["alerts_generated"] == 2
+    assert result["alert_count_total"] == 2
     assert result["alerts"][0]["capture_id"] == "retained-capture-1"
     assert result["alerts"][0]["evidence"]["feature_references"]
     assert client.get("/api/v1/unidirectional/ddos/history").json()["items"][0]["source_type"] == "HISTORICAL_CAPTURE"
@@ -689,14 +717,14 @@ def test_one_hundred_syn_pcap_generates_destination_window_incidents(database, p
     result = response.json()
     assert result["packets_processed"] == 100
     assert result["flows_analyzed"] == 100
-    assert result["alerts_generated"] == 4  # one SYN incident for each configured time window
+    assert result["alerts_generated"] == 1  # one destination/category incident across overlapping windows
     assert result["capture_timestamp_span_seconds"] == pytest.approx(1.98)
     assert result["processing_packets_per_second"] == pytest.approx(
         100 / first_metrics["measurement_duration_seconds"], abs=1e-3,
     )
     assert repeated_response.status_code == 200, repeated_response.text
     repeated_result = repeated_response.json()
-    assert repeated_result["alerts_generated"] == 4
+    assert repeated_result["alerts_generated"] == 1
     assert repeated_result["capture_id"] != result["capture_id"]
     assert "wall-clock" in replay_manager.overview()["metrics"]["packets_per_second_semantics"]
     assert traffic_engine.source_metrics["pcap_replay"]["alerts_generated"] == 0
@@ -722,15 +750,17 @@ def test_one_hundred_syn_pcap_generates_destination_window_incidents(database, p
     assert window["rate_calculation"].startswith("observed packet count divided")
 
     alerts = detector.history(limit=10, source_type="PCAP_REPLAY", capture_id=result["capture_id"])
-    assert len(alerts) == 4
-    for alert in alerts:
-        assert alert["detection_category"] == "SYN_FLOOD_INDICATOR"
-        assert alert["capture_id"] == result["capture_id"]
-        assert len(alert["flow_ids"]) == 100
-        assert len(alert["directional_flow_references"]) == 100
-        assert all(reference["packet_count"] == 1 for reference in alert["directional_flow_references"])
-        assert alert["contributing_packet_count"] == 100
-        assert alert["evidence"]["confidence_interpretation"].endswith("not a calibrated probability.")
+    assert len(alerts) == 1
+    alert = alerts[0]
+    assert alert["detection_category"] == "SYN_FLOOD_INDICATOR"
+    assert alert["capture_id"] == result["capture_id"]
+    assert len(alert["flow_ids"]) == 100
+    assert len(alert["directional_flow_references"]) == 100
+    assert all(reference["packet_count"] == 1 for reference in alert["directional_flow_references"])
+    assert alert["contributing_packet_count"] == 100
+    assert alert["observation_windows_seconds"] == [1, 5, 10, 60]
+    assert set(alert["evidence"]["window_observations"]) == {"1", "5", "10", "60"}
+    assert alert["evidence"]["confidence_interpretation"].endswith("not a calibrated probability.")
 
 
 def test_legacy_heuristic_score_explanation_matches_formula():

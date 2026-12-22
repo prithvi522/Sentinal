@@ -10,9 +10,15 @@ from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_user, require_role
 from app.db.session import get_db
+from app.models.botnet_detection import BotnetDetectionConfig
+from app.models.ddos_detection import DdosDetectionConfig
+from app.models.dns_detection import DnsDetectionConfig
+from app.models.encrypted_traffic import EncryptedTrafficConfig
+from app.models.exfiltration_detection import ExfiltrationDetectionConfig
 from app.models.incident_management import IncidentCorrelationRun, ManagedIncident
 from app.models.one_way_safety import SafetyVerificationRun
 from app.models.performance_evaluation import PerformanceBenchmarkConfiguration, PerformanceBenchmarkRun
+from app.models.recon_detection import ReconDetectionConfig
 from app.models.traffic_capture import LiveCaptureInterfaceApproval, LiveCaptureSession, TrafficCapture
 from app.models.user import User
 from app.services.unidirectional.engine import SCENARIOS, traffic_engine
@@ -72,6 +78,25 @@ def _live_session_payload(session: LiveCaptureSession, include_features: bool = 
     if include_features:
         payload["feature_records"] = feature_records
     return payload
+
+
+def _detection_configuration_metadata(db: Session, model) -> dict:
+    """Read persisted version and UTC update time without initializing configuration."""
+    try:
+        row = db.get(model, 1)
+    except Exception:
+        db.rollback()
+        return {"configuration_version": None, "configuration_updated_at": None}
+    if row is None:
+        return {"configuration_version": None, "configuration_updated_at": None}
+    updated_at = row.updated_at
+    if updated_at is None:
+        updated_at_iso = None
+    elif updated_at.tzinfo is None:
+        updated_at_iso = updated_at.isoformat() + "Z"
+    else:
+        updated_at_iso = updated_at.isoformat()
+    return {"configuration_version": row.version, "configuration_updated_at": updated_at_iso}
 
 
 class DemoRequest(BaseModel):
@@ -384,6 +409,8 @@ def _live_detector_component(
         "name": name, "state": state, "configuration_status": config_state,
         "configuration_saved": configuration_saved,
         "configuration_valid": configuration_valid,
+        "configuration_version": status.get("configuration_version"),
+        "configuration_updated_at": status.get("configuration_updated_at"),
         "enabled": enabled if configuration_valid else None,
         "enabled_detectors": enabled_detectors if configuration_valid else [],
         "required_dependencies": dependencies,
@@ -485,8 +512,20 @@ def live_operations_status(
         ("feature_8", "Feature 8 · Exfiltration", exfiltration_detection_engine.status()),
         ("feature_9", "Feature 9 · AI/ML", hybrid_ai_ml_engine.status()),
     )
+    detector_configuration_models = {
+        "feature_3": DdosDetectionConfig,
+        "feature_4": ReconDetectionConfig,
+        "feature_5": BotnetDetectionConfig,
+        "feature_6": DnsDetectionConfig,
+        "feature_7": EncryptedTrafficConfig,
+        "feature_8": ExfiltrationDetectionConfig,
+    }
     for key, name, service_status in detector_services:
         if key in {"feature_3", "feature_4", "feature_5", "feature_6", "feature_7", "feature_8"}:
+            service_status = {
+                **service_status,
+                **_detection_configuration_metadata(db, detector_configuration_models[key]),
+            }
             components[key] = _live_detector_component(
                 key, name, service_status, capture.get("capture_session_id"),
                 capture_active=capture_active, capture_prerequisites=capture_prerequisites,
@@ -848,7 +887,7 @@ async def analyze_pcap(
         "reconnaissance": metrics.get("reconnaissance", {}),
         "capture_timestamp_span_seconds": metrics.get("capture_timestamp_span_seconds"),
         "processing_packets_per_second": metrics.get("packets_per_second"),
-        "alert_count_semantics": "Aggregated Feature 3 incident alerts; one alert per destination/category/window/source provenance incident.",
+        "alert_count_semantics": "Aggregated Feature 3 incident alerts; destination/category scope combines overlapping windows within the same source provenance incident.",
         "metadata_only": True,
         "alerts": ddos_detection_engine.history(limit=100, source_type="PCAP_REPLAY", capture_id=result.get("replay_id")),
     }

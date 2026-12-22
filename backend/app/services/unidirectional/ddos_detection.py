@@ -993,7 +993,10 @@ class DdosDetectionEngine:
         severity: str, feature_record: dict[str, Any] | None,
     ) -> dict[str, Any]:
         timestamp = observation.timestamp_iso
-        aggregate_material = f"{state.source_type}|{state.capture_id or ''}|{category}|{destination_ip}|{window_seconds}|{timestamp}"
+        aggregate_material = (
+            f"{state.source_type}|{state.source_run_id}|{state.capture_id or ''}|"
+            f"{category}|{destination_ip}|{affected_ip}|{window_seconds}"
+        )
         aggregate_id = f"aggregate-{hashlib.sha256(aggregate_material.encode()).hexdigest()[:24]}"
         feature_ids = [observation.feature_id] if observation.feature_id else []
         evidence = {
@@ -1024,6 +1027,35 @@ class DdosDetectionEngine:
             "feature_schema_version": feature_record.get("feature_schema_version") if feature_record else None,
             "confidence_interpretation": "Normalized rule evidence strength; not a calibrated probability.",
             "unidirectional_limitation": "No missing SYN-ACK or completed-handshake inference is used.",
+            "window_observations": {
+                str(window_seconds): {
+                    "observation_window_seconds": window_seconds,
+                    "first_observation": snapshot.get("window_start"),
+                    "last_observation": snapshot.get("window_end"),
+                    "packet_count": snapshot.get("packet_count"),
+                    "observed_span_seconds": snapshot.get("observed_span_seconds"),
+                    "timestamp_source": snapshot.get("timestamp_source"),
+                    "rate_calculation": snapshot.get("rate_calculation"),
+                    "supporting_features": [{"detector": category, "features": {
+                        "packet_rate": snapshot.get("packets_per_second"),
+                        "byte_rate": snapshot.get("bytes_per_second"),
+                        "syn_packet_count": snapshot.get("syn_packet_count"),
+                        "syn_only_packet_count": snapshot.get("syn_only_packet_count"),
+                        "udp_packet_count": snapshot.get("udp_packet_count"),
+                        "unique_source_ip_count": snapshot.get("unique_source_ip_count"),
+                        "source_ip_entropy_bits": snapshot.get("source_ip_entropy_bits"),
+                        "source_ip_distribution": snapshot.get("source_ip_distribution"),
+                        "top_source_contribution": snapshot.get("top_source_contribution"),
+                        "unique_flow_count": snapshot.get("unique_flow_count"),
+                        "destination_packet_share": snapshot.get("destination_packet_share"),
+                        "tcp_flag_distribution": snapshot.get("tcp_flag_distribution"),
+                    }}],
+                    "items": list(evidence_items),
+                    "feature_references": list(dict.fromkeys(snapshot.get("feature_references", feature_ids))),
+                    "flow_ids": list(dict.fromkeys(snapshot.get("flow_ids", [observation.flow_id]))),
+                    "flow_references": list(snapshot.get("flow_references", [])),
+                },
+            },
         }
         confidence = self._normalized_confidence(snapshot, evidence_items)
         source_type = state.source_type
@@ -1070,10 +1102,15 @@ class DdosDetectionEngine:
             "label": "SENTINELAI DETECTION",
             "direction": "INBOUND" if category != "UDP_REFLECTION_AMPLIFICATION_INDICATOR" else "OUTBOUND",
             "observation_window_seconds": window_seconds,
+            "observation_windows_seconds": [window_seconds],
             "source_run_id": state.source_run_id,
+            "aggregate_flow_ids": [aggregate_id],
             "flow_ids": list(dict.fromkeys(snapshot.get("flow_ids", [observation.flow_id]))),
             "directional_flow_references": snapshot.get("flow_references", []),
             "contributing_packet_count": snapshot.get("packet_count", 1),
+            "contributing_packet_count_semantics": (
+                "Maximum measured packet count in a retained observation window; overlapping windows are not summed."
+            ),
             "evidence": evidence,
             "supporting_features": evidence["supporting_features"],
             "explanation": self._explanation(category, source_type, snapshot),
@@ -1092,7 +1129,6 @@ class DdosDetectionEngine:
         base = [
             alert["source_type"], alert.get("source_run_id"), alert.get("capture_id"),
             alert["detection_category"], alert.get("detection_target_ip") or alert["destination_ip"],
-            alert.get("observation_window_seconds"),
         ]
         if scope == "source_destination_category":
             base.append(alert["source_ip"])
@@ -1108,24 +1144,57 @@ class DdosDetectionEngine:
             *existing.get("evidence", {}).get("feature_references", []),
             *update.get("evidence", {}).get("feature_references", []),
         ]))
-        existing["last_observation"] = update.get("last_observation")
+        aggregate_flow_ids = list(dict.fromkeys([
+            *existing.get("aggregate_flow_ids", [existing.get("aggregate_flow_id")]),
+            *update.get("aggregate_flow_ids", [update.get("aggregate_flow_id")]),
+        ]))
+        windows = sorted((
+            set(existing.get("observation_windows_seconds", [existing.get("observation_window_seconds")]))
+            | set(update.get("observation_windows_seconds", [update.get("observation_window_seconds")]))
+        ) - {None})
+        first_observations = [item for item in (existing.get("first_observation"), update.get("first_observation")) if item]
+        last_observations = [item for item in (existing.get("last_observation"), update.get("last_observation")) if item]
+        existing["first_observation"] = min(first_observations, key=lambda item: (_epoch(item) or (float("inf"), ""))[0]) if first_observations else None
+        existing["last_observation"] = max(last_observations, key=lambda item: (_epoch(item) or (float("-inf"), ""))[0]) if last_observations else None
         existing["severity"] = update["severity"]
         existing["confidence"] = existing["confidence_score"] = update["confidence_score"]
         existing["risk_score"] = update["risk_score"]
         existing["affected_source_count"] = update.get("affected_source_count")
-        existing["contributing_packet_count"] = int(existing.get("contributing_packet_count", 0)) + 1
+        # Configured windows overlap in time. Keep the largest actual window count
+        # observed rather than summing overlapping packet sets or counting alerts.
+        existing["contributing_packet_count"] = max(
+            int(existing.get("contributing_packet_count", 0)),
+            int(update.get("contributing_packet_count", 0)),
+        )
+        existing["contributing_packet_count_semantics"] = update.get(
+            "contributing_packet_count_semantics",
+            "Maximum measured packet count in a retained observation window; overlapping windows are not summed.",
+        )
         existing["flow_ids"] = flow_ids
+        existing["aggregate_flow_ids"] = aggregate_flow_ids
+        existing["observation_windows_seconds"] = windows
         existing["directional_flow_references"] = list(references.values())
         existing_evidence = existing.setdefault("evidence", {})
         update_evidence = update.get("evidence", {})
-        existing_evidence["items"] = update_evidence.get("items", existing_evidence.get("items", []))
-        existing_evidence["supporting_features"] = update_evidence.get(
-            "supporting_features", existing_evidence.get("supporting_features", []),
-        )
+        window_observations = dict(existing_evidence.get("window_observations", {}))
+        window_observations.update(update_evidence.get("window_observations", {}))
+        existing_evidence["window_observations"] = window_observations
+        evidence_items = []
+        supporting_features = []
+        for window_observation in window_observations.values():
+            for item in window_observation.get("items", []):
+                if item not in evidence_items:
+                    evidence_items.append(item)
+            for item in window_observation.get("supporting_features", []):
+                if item not in supporting_features:
+                    supporting_features.append(item)
+        existing_evidence["items"] = evidence_items
+        existing_evidence["supporting_features"] = supporting_features
         existing_evidence["feature_references"] = feature_references
         existing_evidence["flow_ids"] = flow_ids
         existing_evidence["contributing_flows"] = existing["directional_flow_references"]
         existing["supporting_features"] = existing_evidence["supporting_features"]
+        existing["observation_window_seconds"] = existing.get("observation_window_seconds") or update.get("observation_window_seconds")
         existing["_incident_update"] = True
         return existing
 
@@ -1134,7 +1203,7 @@ class DdosDetectionEngine:
     ) -> dict[str, Any]:
         key = self._dedupe_key(alert, configuration.deduplication_scope)
         previous = self._active_incidents.get(key)
-        merge_interval = max(configuration.alert_cooldown_seconds, alert["observation_window_seconds"])
+        merge_interval = max(configuration.alert_cooldown_seconds, max(configuration.observation_windows_seconds))
         if previous is not None and 0 <= timestamp - previous["last_timestamp"] <= merge_interval:
             previous["last_timestamp"] = timestamp
             incident = self._merge_incident(previous["alert"], alert)
