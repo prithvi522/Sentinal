@@ -100,10 +100,12 @@ def performance_status(db: Session = Depends(get_db), user: User = Depends(reade
             "live_capture": {"status": live.get("status"), "available_for_sampling": live.get("status") in {"WAITING_FOR_TRAFFIC", "RECEIVING", "LIVE", "DEGRADED"},
                              "capture_session_id": live.get("capture_session_id")},
             "synthetic_fixture": "ISOLATED_FEATURE2_EXTRACTOR_ONLY",
+            "synthetic_benchmark": "BOUNDED_REPRODUCIBLE_ISOLATED_FEATURE2_WORKLOAD",
             "isolated_test": "TESTS_ONLY_NOT_A_PRODUCTION_BENCHMARK_SOURCE",
         },
         "capabilities": {"metadata_scan": metadata_storage_exists,
                           "feature2_extraction": True,
+                          "synthetic_benchmark": True,
                           "live_capture_snapshot": live.get("status") in {"WAITING_FOR_TRAFFIC", "RECEIVING", "LIVE", "DEGRADED"},
                           "pdf_export": importlib.util.find_spec("reportlab") is not None},
         "measurement_policy": "Missing counters and timings remain UNAVAILABLE; no detection engine is executed by this module.",
@@ -182,7 +184,7 @@ def benchmark_history(
     start: datetime | None = None, end: datetime | None = None,
     db: Session = Depends(get_db), _: User = Depends(reader),
 ):
-    if source and source not in {"REAL_PCAP", "REAL_PCAPNG", "LIVE_CAPTURE", "SYNTHETIC_FIXTURE", "ISOLATED_TEST", "SOURCE_UNVERIFIED"}:
+    if source and source not in {"REAL_PCAP", "REAL_PCAPNG", "LIVE_CAPTURE", "SYNTHETIC_BENCHMARK", "SYNTHETIC_FIXTURE", "ISOLATED_TEST", "SOURCE_UNVERIFIED"}:
         raise HTTPException(status_code=422, detail="Unknown source classification")
     if feature and feature not in {f"FEATURE{number}" for number in range(1, 12)}:
         raise HTTPException(status_code=422, detail="Unknown feature code")

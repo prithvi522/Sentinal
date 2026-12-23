@@ -19,9 +19,10 @@ from app.models.performance_evaluation import PerformanceBenchmarkRun
 from app.models.traffic_capture import TrafficCapture
 from app.models.user import User
 from app.models.user import User
-from app.schemas.performance_evaluation import BenchmarkConfigurationPayload, BenchmarkStartRequest
+from app.schemas.performance_evaluation import BenchmarkConfigurationPayload, BenchmarkStartRequest, SyntheticWorkloadPayload
 from app.services import performance_evaluation as performance_service
-from app.services.performance_evaluation import _measure, _unavailable, capture_rate_metrics, latency_summary, throughput_metrics
+from app.services.performance_evaluation import _measure, _unavailable, capture_rate_metrics, flow_throughput_metrics, latency_summary, throughput_metrics
+from app.services.performance_workload import build_synthetic_workload
 from app.services.unidirectional import ingestion
 
 
@@ -121,6 +122,7 @@ def test_throughput_capture_rate_and_latency_statistics_are_actual_and_distinct(
     assert summary["sample_count"] == 20
     assert summary["mean"]["value"] == 9.5
     assert summary["median"]["value"] == 9.5
+    assert summary["p50"]["value"] == 9.5
     assert summary["p95"]["value"] == pytest.approx(18.05)
     assert summary["p99"]["value"] == pytest.approx(18.81)
     assert latency_summary([1, 2])["p95"]["availability"] == "INSUFFICIENT_SAMPLES"
@@ -137,6 +139,35 @@ def test_unavailable_measurement_is_distinct_from_a_measured_zero():
     assert measured_zero["value"] == 0
     assert measured_zero["availability"] == "AVAILABLE"
     assert measured_zero["reason"] is None
+
+
+def test_synthetic_workload_is_reproducible_bounded_and_never_transmitted():
+    profile = SyntheticWorkloadPayload.model_validate({
+        "workload_id": "repeatable-test", "random_seed": 9182,
+        "flow_count": 24, "packets_per_flow": 2,
+        "protocol_weights": {"TCP": 3, "UDP": 1},
+        "packet_size_min_bytes": 64, "packet_size_max_bytes": 1400,
+        "warmup_records": 4,
+    })
+    first, first_metadata = build_synthetic_workload(profile)
+    second, second_metadata = build_synthetic_workload(profile)
+    assert first == second
+    assert first_metadata["input_sha256"] == second_metadata["input_sha256"]
+    assert first_metadata["workload_source"] == "SYNTHETIC_BENCHMARK"
+    assert first_metadata["flow_count_requested"] == 24
+    assert first_metadata["packet_count_requested"] == 48
+    assert first_metadata["network_access"] == "none"
+    assert first_metadata["packet_transmission"] == "none"
+    assert first_metadata["concurrency"] == 1
+    assert {packet["protocol"] for packet in first}.issubset({"TCP", "UDP"})
+    assert all(packet["source_ip"].startswith("192.0.2.") for packet in first)
+    assert all(packet["destination_ip"].startswith("198.51.100.") for packet in first)
+    assert flow_throughput_metrics(24, 2.0)["processing_flows_per_second"]["value"] == 12
+    with pytest.raises(Exception):
+        SyntheticWorkloadPayload.model_validate({
+            "workload_id": "too-large", "random_seed": 1, "flow_count": 20001, "packets_per_flow": 1,
+            "protocol_weights": {"TCP": 1}, "packet_size_min_bytes": 64, "packet_size_max_bytes": 64,
+        })
 
 
 def test_configuration_permissions_additive_schema_and_deterministic_synthetic_benchmark(performance_client):
@@ -211,6 +242,116 @@ def test_configuration_permissions_additive_schema_and_deterministic_synthetic_b
         exported = client.get(f"{PREFIX}/benchmarks/{run['run_id']}/export/{fmt}")
         assert exported.status_code == 200, exported.text[:500]
         assert len(exported.content) > 0
+
+
+def test_synthetic_benchmark_persists_hash_flow_rate_and_unavailable_pipeline_stages(performance_client):
+    client, _, _, _, _ = performance_client
+    _configure(client)
+    profile = {
+        "workload_id": "feature12-repro", "random_seed": 2718,
+        "flow_count": 40, "packets_per_flow": 2,
+        "protocol_weights": {"TCP": 80, "UDP": 20},
+        "packet_size_min_bytes": 96, "packet_size_max_bytes": 1200,
+        "warmup_records": 4,
+    }
+    response = client.post(f"{PREFIX}/benchmarks", json={
+        "source_classification": "SYNTHETIC_BENCHMARK", "feature_code": "FEATURE2",
+        "stages": ["FEATURE2_EXTRACTION"], "record_limit": 80, "duration_seconds": 2,
+        "synthetic_workload": profile,
+    })
+    assert response.status_code == 202, response.text
+    run = _wait_for_run(client, response.json()["run_id"])
+    assert run["state"] == "COMPLETED", run["errors"]
+    assert run["source_classification"] == "SYNTHETIC_BENCHMARK"
+    assert run["provenance"]["workload_id"] == "feature12-repro"
+    assert run["provenance"]["network_access"] == "none"
+    assert run["provenance"]["input_record_sha256"] == run["results"]["input_record_sha256"]
+    assert run["results"]["source_measurement"]["records_processed"] == 80
+    assert run["results"]["flow_processing"]["flows_processed"]["value"] == 40
+    assert run["results"]["flow_processing"]["processing_flows_per_second"]["value"] > 0
+    assert run["results"]["flow_drops"]["value"] == 0
+    assert run["results"]["resources"]["process_memory_average_sampled"]["availability"] in {"AVAILABLE", "UNAVAILABLE"}
+    assert run["results"]["synthetic_workload"]["warmup_records"] == 4
+    assert run["results"]["input_record_sha256"] == run["results"]["synthetic_workload"]["input_sha256"]
+    assert run["results"]["capture_time_rate"]["packets_per_second"]["availability"] == "UNAVAILABLE"
+    assert run["results"]["feature_wise"]["FEATURE3"]["state"] == "UNAVAILABLE"
+    assert run["results"]["stage_coverage"]["not_measured"]["FEATURE9_INFERENCE"].startswith("MODEL_NOT_READY")
+    assert run["results"]["proposal_targets"]["flows_per_second_15000"]["measured"] > 0
+    assert run["results"]["proposal_targets"]["live_nic_line_rate"]["status"] == "NOT_MEASURED"
+
+
+def test_interrupted_queued_and_running_benchmarks_recover_as_failed_without_resume(performance_client):
+    _, factory, _, _, _ = performance_client
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    db = factory()
+    try:
+        for run_id, state in (("recover-queued", "QUEUED"), ("recover-running", "RUNNING"), ("keep-completed", "COMPLETED")):
+            db.add(PerformanceBenchmarkRun(
+                run_id=run_id, source_classification="SYNTHETIC_BENCHMARK", capture_id=None,
+                feature_code="FEATURE2", stages=["FEATURE2_EXTRACTION"], state=state,
+                requested_by="admin@example.test", request_json={}, provenance={}, environment={},
+                progress={"phase": state, "records_processed": 2}, results=None,
+                errors=[], warnings=[], cancelled=False, started_at=now if state == "RUNNING" else None,
+                completed_at=now if state == "COMPLETED" else None,
+            ))
+        db.commit()
+        assert performance_service.PerformanceCoordinator.recover_interrupted_runs(db) == 2
+        assert db.get(PerformanceBenchmarkRun, "recover-queued").state == "FAILED"
+        assert db.get(PerformanceBenchmarkRun, "recover-running").state == "FAILED"
+        assert "not resumed" in db.get(PerformanceBenchmarkRun, "recover-running").errors[-1]
+        assert db.get(PerformanceBenchmarkRun, "keep-completed").state == "COMPLETED"
+        assert performance_service.PerformanceCoordinator.recover_interrupted_runs(db) == 0
+    finally:
+        db.close()
+
+
+def test_live_counter_benchmark_uses_only_mocked_existing_sensor_deltas(performance_client, monkeypatch):
+    client, _, _, _, _ = performance_client
+    _configure(client)
+    snapshots = iter([
+        {"status": "RECEIVING", "capture_session_id": "sensor-test-run", "captured": 100, "processed": 90,
+         "validated": 90, "bytes_captured": 10_000, "dropped": 2, "queue_depth": 1, "queue_capacity": 100},
+        {"status": "RECEIVING", "capture_session_id": "sensor-test-run", "captured": 100, "processed": 90,
+         "validated": 90, "bytes_captured": 10_000, "dropped": 2, "queue_depth": 1, "queue_capacity": 100},
+        {"status": "RECEIVING", "capture_session_id": "sensor-test-run", "captured": 100, "processed": 90,
+         "validated": 90, "bytes_captured": 10_000, "dropped": 2, "queue_depth": 1, "queue_capacity": 100},
+        {"status": "RECEIVING", "capture_session_id": "sensor-test-run", "captured": 101, "processed": 91,
+         "validated": 91, "bytes_captured": 10_100, "dropped": 3, "queue_depth": 4, "queue_capacity": 100},
+        {"status": "RECEIVING", "capture_session_id": "sensor-test-run", "captured": 101, "processed": 91,
+         "validated": 91, "bytes_captured": 10_100, "dropped": 3, "queue_depth": 2, "queue_capacity": 100},
+    ])
+    monkeypatch.setattr(performance_service.live_capture, "performance_snapshot", lambda: next(snapshots))
+    started = client.post(f"{PREFIX}/benchmarks", json={
+        "source_classification": "LIVE_CAPTURE", "feature_code": "FEATURE1",
+        "stages": ["LIVE_CAPTURE_SNAPSHOT"], "record_limit": 1, "duration_seconds": 2,
+    })
+    assert started.status_code == 202, started.text
+    run = _wait_for_run(client, started.json()["run_id"])
+    assert run["state"] == "COMPLETED", run["errors"]
+    assert run["results"]["live_capture"]["capture"]["packets_received"] == 1
+    assert run["results"]["live_capture"]["capture"]["bytes_received"] == 100
+    assert run["results"]["dropped_packets"]["value"] == 1
+    assert run["results"]["queue"]["maximum_observed_depth"]["value"] == 4
+    assert run["results"]["packet_processing"]["processing_megabits_per_second"]["availability"] == "UNAVAILABLE"
+
+
+def test_processing_exception_persists_failed_run_without_partial_success_claim(performance_client, monkeypatch):
+    client, _, _, _, _ = performance_client
+    _configure(client)
+
+    def fail_consume(_extractor, _packet):
+        raise ValueError("controlled extractor failure")
+
+    monkeypatch.setattr(performance_service.StreamingFeatureExtractor, "consume", fail_consume)
+    started = client.post(f"{PREFIX}/benchmarks", json={
+        "source_classification": "SYNTHETIC_FIXTURE", "feature_code": "FEATURE2",
+        "stages": ["FEATURE2_EXTRACTION"], "record_limit": 8, "duration_seconds": 2,
+    })
+    assert started.status_code == 202, started.text
+    failed = _wait_for_run(client, started.json()["run_id"])
+    assert failed["state"] == "FAILED"
+    assert failed["results"] is None
+    assert any("controlled extractor failure" in item for item in failed["errors"])
 
 
 def test_real_pcap_provenance_uses_completed_upload_metadata(performance_client):

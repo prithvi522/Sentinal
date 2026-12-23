@@ -1,6 +1,8 @@
 """Bounded, explicit Feature 12 measurements; never starts a detection pipeline."""
 from __future__ import annotations
 
+import hashlib
+import json
 import platform
 import os
 import statistics
@@ -35,6 +37,7 @@ from app.services.unidirectional.replay import pcap_replay
 from app.services.unidirectional import ingestion
 from app.services.unidirectional.features import StreamingFeatureExtractor
 from app.services.unidirectional.protected_networks import classify_packet_direction, get_protected_network_configuration
+from app.services.performance_workload import build_synthetic_workload
 
 
 _MAX_PROGRESS_WRITES_PER_RUN = 100
@@ -77,6 +80,7 @@ def latency_summary(values: Iterable[float], minimum_percentile_samples: int = 2
         "minimum": _measure(min(samples), "ms"),
         "mean": _measure(statistics.fmean(samples), "ms"),
         "median": _measure(statistics.median(samples), "ms"),
+        "p50": _measure(statistics.median(samples), "ms"),
         "maximum": _measure(max(samples), "ms"),
     }
     if len(samples) < minimum_percentile_samples:
@@ -108,6 +112,28 @@ def throughput_metrics(packet_count: int, byte_count: int | None, elapsed_second
         "processing_bytes_per_second": _measure(byte_count / duration, "bytes/s") if byte_count is not None else _unavailable("bytes/s", "No processed-byte counter is exposed for this source."),
         "processing_megabits_per_second": _measure(byte_count * 8 / duration / 1_000_000, "Mbps") if byte_count is not None else _unavailable("Mbps", "No processed-byte counter is exposed for this source."),
     }
+
+
+def flow_throughput_metrics(flow_count: int | None, elapsed_seconds: float) -> dict[str, Any]:
+    if flow_count is None:
+        return {"flows_processed": _unavailable("flows", "Feature 2 flow output was not selected or exposed."),
+                "processing_flows_per_second": _unavailable("flows/s", "Feature 2 flow output was not selected or exposed.")}
+    if elapsed_seconds <= 0:
+        reason = "Monotonic processing duration was zero or unavailable."
+        return {"flows_processed": _measure(flow_count, "flows"),
+                "processing_flows_per_second": _unavailable("flows/s", reason)}
+    return {"flows_processed": _measure(flow_count, "flows"),
+            "processing_flows_per_second": _measure(flow_count / elapsed_seconds, "flows/s")}
+
+
+def _proposal_target(measurement: dict[str, Any], target: float, unit: str) -> dict[str, Any]:
+    value = measurement.get("value") if isinstance(measurement, dict) else None
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return {"target": target, "unit": unit, "status": "NOT_MEASURED", "measured": None,
+                "reason": measurement.get("reason") if isinstance(measurement, dict) else "Measurement unavailable."}
+    return {"target": target, "unit": unit,
+            "status": "MEETS_OR_EXCEEDS" if value >= target else "BELOW_TARGET", "measured": value,
+            "reason": "Processing measurement; not physical NIC line-rate or live-sensor evidence." if unit == "Mbps" else None}
 
 
 def capture_rate_metrics(packet_count: int, byte_count: int, timestamps: list[float], source: str) -> dict[str, Any]:
@@ -153,8 +179,12 @@ def _environment() -> dict[str, Any]:
         ).stdout.strip() or None
     except (OSError, subprocess.SubprocessError):
         revision = None
+    available_ram, ram_source = _system_memory_available()
     return {"platform": platform.platform(), "system": platform.system(), "machine": platform.machine(),
             "python": platform.python_version(), "logical_cpu_count": os.cpu_count(),
+            "cpu_model": platform.processor() or None,
+            "system_available_ram_bytes": available_ram,
+            "system_available_ram_unavailable_reason": ram_source if available_ram is None else None,
             "application_revision": revision, "cpu_measurement_scope": "benchmark worker thread, normalized to one logical CPU"}
 
 
@@ -217,6 +247,20 @@ def _system_memory_available() -> tuple[int | None, str]:
 
 def _latency_payload(samples: dict[str, list[float]]) -> dict[str, Any]:
     return {stage: latency_summary(values) for stage, values in samples.items()}
+
+
+def _stage_throughput(sample_count: int, stage_duration_ms: float, byte_count: int | None = None) -> dict[str, Any]:
+    if stage_duration_ms <= 0:
+        reason = "No positive monotonic stage duration was recorded."
+        return {"records_processed": _measure(sample_count, "records"),
+                "duration": _unavailable("ms", reason),
+                "records_per_second": _unavailable("records/s", reason),
+                "megabits_per_second": _unavailable("Mbps", reason)}
+    seconds = stage_duration_ms / 1000
+    return {"records_processed": _measure(sample_count, "records"),
+            "duration": _measure(stage_duration_ms, "ms"),
+            "records_per_second": _measure(sample_count / seconds, "records/s"),
+            "megabits_per_second": _measure(byte_count * 8 / seconds / 1_000_000, "Mbps") if byte_count is not None else _unavailable("Mbps", "Processed stage bytes were not separately counted.")}
 
 
 def _db_duration_metric(value: float | None, reason: str) -> dict[str, Any]:
@@ -373,6 +417,25 @@ class PerformanceCoordinator:
         self._executor.shutdown(wait=True, cancel_futures=False)
 
     @staticmethod
+    def recover_interrupted_runs(db: Session) -> int:
+        """Fail closed on persisted work left queued/running by a prior process."""
+        rows = db.query(PerformanceBenchmarkRun).filter(
+            PerformanceBenchmarkRun.state.in_(("QUEUED", "RUNNING")),
+        ).all()
+        if not rows:
+            return 0
+        now = _utcnow()
+        for row in rows:
+            row.state = "FAILED"
+            row.errors = [*(row.errors or []), "Benchmark worker was interrupted by application shutdown or process restart; the run was not resumed."]
+            row.warnings = [*(row.warnings or []), "Partial measurements, if present, must not be treated as a completed run."]
+            row.completed_at = now
+            row.updated_at = now
+            row.progress = {**(row.progress or {}), "phase": "FAILED", "updated_at": _iso(now)}
+        db.commit()
+        return len(rows)
+
+    @staticmethod
     def _progress(db: Session, run: PerformanceBenchmarkRun, done: int, total: int, phase: str) -> None:
         run.progress = {"phase": phase, "records_processed": done, "records_total": total,
                         "percent": round(done * 100 / total, 2) if total else None, "updated_at": _iso(_utcnow())}
@@ -396,6 +459,7 @@ class PerformanceCoordinator:
             system_memory_start, system_memory_start_method = _system_memory_available()
             memory_peak = memory_start
             memory_samples = int(memory_start is not None)
+            memory_sample_total = memory_start or 0
             next_memory_sample = time.perf_counter() + config.resource_sample_interval_ms / 1000
             max_duration_ns = int(run.request_json["duration_seconds"] * 1_000_000_000)
             deadline_ns = wall_start_ns + max_duration_ns
@@ -408,6 +472,11 @@ class PerformanceCoordinator:
             warnings = list(run.warnings or [])
             query_ms = run.provenance.get("capture_lookup_ms")
             feature_outputs: dict[str, Any] = {}
+            synthetic_workload: dict[str, Any] | None = None
+            synthetic_packets: list[dict[str, Any]] | None = None
+            processed_flow_count: int | None = None
+            feature2_flow_drops: dict[str, Any] = _unavailable("flows", "Feature 2 flow-state drops were not measured.")
+            input_digest = hashlib.sha256()
             progress_persistence_count = 0
             capture_ref = run.capture_id
             extractor = None
@@ -449,25 +518,67 @@ class PerformanceCoordinator:
                 memory_peak = result["process_memory_peak"]
                 memory_end = result["process_memory_end"]
                 memory_samples = result["memory_sample_count"]
+                memory_sample_total = result["process_memory_sample_total_bytes"]
                 memory_method = result["memory_method"]
                 memory_end_method = result["memory_method"]
-            elif run.source_classification == "SYNTHETIC_FIXTURE":
+            elif run.source_classification in {"SYNTHETIC_FIXTURE", "SYNTHETIC_BENCHMARK"}:
+                if run.source_classification == "SYNTHETIC_BENCHMARK":
+                    from app.schemas.performance_evaluation import SyntheticWorkloadPayload
+
+                    profile = SyntheticWorkloadPayload.model_validate(run.request_json["synthetic_workload"])
+                    synthetic_packets, synthetic_workload = build_synthetic_workload(profile)
+                    if len(synthetic_packets) != record_limit:
+                        raise RuntimeError("Generated workload count does not match the validated request record_limit.")
+                    input_digest.update(synthetic_workload["input_sha256"].encode("ascii"))
+                    if profile.warmup_records:
+                        warmup_extractor = StreamingFeatureExtractor(
+                            f"{run_id}-warmup", max_flows=min(profile.flow_count, settings.pcap_feature_flow_state_limit),
+                            max_window_packets=max(1, min(profile.warmup_records, settings.pcap_feature_window_packet_limit)),
+                            direction_classification_status="NOT_CONFIGURED",
+                        )
+                        warmup_start_ns = time.perf_counter_ns()
+                        for packet in synthetic_packets[:profile.warmup_records]:
+                            warmup_extractor.consume(packet)
+                        synthetic_workload["warmup_duration_seconds"] = (time.perf_counter_ns() - warmup_start_ns) / 1_000_000_000
+                    else:
+                        synthetic_workload["warmup_duration_seconds"] = 0.0
+                    synthetic_workload["warmup_records"] = profile.warmup_records
+                    extractor = StreamingFeatureExtractor(
+                        f"{run_id}-measurement", max_flows=min(profile.flow_count, settings.pcap_feature_flow_state_limit),
+                        max_window_packets=max(1, min(record_limit, settings.pcap_feature_window_packet_limit)),
+                        direction_classification_status="NOT_CONFIGURED",
+                    )
+                    total_records = record_limit
+                    # Input generation and warm-up are recorded separately from timed extraction.
+                    wall_start_ns = time.perf_counter_ns()
+                    thread_cpu_start = time.thread_time()
+                    deadline_ns = wall_start_ns + max_duration_ns
+                    memory_start, memory_method = _memory_snapshot()
+                    system_memory_start, system_memory_start_method = _system_memory_available()
+                    memory_peak = memory_start
+                    memory_samples = int(memory_start is not None)
+                    memory_sample_total = memory_start or 0
+                    next_memory_sample = time.perf_counter() + config.resource_sample_interval_ms / 1000
                 timestamp_base = 1_700_000_000.0
-                for index in range(record_limit):
+                if synthetic_packets is None:
+                    synthetic_packets = []
+                    for index in range(record_limit):
+                        synthetic_packets.append({
+                            "flow_id": f"fixture-flow-{index % min(record_limit, 257)}",
+                            "timestamp": timestamp_base + index / 1000,
+                            "source_ip": f"192.0.2.{1 + index % 250}",
+                            "destination_ip": f"198.51.100.{1 + index % 250}",
+                            "source_port": 1024 + index % 50_000, "destination_port": 443,
+                            "protocol": "TCP", "packet_size_bytes": 64 + index % 1400,
+                            "tcp_flags": "PA", "direction": "UNKNOWN",
+                        })
+                for index, packet in enumerate(synthetic_packets):
                     if cancelled.is_set() or time.perf_counter_ns() >= deadline_ns:
                         break
-                    packet = {
-                        "flow_id": f"fixture-flow-{index % min(record_limit, 257)}",
-                        "timestamp": timestamp_base + index / 1000,
-                        "source_ip": f"192.0.2.{1 + index % 250}",
-                        "destination_ip": f"198.51.100.{1 + index % 250}",
-                        "source_port": 1024 + index % 50_000, "destination_port": 443,
-                        "protocol": "TCP", "packet_size_bytes": 64 + index % 1400,
-                        "tcp_flags": "PA", "direction": "UNKNOWN",
-                    }
                     started = time.perf_counter_ns()
-                    extractor.consume(packet)
-                    extraction_samples.append((time.perf_counter_ns() - started) / 1_000_000)
+                    if extractor is not None:
+                        extractor.consume(packet)
+                        extraction_samples.append((time.perf_counter_ns() - started) / 1_000_000)
                     packet_count += 1
                     byte_count += packet["packet_size_bytes"]
                     if (packet_count - last_progress >= config.progress_update_interval_records
@@ -480,6 +591,7 @@ class PerformanceCoordinator:
                         if memory_now is not None:
                             memory_peak = max(memory_peak or memory_now, memory_now)
                             memory_samples += 1
+                            memory_sample_total += memory_now
                         next_memory_sample = time.perf_counter() + config.resource_sample_interval_ms / 1000
                 processing_wall_seconds = max(0.0, (time.perf_counter_ns() - wall_start_ns) / 1_000_000_000)
 
@@ -500,6 +612,9 @@ class PerformanceCoordinator:
                         break
                     read_ms = (time.perf_counter_ns() - read_start) / 1_000_000
                     metadata_read_samples.append(read_ms)
+                    input_digest.update(json.dumps(packet, sort_keys=True, separators=(",", ":"),
+                                                  ensure_ascii=False, allow_nan=False, default=str).encode("utf-8"))
+                    input_digest.update(b"\n")
                     epoch = _timestamp_epoch(packet.get("timestamp"))
                     packet_size = packet.get("packet_size_bytes")
                     if not isinstance(packet_size, int) or isinstance(packet_size, bool) or packet_size < 0:
@@ -539,11 +654,28 @@ class PerformanceCoordinator:
                         if memory_now is not None:
                             memory_peak = max(memory_peak or memory_now, memory_now)
                             memory_samples += 1
+                            memory_sample_total += memory_now
                         next_memory_sample = time.perf_counter() + config.resource_sample_interval_ms / 1000
                 processing_wall_seconds = max(0.0, (time.perf_counter_ns() - wall_start_ns) / 1_000_000_000)
             else:
                 processing_wall_seconds = 0.0
 
+            extractor_snapshot = None
+            feature2_snapshot_ms = 0.0
+            if extractor is not None and feature2_enabled:
+                snapshot_started_ns = time.perf_counter_ns()
+                extractor_snapshot = extractor.snapshot(max(1, settings.pcap_feature_flow_state_limit))
+                feature2_snapshot_ms = (time.perf_counter_ns() - snapshot_started_ns) / 1_000_000
+                processing_wall_seconds += feature2_snapshot_ms / 1000
+                processed_flow_count = int(extractor_snapshot.get("tracked_flow_count", 0))
+                untracked_packets = int(extractor_snapshot.get("untracked_packet_count", 0))
+                if run.source_classification == "SYNTHETIC_BENCHMARK":
+                    requested_flows = int(synthetic_workload["flow_count_requested"]) if synthetic_workload else 0
+                    feature2_flow_drops = _measure(max(0, requested_flows - processed_flow_count), "flows")
+                elif untracked_packets == 0:
+                    feature2_flow_drops = _measure(0, "flows")
+                else:
+                    feature2_flow_drops = _unavailable("flows", "Feature 2 exposes untracked packet count but does not identify unique dropped flow IDs.")
             processing_thread_cpu_seconds = max(0.0, time.thread_time() - thread_cpu_start)
 
             if run.source_classification in {"REAL_PCAP", "REAL_PCAPNG"}:
@@ -552,11 +684,13 @@ class PerformanceCoordinator:
                 feature_db_ms = (time.perf_counter_ns() - feature_snapshot_start) / 1_000_000
             else:
                 feature_db_ms = None
-            if run.source_classification == "SYNTHETIC_FIXTURE":
+            if run.source_classification in {"SYNTHETIC_FIXTURE", "SYNTHETIC_BENCHMARK"}:
                 warnings.append("Synthetic deterministic records do not estimate production capacity or represent observed traffic.")
                 feature_outputs = {
-                    "FEATURE2": {"state": "AVAILABLE", "measurement_source": "isolated synthetic fixture",
+                    "FEATURE2": {"state": "AVAILABLE", "measurement_source": run.source_classification,
                                  "records_processed": packet_count, "bytes_processed": byte_count,
+                                 "flows_processed": processed_flow_count,
+                                 "untracked_packet_records": int(extractor_snapshot.get("untracked_packet_count", 0)) if extractor_snapshot else None,
                                  "extraction_duration": _measure(processing_wall_seconds, "s"),
                                  "extraction_latency": latency_summary(extraction_samples)},
                     **{f"FEATURE{number}": _feature_unavailable(f"FEATURE{number}", "Detection was not executed against synthetic benchmark records.")
@@ -572,6 +706,7 @@ class PerformanceCoordinator:
             if memory_end is not None:
                 memory_peak = max(memory_peak or memory_end, memory_end)
                 memory_samples += 1
+                memory_sample_total += memory_end
             cpu_percent = (processing_thread_cpu_seconds / processing_wall_seconds * 100) if processing_wall_seconds > 0 else None
             source_is_real = run.source_classification in {"REAL_PCAP", "REAL_PCAPNG"}
             system_memory_available, system_memory_reason = _system_memory_available()
@@ -584,20 +719,45 @@ class PerformanceCoordinator:
             results = {
                 "measurement_definitions": {
                     "processing_duration": "time.perf_counter_ns elapsed around benchmark work",
-                    "processing_pps": "successfully processed packet metadata records / monotonic wall duration",
-                    "processing_mbps": "successfully processed bytes * 8 / monotonic wall duration / 1,000,000",
+                    "processing_pps": "successfully processed packet metadata records / monotonic scan-and-extraction duration including Feature 2 snapshot materialization when selected",
+                    "processing_flows_per_second": "tracked Feature 2 directional flow outputs / the same monotonic scan-and-extraction duration; untracked state is reported separately",
+                    "processing_mbps": "successfully processed packet bytes * 8 / monotonic scan-and-extraction duration / 1,000,000",
                     "capture_time_rate": "processed records and bytes / min-to-max observed packet timestamps; never replay speed",
                     "latency_percentiles": "linear interpolation over recorded per-record stage samples; p95/p99 require at least 20 samples",
                 },
                 "packet_processing": _unavailable_throughput("No packet processing stage was selected for this persisted-metrics snapshot.")
                                       if snapshot_only else throughput_metrics(packet_count, byte_count, processing_wall_seconds),
+                "flow_processing": flow_throughput_metrics(processed_flow_count, processing_wall_seconds),
+                "flow_drops": feature2_flow_drops,
+                "stage_coverage": {
+                    "requested_stages": list(run.stages),
+                    "measured_stages": (["SYNTHETIC_WORKLOAD_GENERATION", "FEATURE2_EXTRACTION"]
+                                         if run.source_classification == "SYNTHETIC_BENCHMARK" else
+                                         [stage for stage in run.stages if stage in {"METADATA_SCAN", "FEATURE2_EXTRACTION", "LIVE_CAPTURE_SNAPSHOT", "EXISTING_RUNTIME_METRICS"}]),
+                    "not_measured": {
+                        "FEATURE1_INGESTION": "Original PCAP bytes are not retained by Feature 1; ingestion and raw parser throughput cannot be replayed by this benchmark service.",
+                        "FEATURE3_TO_FEATURE8_DETECTION": "Detection engines are not executed by Feature 12; only already persisted capture-correlated results can be snapshotted.",
+                        "FEATURE9_INFERENCE": "MODEL_NOT_READY; no genuinely promoted production model is available for benchmarking.",
+                        "FEATURE10_TO_FEATURE11_ALERT_AND_INCIDENT_CREATION": "Feature 12 does not create operational alerts or incidents.",
+                        "END_TO_END": "A full ingestion-to-alert stage is not measured by the currently retained input and isolated benchmark architecture.",
+                    },
+                },
+                "synthetic_workload": synthetic_workload,
+                "input_record_sha256": (synthetic_workload.get("input_sha256") if synthetic_workload else
+                                         input_digest.hexdigest() if run.source_classification in {"REAL_PCAP", "REAL_PCAPNG"}
+                                         and metadata_read_samples else None),
                 "processing_errors": _unavailable("records", "No packet processing stage was selected for this persisted-metrics snapshot.")
                                       if snapshot_only else _measure(processing_errors, "records"),
                 "dropped_packets": _measure(feature_outputs["capture"]["dropped_packets"], "packets") if run.source_classification == "LIVE_CAPTURE" else
                                    _unavailable("packets", "No packet-drop counter is exposed by offline metadata iteration or isolated feature extraction."),
                 "capture_time_rate": capture_rates,
                 "latency": {"metadata_read": latency_summary(metadata_read_samples),
-                            "feature2_extraction": latency_summary(extraction_samples)},
+                            "feature2_extraction": latency_summary(extraction_samples),
+                            "feature2_snapshot_materialization": latency_summary([feature2_snapshot_ms] if extractor_snapshot is not None else [])},
+                "stage_throughput": {
+                    "metadata_scan": _stage_throughput(len(metadata_read_samples), sum(metadata_read_samples), byte_count if metadata_read_samples else None),
+                    "feature2_extraction": _stage_throughput(len(extraction_samples), sum(extraction_samples), byte_count if extraction_samples else None),
+                },
                 "queue": ({"current_depth": feature_outputs["queue"]["current_depth"],
                            "maximum_observed_depth": feature_outputs["queue"]["maximum_sampled_depth"],
                            "capacity": feature_outputs["queue"]["capacity"], "enqueued": feature_outputs["queue"]["enqueued"],
@@ -620,6 +780,7 @@ class PerformanceCoordinator:
                     "cpu_sampling_interval": "start/end thread CPU clock for the bounded benchmark run",
                     "process_memory_start": _measure(memory_start, "bytes", reason=memory_method if memory_start is None else None),
                     "process_memory_peak_sampled": _measure(memory_peak, "bytes", reason=memory_method if memory_peak is None else None),
+                    "process_memory_average_sampled": _measure(memory_sample_total / memory_samples, "bytes") if memory_samples else _unavailable("bytes", memory_method),
                     "process_memory_end": _measure(memory_end, "bytes", reason=memory_end_method if memory_end is None else None),
                     "memory_sample_count": memory_samples,
                     "memory_sampling_interval_ms": config.resource_sample_interval_ms,
@@ -651,6 +812,19 @@ class PerformanceCoordinator:
                                        "capture_metadata_truncated": bool(capture and capture.packet_metadata_truncated)},
                 "measurement_overhead": "NOT_EVALUATED",
             }
+            results["proposal_targets"] = {
+                "flows_per_second_15000": _proposal_target(results["flow_processing"]["processing_flows_per_second"], 15_000, "flows/s"),
+                "processing_100_mbps": _proposal_target(results["packet_processing"]["processing_megabits_per_second"], 100, "Mbps"),
+                "live_nic_line_rate": {"status": "NOT_MEASURED", "reason": "Offline processing throughput and live sensor counters do not establish physical NIC line rate."},
+            }
+            if synthetic_workload:
+                run.provenance = {**run.provenance,
+                                  "workload_source": "SYNTHETIC_BENCHMARK",
+                                  "input_record_sha256": synthetic_workload.get("input_sha256"),
+                                  "workload_details": synthetic_workload}
+            elif run.source_classification in {"REAL_PCAP", "REAL_PCAPNG"} and metadata_read_samples:
+                run.provenance = {**run.provenance, "input_record_sha256": input_digest.hexdigest(),
+                                  "input_record_hash_scope": "canonical successfully iterated Feature 1 metadata records; original PCAP file hash unavailable"}
             if run.source_classification == "LIVE_CAPTURE":
                 results["live_capture"] = feature_outputs
             if cancelled.is_set():
@@ -709,11 +883,13 @@ class PerformanceCoordinator:
         memory_start, memory_method = _memory_snapshot()
         memory_peak = memory_start
         memory_samples = int(memory_start is not None)
+        memory_sample_total = memory_start or 0
         maximum_queue_depth = int(start.get("queue_depth", 0))
         progress_persistence_count = 0
         last_progress_count = 0
         while not cancelled.is_set() and time.perf_counter_ns() < deadline_ns:
             current = live_capture.performance_snapshot()
+            maximum_queue_depth = max(maximum_queue_depth, int(current.get("queue_depth", 0)))
             if current.get("capture_session_id") != expected_capture or current.get("status") not in {"WAITING_FOR_TRAFFIC", "RECEIVING", "LIVE", "DEGRADED"}:
                 break
             if int(current.get("captured", 0)) - initial_packets >= run.request_json["record_limit"]:
@@ -726,6 +902,7 @@ class PerformanceCoordinator:
             if memory_now is not None:
                 memory_peak = max(memory_peak or memory_now, memory_now)
                 memory_samples += 1
+                memory_sample_total += memory_now
             self_progress = (received_now - last_progress_count >= config.progress_update_interval_records
                              and progress_persistence_count < _MAX_PROGRESS_WRITES_PER_RUN)
             if self_progress:
@@ -753,11 +930,13 @@ class PerformanceCoordinator:
         if memory_end is not None:
             memory_peak = max(memory_peak or memory_end, memory_end)
             memory_samples += 1
+            memory_sample_total += memory_end
         return {
             "duration_seconds": duration, "packets_processed": processed, "packets_validated": validated,
             "records_expected": records_expected, "stop_reason": stop_reason, "bytes_processed": None,
             "progress_persistence_count": progress_persistence_count,
             "process_memory_start": memory_start, "process_memory_peak": memory_peak,
+            "process_memory_sample_total_bytes": memory_sample_total,
             "process_memory_end": memory_end, "memory_sample_count": memory_samples, "memory_method": memory_method,
             "live_metrics": {
                 "capture": {"packets_received": received, "packets_processed": processed,
@@ -834,6 +1013,14 @@ class PerformanceCoordinator:
             capture_id = str(snapshot["capture_session_id"])
             provenance.update({"capture_session_id": capture_id, "sensor_status": snapshot.get("status"),
                                "passive_source": True, "sensor_started_at": snapshot.get("started_at")})
+        elif source_classification == "SYNTHETIC_BENCHMARK":
+            if request.synthetic_workload is None:
+                raise ValueError("SYNTHETIC_BENCHMARK requires an explicit bounded synthetic_workload profile")
+            provenance.update({"workload_id": request.synthetic_workload.workload_id,
+                               "workload_source": "SYNTHETIC_BENCHMARK",
+                               "random_seed": request.synthetic_workload.random_seed,
+                               "network_access": "none", "packet_transmission": "none",
+                               "measurement_stages": list(request.stages)})
         else:
             capture_id = None
             provenance.update({"fixture_kind": "deterministic metadata records processed by an isolated StreamingFeatureExtractor",
@@ -931,8 +1118,8 @@ class PerformanceCoordinator:
                 left = {key: left.get(key) for key in ("record_limit", "duration_seconds", "configuration")}
                 right = {key: right.get(key) for key in ("record_limit", "duration_seconds", "configuration")}
             if field == "environment":
-                left = {key: left.get(key) for key in ("system", "machine", "python", "logical_cpu_count", "application_revision")}
-                right = {key: right.get(key) for key in ("system", "machine", "python", "logical_cpu_count", "application_revision")}
+                left = {key: left.get(key) for key in ("system", "machine", "cpu_model", "python", "logical_cpu_count", "application_revision")}
+                right = {key: right.get(key) for key in ("system", "machine", "cpu_model", "python", "logical_cpu_count", "application_revision")}
             if left != right:
                 mismatches.append(field)
         compatible = not mismatches and baseline.state == candidate.state == "COMPLETED"

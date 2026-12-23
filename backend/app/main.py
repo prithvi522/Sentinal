@@ -252,6 +252,8 @@ async def on_startup():
     # Phase 3 schema installation is a separately executed additive migration.
     # Do not migrate an operator database implicitly at application startup.
     mark_persisted_enforcement_operations_unverified(engine, SessionLocal)
+    with SessionLocal() as db:
+        performance_coordinator.recover_interrupted_runs(db)
     load_database_protected_networks()
     _refresh_live_interface_approvals()
     _recover_interrupted_live_capture_sessions()

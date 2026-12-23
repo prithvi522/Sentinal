@@ -97,9 +97,11 @@ Show only persisted operational events and provider-verified public-IP coordinat
 
 ## 11. Demonstrate Feature 12 performance
 
-Run a benchmark only in a disposable development database with an authorized PCAP or the clearly labelled synthetic benchmark workload. Save the actual configuration, hardware/software environment, duration, flow count, throughput, latency percentiles, resource use, queue depth, drops and errors returned by the benchmark. Preserve the result as generated-workload or capture-replay evidence. The SIH target of 15,000 flows/s and 100 Mbps is a target; no such result is asserted by this runbook.
+Run a benchmark only in a disposable development database with an authorized PCAP or the clearly labelled `SYNTHETIC_BENCHMARK` workload. The UI requires a workload ID, seed, flow count, packets/flow, protocol weights, packet-size range, and warm-up. The worker is sequential and capped at 20,000 generated packet records. Save the returned workload hash, stage list, hardware/software environment, duration, actual flow/packet rate, Mbps, latency percentiles, resource use, queue/drop availability and errors. No generated records enter Features 1–11 operational tables.
 
-The PCAP replay benchmark script is documented in [live traffic readiness](live-traffic-readiness.md). Do not run a benchmark against the configured operational database without separate approval.
+A bounded three-run Feature 2 measurement is recorded in [Feature 12 performance validation](SIH26145-feature12-performance-validation.md): 4,000 flows × 5 packets per run, 2,413.70 mean flows/s, 12,068.49 mean packets/s, and 70.6349 mean processing Mbps. It did not reach the proposal targets of 15,000 flows/s and 100 Mbps. It is synthetic, isolated Feature 2 processing; it does not measure live network performance, Feature 1 parsing, detector/alert execution, or the full pipeline.
+
+The CLI reproduction command is in the Feature 12 validation report. PCAP metadata benchmarks measure retained sidecar reads because Feature 1 does not retain original capture bytes. Do not run a benchmark against the configured operational database without separate approval.
 
 ## 12. Export evidence
 
