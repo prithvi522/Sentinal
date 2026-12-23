@@ -12,7 +12,7 @@ from sqlalchemy.orm import sessionmaker
 from app.api.deps import get_current_user
 from app.api.v1.endpoints import ai_ml_engine as ai_ml_api
 from app.db.session import Base, get_db
-from app.models.ai_ml import AiMlAssessment, AiMlConfiguration, AiMlModelRegistry
+from app.models.ai_ml import AiMlAssessment, AiMlConfiguration, AiMlDatasetRegistry, AiMlModelRegistry
 from app.models.traffic_capture import TrafficCapture
 from app.models.user import User
 from app.schemas.ai_ml import AiMlConfigurationPayload
@@ -22,7 +22,9 @@ from app.services.unidirectional.feature_vectors import (
 )
 from app.services.unidirectional.features import StreamingFeatureExtractor
 from app.services.unidirectional.model_inference import infer, validate_artifact
-from app.services.unidirectional.model_training import TrainingCancelled, TrainingError, train_model
+from app.services.unidirectional.model_training import (
+    TrainingCancelled, TrainingError, canonical_dataset_sha256, train_model, validate_training_rows,
+)
 
 
 def _configuration(**overrides):
@@ -206,6 +208,217 @@ def test_training_rejects_insufficient_capture_groups_and_observations():
             model_type="ISOLATION_FOREST", rows=_training_rows(count_groups=2),
             configuration=_training_configuration(), dataset_version="small",
         )
+
+
+def test_dataset_validation_reports_missing_data_and_rejects_bad_timestamp_ratio_and_duplicates():
+    rows = _training_rows(count_groups=3, rows_per_group=2)
+    rows[0]["vector"]["timestamp"] = None
+    rows[0]["vector"]["values"]["packets_per_second"] = None
+    report = validate_training_rows(rows)
+    assert report["missing_timestamp_count"] == 1
+    assert report["missing_feature_counts"]["packets_per_second"] == 1
+    assert report["preprocessing_fit_scope"] == "TRAIN_SPLIT_ONLY"
+
+    invalid = _training_rows(count_groups=3, rows_per_group=2)
+    invalid[0]["vector"]["timestamp"] = "not-a-timestamp"
+    invalid[0]["vector"]["values"]["syn_ratio"] = 1.5
+    with pytest.raises(TrainingError, match="syn_ratio must be between 0 and 1.*timestamp is not a valid"):
+        validate_training_rows(invalid)
+    duplicate = _training_rows(count_groups=3, rows_per_group=2)
+    duplicate.append(dict(duplicate[0]))
+    with pytest.raises(TrainingError, match="duplicates capture/flow identity"):
+        validate_training_rows(duplicate)
+
+
+def test_classifier_split_is_reproducible_and_reports_baseline_and_split_classes():
+    rows = _training_rows(count_groups=8, rows_per_group=4, labelled=True)
+    artifact_one, metadata_one = train_model(
+        model_type="RANDOM_FOREST", rows=rows, configuration=_training_configuration(),
+        dataset_version="fixture-deterministic-v1", requested_model_version="rf-deterministic-a",
+    )
+    artifact_two, metadata_two = train_model(
+        model_type="RANDOM_FOREST", rows=rows, configuration=_training_configuration(),
+        dataset_version="fixture-deterministic-v1", requested_model_version="rf-deterministic-b",
+    )
+    assert metadata_one["training_data"]["capture_ids_by_split"] == metadata_two["training_data"]["capture_ids_by_split"]
+    assert metadata_one["training_data"]["class_distribution_by_split"] == metadata_two["training_data"]["class_distribution_by_split"]
+    assert artifact_one["trees"] == artifact_two["trees"]
+    assert metadata_one["training_data"]["random_seed"] == _training_configuration()["random_seed"]
+    assert metadata_one["training_data"]["capture_overlap"] is False
+    assert metadata_one["evaluation"]["baseline_comparison"]["baseline"] == "most frequent training-split class"
+    assert metadata_one["dataset_sha256"] == canonical_dataset_sha256(rows)
+
+
+def test_dataset_label_import_registration_hash_and_analyst_denial(ai_db):
+    client, factory, current_user = ai_db
+    assert client.put("/api/v1/unidirectional/ai-ml/configuration", json=_configuration()).status_code == 200
+    record = _capture_records("manifest-capture", 1)[0]
+    db = factory()
+    try:
+        db.add(TrafficCapture(
+            capture_id="manifest-capture", file_name="reviewed-capture.pcap", status="COMPLETED",
+            flow_count=1, flow_summaries=[{"feature_record": record}], packet_metadata_truncated=False,
+        ))
+        db.commit()
+    finally:
+        db.close()
+    flow_id = record["flow_id"]
+    imported = client.post("/api/v1/unidirectional/ai-ml/datasets/labels", json={
+        "dataset_version": "reviewed-flow-labels-v1",
+        "label_source": "Independent incident adjudication panel",
+        "provenance_description": "Labels were reviewed against independent incident evidence and capture records.",
+        "ground_truth_attested": True,
+        "captures": [{"capture_id": "manifest-capture", "flow_labels": {flow_id: "BENIGN"}}],
+    })
+    assert imported.status_code == 201, imported.text
+    assert imported.json()["data_quality"]["record_count"] == 1
+
+    registered = client.post("/api/v1/unidirectional/ai-ml/datasets/register", json={
+        "dataset_version": "reviewed-flow-labels-v1",
+        "dataset_name": "Reviewed flow labels",
+        "original_source": "Completed Feature 1 capture and independent adjudication records",
+        "data_format": "FEATURE2_FLOW_JSON",
+        "license_provenance": "Local authorized capture; label review provenance documented by the administrator.",
+        "source_file_hashes": [{"file_name": "source.pcap", "sha256": "a" * 64}],
+        "provenance_attested": True,
+    })
+    assert registered.status_code == 201, registered.text
+    manifest = registered.json()
+    assert manifest["record_count"] == 1
+    assert manifest["capture_ids"] == ["manifest-capture"]
+    assert manifest["class_distribution"] == {"BENIGN": 1}
+    assert len(manifest["dataset_sha256"]) == 64
+    assert manifest["source_file_hash_status"] == "ADMIN_ATTESTED_NOT_RECOMPUTED"
+    assert manifest["validation_report"]["source_file_hashes_verified"] is False
+    assert client.get("/api/v1/unidirectional/ai-ml/datasets").json()["items"][0]["dataset_id"] == manifest["dataset_id"]
+    assert client.post("/api/v1/unidirectional/ai-ml/datasets/register", json={
+        "dataset_version": "reviewed-flow-labels-v1", "dataset_name": "Conflicting registration",
+        "original_source": "An authorized source", "data_format": "FEATURE2_FLOW_JSON",
+        "license_provenance": "Local authorized capture and documented review.", "provenance_attested": True,
+    }).status_code == 409
+
+    current_user["value"] = User(id=2, email="analyst@example.test", full_name="Analyst",
+                                 password_hash="unused", role="analyst", is_active=True)
+    assert client.get("/api/v1/unidirectional/ai-ml/datasets").status_code == 403
+    assert client.post("/api/v1/unidirectional/ai-ml/datasets/register", json={}).status_code == 403
+    assert client.post("/api/v1/unidirectional/ai-ml/models/unknown/rollback", json={}).status_code == 403
+
+
+def test_dataset_registration_schema_rejects_synthetic_provenance_and_bad_hash():
+    from app.schemas.ai_ml import DatasetRegistrationRequest
+
+    base = {
+        "dataset_version": "candidate-v1", "dataset_name": "Candidate dataset",
+        "original_source": "Synthetic test fixture", "data_format": "FEATURE2_FLOW_JSON",
+        "license_provenance": "Test fixture has no operational data license.", "provenance_attested": True,
+    }
+    with pytest.raises(Exception, match="Synthetic, demo, and simulated sources"):
+        DatasetRegistrationRequest.model_validate(base)
+    base["original_source"] = "Authorized completed capture source"
+    base["source_file_hashes"] = [{"file_name": "input.pcap", "sha256": "not-a-sha256"}]
+    with pytest.raises(Exception, match="sha256"):
+        DatasetRegistrationRequest.model_validate(base)
+
+
+def test_label_import_rejects_simulated_feature2_record(ai_db):
+    client, factory, _ = ai_db
+    assert client.put("/api/v1/unidirectional/ai-ml/configuration", json=_configuration()).status_code == 200
+    record = _capture_records("simulated-capture", 1)[0]
+    record["simulated"] = True
+    db = factory()
+    try:
+        db.add(TrafficCapture(
+            capture_id="simulated-capture", file_name="fixture.pcap", status="COMPLETED",
+            flow_count=1, flow_summaries=[{"feature_record": record}], packet_metadata_truncated=False,
+        ))
+        db.commit()
+    finally:
+        db.close()
+    response = client.post("/api/v1/unidirectional/ai-ml/datasets/labels", json={
+        "dataset_version": "fixture-must-not-register",
+        "label_source": "Independent adjudication panel",
+        "provenance_description": "Independently reviewed labels from incident records.",
+        "ground_truth_attested": True,
+        "captures": [{"capture_id": "simulated-capture", "flow_labels": {record["flow_id"]: "DDOS"}}],
+    })
+    assert response.status_code == 422
+    assert "Simulated flow" in response.json()["detail"]
+
+
+def test_model_promotion_rejection_rollback_and_artifact_fail_closed(ai_db, tmp_path):
+    _, factory, _ = ai_db
+    service = ai_ml_service_module.HybridAiMlEngine(artifact_root=tmp_path / "lifecycle-artifacts")
+    service.persist_configuration(AiMlConfigurationPayload.model_validate(_configuration()), updated_by="admin@example.test")
+    rows = _training_rows(count_groups=8, rows_per_group=4, labelled=True)
+    source_hash = canonical_dataset_sha256(rows)
+    dataset_id = "lifecycle-dataset"
+
+    def insert_candidate(version):
+        artifact, metadata = train_model(
+            model_type="RANDOM_FOREST", rows=rows, configuration=_training_configuration(),
+            dataset_version="lifecycle-v1", requested_model_version=version,
+        )
+        metadata["dataset_id"] = dataset_id
+        metadata["dataset_ids"] = [dataset_id]
+        metadata["dataset_provenance"] = {"dataset_sha256": source_hash}
+        filename, checksum, size = service._save_artifact(
+            metadata["model_id"], artifact, _configuration()["maximum_model_artifact_bytes"],
+        )
+        db = factory()
+        try:
+            if db.get(AiMlDatasetRegistry, dataset_id) is None:
+                db.add(AiMlDatasetRegistry(
+                    dataset_id=dataset_id, dataset_version="lifecycle-v1", dataset_name="Isolated test fixture",
+                    original_source="Test fixture data used only in temporary SQLite.", source_file_hashes=[],
+                    source_file_hash_status="TEST_FIXTURE_ONLY", data_format="FEATURE2_FLOW_JSON",
+                    feature_schema_version=FEATURE_SCHEMA_VERSION,
+                    label_schema={"labels": ["BENIGN", "DDOS"]}, record_count=len(rows),
+                    class_distribution=metadata["class_distribution"],
+                    capture_ids=sorted({row["capture_id"] for row in rows}),
+                    license_provenance="Temporary test fixture; not a production data source.",
+                    dataset_sha256=source_hash, validation_state="VALIDATED",
+                    validation_report={"test_fixture_only": True}, registered_by="test@example.test",
+                ))
+            db.add(AiMlModelRegistry(
+                model_id=metadata["model_id"], model_type="RANDOM_FOREST",
+                model_version=metadata["model_version"], status="TRAINED_REVIEW",
+                dataset_version="lifecycle-v1", feature_schema_version=FEATURE_SCHEMA_VERSION,
+                artifact_path=filename, artifact_sha256=checksum, artifact_size_bytes=size,
+                metadata_json=metadata,
+            ))
+            db.commit()
+        finally:
+            db.close()
+        return metadata["model_id"], filename
+
+    first_id, first_file = insert_candidate("rf-lifecycle-one")
+    first = service.promote_model(first_id, activated_by="admin@example.test")
+    assert first["status"] == "ACTIVE"
+    second_id, _ = insert_candidate("rf-lifecycle-two")
+    second = service.promote_model(second_id, activated_by="admin@example.test")
+    assert second["status"] == "ACTIVE"
+    db = factory()
+    try:
+        assert db.get(AiMlModelRegistry, first_id).status == "SUPERSEDED"
+    finally:
+        db.close()
+    rolled_back = service.rollback_model(first_id, rolled_back_by="admin@example.test")
+    assert rolled_back["status"] == "ACTIVE"
+    history = service.list_model_lifecycle(first_id)
+    assert [item["action"] for item in history] == ["PROMOTED", "SUPERSEDED", "ROLLBACK"]
+    assert all(item["actor"] == "admin@example.test" for item in history)
+
+    candidate_id, candidate_file = insert_candidate("rf-lifecycle-rejected")
+    rejected = service.reject_model(candidate_id, rejected_by="admin@example.test", reason="Review rejected this test candidate.")
+    assert rejected["status"] == "REJECTED"
+    assert service.list_model_lifecycle(candidate_id)[-1]["action"] == "REJECTED"
+
+    artifact_path = service.artifact_root / first_file
+    artifact_path.write_text("{}", encoding="utf-8")
+    assert service.status()["readiness"] == "MODEL_ARTIFACT_INVALID"
+    async def start_invalid_model():
+        return await service.start_source("PCAP_REPLAY", source_run_id="invalid-model-test", capture_id="invalid-model-test")
+    assert asyncio.run(start_invalid_model())["started"] is False
     with pytest.raises(TrainingError, match="minimum_observations"):
         train_model(
             model_type="ISOLATION_FOREST", rows=_training_rows(rows_per_group=1),
@@ -247,11 +460,26 @@ def test_streaming_inference_persists_provenance_and_bounded_queue(ai_db, tmp_pa
         model_type="ISOLATION_FOREST", rows=rows, configuration=_training_configuration(),
         dataset_version="baseline-v1", baseline_description="Reviewed independent baseline capture provenance.",
     )
+    dataset_id = "isolated-fixture-dataset"
+    metadata["dataset_id"] = dataset_id
+    metadata["dataset_ids"] = [dataset_id]
+    metadata["dataset_provenance"] = {"dataset_sha256": metadata["dataset_sha256"]}
     filename, checksum, size = service._save_artifact(
         metadata["model_id"], artifact, configuration.maximum_model_artifact_bytes,
     )
     db = factory()
     try:
+        db.add(AiMlDatasetRegistry(
+            dataset_id=dataset_id, dataset_version="baseline-v1",
+            dataset_name="Isolated generated test fixture", original_source="Generated test fixture only; no operational training evidence.",
+            source_file_hashes=[], source_file_hash_status="TEST_FIXTURE_ONLY",
+            data_format="FEATURE2_FLOW_JSON", feature_schema_version=FEATURE_SCHEMA_VERSION,
+            label_schema={"ground_truth_available": False}, record_count=len(rows),
+            class_distribution={}, capture_ids=sorted({row["capture_id"] for row in rows}),
+            license_provenance="Test-only fixture; not a production dataset.",
+            dataset_sha256=metadata["dataset_sha256"], validation_state="VALIDATED",
+            validation_report={"test_fixture_only": True}, registered_by="test@example.test",
+        ))
         db.add(AiMlModelRegistry(
             model_id=metadata["model_id"], model_type="ISOLATION_FOREST",
             model_version=metadata["model_version"], status="ACTIVE",
@@ -282,7 +510,25 @@ def test_streaming_inference_persists_provenance_and_bounded_queue(ai_db, tmp_pa
     assert all(item["source_type"] == "PCAP_REPLAY" for item in results)
     assert all(item["model_id"] == metadata["model_id"] for item in results)
     assert all(item["confidence_score"] is None for item in results)
+    assert all(item["inference_latency_ms"] is not None for item in results)
     assert service.status()["streaming"]["vectors_processed"] == 2
+    monitoring = service.status()["quality_monitoring"]
+    assert monitoring["assessment_count"] == 2
+    assert monitoring["models"][0]["prediction_distribution"]
+    assert monitoring["models"][0]["inference_latency_ms"]["count"] == 2
+    assert monitoring["feature_distribution_status"] == "SUMMARY_ONLY_NO_CONFIGURED_DRIFT_THRESHOLD"
+
+
+def test_inference_stays_model_not_ready_without_promoted_verified_model(ai_db, tmp_path):
+    _, _, _ = ai_db
+    service = ai_ml_service_module.HybridAiMlEngine(artifact_root=tmp_path / "empty-models")
+    service.persist_configuration(AiMlConfigurationPayload.model_validate(_configuration()), updated_by="admin@example.test")
+    assert service.status()["readiness"] == "MODEL_NOT_READY"
+    async def start_without_model():
+        return await service.start_source("LIVE_SENSOR", source_run_id="no-model-live-run", capture_id="live-capture")
+    result = asyncio.run(start_without_model())
+    assert result["started"] is False
+    assert "MODEL_NOT_READY" in result["reason"]
 
 
 def test_config_api_admin_validation_analyst_denial_and_persistence(ai_db):

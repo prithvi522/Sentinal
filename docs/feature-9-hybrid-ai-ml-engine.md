@@ -50,6 +50,8 @@ Startup creates these additive tables without resetting existing records:
 - sih_ai_ml_models
 - sih_ai_ml_labelled_records
 - sih_ai_ml_assessments
+- sih_ai_ml_datasets (immutable provenance, content hash and validation manifest)
+- sih_ai_ml_model_lifecycle_events (append-only training/promotion/rejection/rollback decisions)
 
 JSON model artifacts are stored under backend/data/sih26145_ai_ml/models and bounded by administrator size and retention settings.
 
@@ -58,13 +60,19 @@ API prefix: /api/v1/unidirectional/ai-ml
 - GET /status: authenticated readiness and runtime metrics.
 - GET and PUT /configuration: administrator-only configuration.
 - GET /models and GET /assessments: authenticated model status and results.
-- GET /jobs, GET /datasets, POST /datasets/labels: administrator-only dataset and job controls.
+- GET /jobs, GET /datasets, POST /datasets/labels, POST /datasets/register: administrator-only dataset and job controls.
 - POST /training/anomaly and POST /training/classifier: explicit administrator training.
 - POST /training/{job_id}/cancel: cooperative administrator cancellation.
-- POST /models/{model_id}/promote: administrator promotion or rollback.
+- POST /models/{model_id}/promote, `/reject`, `/rollback`, and GET `/models/{model_id}/lifecycle`: administrator-controlled lifecycle decisions.
 - POST /captures/{capture_id}/analyze: explicit authenticated historical inference.
 
-Analysts can inspect status, models, and results. They cannot read or change administrator configuration, import labels, train, cancel, or promote.
+Analysts can inspect status, models, assessments, and Copilot assessment evidence. They cannot read or change administrator configuration, inspect dataset manifests, import labels, train, cancel, promote, reject, roll back, or read lifecycle audit events.
+
+The dataset endpoint distinguishes unregistered labels from validated dataset manifests. Registration recomputes a SHA-256 over persisted Feature 2 vectors and labels. The original PCAP upload is deleted after ingestion; any original source-file hashes supplied during manifest registration are marked administrator-attested and unverified, while absent hashes are marked `SOURCE_FILE_NOT_RETAINED`.
+
+Capture-level train/validation/test metadata includes the seed, exact group IDs, record counts, class distribution per split, and overlap check. Random Forest evaluation includes an independent test-set comparison with the most frequent training class. Unsupervised baselines include an always-BENIGN comparison only when independent test labels exist. Invalid artifact size, checksum, schema, transform, tree topology, or class metadata blocks promotion and source start.
+
+Status reports bounded persisted prediction/feature summaries and measured inference latency. These summaries do not constitute verified drift; no drift threshold or reliable later-label feedback is currently configured.
 
 ## Configuration
 

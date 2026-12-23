@@ -418,8 +418,8 @@ def _feature9(workdir: Path, capture_id: str) -> dict[str, Any]:
             rows.append({"capture_id": f"demo-capture-{group}", "flow_id": record["flow_id"],
                          "label": "RECONNAISSANCE" if index >= 3 else "BENIGN", "vector": vector})
     config = {"maximum_training_observations": 100, "random_seed": 42, "minimum_capture_groups": 3,
-              "minimum_observations": 10, "model_estimators": 10, "model_max_depth": 4,
-              "classification_minimum_raw_vote_fraction": 0.5}
+              "minimum_observations": 10, "model_estimators": 10, "model_max_samples": 30, "model_max_depth": 4,
+              "anomaly_threshold": 0.5, "classification_minimum_raw_vote_fraction": 0.5}
     artifact, metadata = train_model(model_type="RANDOM_FOREST", rows=rows, configuration=config,
                                      dataset_version="synthetic-feature-demo-v1", requested_model_version="demo-only-rf-v1")
     artifact_path = workdir / "model-demo-only.json"

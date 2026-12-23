@@ -19,6 +19,7 @@ from app.models.dns_detection import DnsDetectionAlert
 from app.models.encrypted_traffic import EncryptedTrafficAlert, EncryptedTrafficObservation
 from app.models.exfiltration_detection import ExfiltrationDetectionAlert
 from app.models.incident_management import IncidentAudit, IncidentEvidence, IncidentNote, ManagedIncident
+from app.models.ai_ml import AiMlAssessment
 from app.models.recon_detection import ReconDetectionAlert
 from app.models.threat_intelligence_ioc import (
     ThreatIntelCorrelation, ThreatIntelIoc, ThreatIntelIocProvenance,
@@ -55,6 +56,7 @@ CAPABILITIES: tuple[Capability, ...] = (
     Capability("incident_evidence_summary", "Evidence-backed incident summary", "incident_id", "sih_incidents + sih_incident_evidence", "Summarize persisted incident fields and linked evidence."),
     Capability("security_report_generation", "Security report generation", "alert_id", "unidirectional_alerts", "Create a structured report from one stored alert."),
     Capability("passive_response_recommendations", "Passive response recommendations", "alert_id", "unidirectional_alerts + rule catalog", "Give non-executing investigation guidance for a stored alert."),
+    Capability("ai_ml_assessment_investigation", "AI/ML assessment investigation", "assessment_id", "sih_ai_ml_assessments", "Inspect one persisted assessment with model version, Feature 2 flow, and source-run provenance."),
 )
 CAPABILITY_BY_ID = {item.capability_id: item for item in CAPABILITIES}
 
@@ -127,6 +129,19 @@ def execute_capability(
             "destination_ip": row.destination_ip, "protocol": row.protocol, "packet_count": row.packet_count,
             "byte_count": row.byte_count, "duration_seconds": row.duration_seconds,
             "source_type": (row.features or {}).get("source_type", "UNAVAILABLE"), "features": row.features,
+        }])
+    if capability_id == "ai_ml_assessment_investigation":
+        if not subject:
+            raise ValueError("assessment_id is required.")
+        row = _by_id(db, AiMlAssessment, AiMlAssessment.assessment_id, subject)
+        if row is None:
+            return _no_data(definition, "No persisted AI/ML assessment matched that assessment ID.")
+        return _result(definition, "AVAILABLE", "Persisted model output linked to its actual Feature 2 flow and source run.", [{
+            "record_id": row.assessment_id, "observed_at": _iso(row.created_at),
+            "model_id": row.model_id, "model_version": row.model_version,
+            "source_type": row.source_type, "source_run_id": row.source_run_id,
+            "capture_id": row.capture_id, "flow_id": row.flow_id,
+            "threat_class": row.threat_class, "assessment": row.result_json,
         }])
     if capability_id in {"ip_reputation_investigation", "domain_reputation_investigation", "hash_ioc_investigation"}:
         kind = {"ip_reputation_investigation": "IP", "domain_reputation_investigation": "DOMAIN", "hash_ioc_investigation": "HASH"}[capability_id]

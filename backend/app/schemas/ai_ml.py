@@ -83,6 +83,50 @@ class ClassifierTrainingRequest(BaseModel):
     dataset_versions: list[StrictStr] = Field(min_length=1, max_length=100)
     model_version: StrictStr = Field(min_length=1, max_length=64)
 
+    @field_validator("dataset_versions")
+    @classmethod
+    def unique_dataset_versions(cls, values: list[str]) -> list[str]:
+        if len(values) != len(set(values)):
+            raise ValueError("dataset_versions must be unique")
+        return values
+
+
+class DatasetSourceFileHash(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    file_name: StrictStr = Field(min_length=1, max_length=255)
+    sha256: StrictStr = Field(pattern=r"^[a-fA-F0-9]{64}$")
+
+    @field_validator("sha256")
+    @classmethod
+    def normalized_sha256(cls, value: str) -> str:
+        return value.lower()
+
+
+class DatasetRegistrationRequest(BaseModel):
+    """Manifest metadata for independently labelled Feature 2 capture records."""
+
+    model_config = ConfigDict(extra="forbid")
+    dataset_version: StrictStr = Field(min_length=1, max_length=128)
+    dataset_name: StrictStr = Field(min_length=2, max_length=255)
+    original_source: StrictStr = Field(min_length=3, max_length=1000)
+    data_format: Literal["FEATURE2_FLOW_JSON"]
+    license_provenance: StrictStr = Field(min_length=10, max_length=4000)
+    source_file_hashes: list[DatasetSourceFileHash] = Field(default_factory=list, max_length=1000)
+    provenance_attested: StrictBool
+
+    @model_validator(mode="after")
+    def validate_provenance(self):
+        if not self.provenance_attested:
+            raise ValueError("provenance_attested must be true after administrator review")
+        names = [item.file_name.casefold() for item in self.source_file_hashes]
+        if len(names) != len(set(names)):
+            raise ValueError("source_file_hashes file_name values must be unique")
+        evidence = f"{self.original_source} {self.license_provenance}".lower()
+        restricted = ("synthetic", "simulated", "attack simulator", "demo fixture", "generated test")
+        if any(term in evidence for term in restricted):
+            raise ValueError("Synthetic, demo, and simulated sources cannot be registered as genuine Feature 9 datasets")
+        return self
+
 
 class LabelledCaptureRows(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -115,3 +159,8 @@ class LabelledDatasetRequest(BaseModel):
 class CancelTrainingRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     reason: StrictStr = Field(min_length=3, max_length=500)
+
+
+class RejectModelRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    reason: StrictStr = Field(min_length=3, max_length=1000)

@@ -11,6 +11,7 @@ from sqlalchemy.orm import sessionmaker
 from app.api.deps import get_current_user
 from app.api.v1.endpoints import copilot as copilot_api
 from app.db.session import Base, get_db
+from app.models.ai_ml import AiMlAssessment
 from app.models.botnet_detection import BotnetDetectionAlert
 from app.models.ddos_detection import DdosDetectionAlert
 from app.models.dns_detection import DnsDetectionAlert
@@ -47,6 +48,10 @@ def copilot_db(tmp_path):
     with factory() as db:
         now = datetime.now(timezone.utc).replace(tzinfo=None)
         db.add_all([
+            AiMlAssessment(assessment_id="assessment-test-1", model_id="model-test-1", model_version="rf-fixture-v1",
+                           source_type="PCAP_REPLAY", source_run_id="replay-fixture-1", capture_id="capture-test-1",
+                           flow_id="flow-test-1", threat_class="DDOS",
+                           result_json={"source_type": "PCAP_REPLAY", "flow_id": "flow-test-1", "score_type": "uncalibrated_raw_vote_fraction", "raw_vote_fraction": 0.75}, created_at=now),
             UnidirectionalFlow(flow_id="flow-test-1", timestamp=now, source_ip="192.0.2.10", destination_ip="198.51.100.10", protocol="TCP", packet_count=2, byte_count=160, duration_seconds=0.25, features={"source_type": "SYNTHETIC_FIXTURE"}),
             UnidirectionalAlert(alert_id="alert-test-1", timestamp=now, flow_id="flow-test-1", threat_class="SYN_FLOOD", severity="HIGH", confidence=0.72, risk_score=72, source_ip="192.0.2.10", destination_ip="198.51.100.10", protocol="TCP", evidence={"source_type": "SYNTHETIC_FIXTURE", "signals": [{"syn_count": 2}]}, detection_method="test-rule", model_name="test-v1"),
             DdosDetectionAlert(alert_id="ddos-test-1", dedupe_key="ddos-test-dedupe", timestamp=now, source_type="SYNTHETIC_FIXTURE", capture_id="capture-test-1", flow_id="flow-test-1", destination_ip="198.51.100.10", threat_category="SYN_FLOOD", severity="HIGH", alert_json={"evidence": {"syn_count": 2}}),
@@ -81,7 +86,7 @@ def test_capability_registry_lists_each_concrete_read_only_action():
     registry = capability_registry()
     assert registry["mode"] == "READ_ONLY_LOCAL_DATA"
     assert registry["external_requests"] is False
-    assert len(registry["actions"]) == 19
+    assert len(registry["actions"]) == 20
     assert {item["capability_id"] for item in registry["actions"]} == {item.capability_id for item in CAPABILITIES}
     assert all(item["availability"] == "HANDLER_REGISTERED" for item in registry["actions"])
 
@@ -89,6 +94,7 @@ def test_capability_registry_lists_each_concrete_read_only_action():
 @pytest.mark.parametrize(("capability_id", "subject", "filters"), [
     ("alert_explanation", "alert-test-1", {}),
     ("flow_investigation", "flow-test-1", {}),
+    ("ai_ml_assessment_investigation", "assessment-test-1", {}),
     ("ip_reputation_investigation", "198.51.100.10", {}),
     ("domain_reputation_investigation", "example.test", {}),
     ("hash_ioc_investigation", "a" * 64, {}),
@@ -123,7 +129,7 @@ def test_capability_api_requires_authenticated_user_and_returns_registry_and_res
     client, _ = copilot_db
     registry = client.get("/api/v1/copilot/capabilities")
     assert registry.status_code == 200
-    assert len(registry.json()["actions"]) == 19
+    assert len(registry.json()["actions"]) == 20
     result = client.post("/api/v1/copilot/capabilities/run", json={
         "capability_id": "flow_investigation", "subject_value": "flow-test-1",
     })

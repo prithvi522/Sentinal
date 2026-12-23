@@ -63,13 +63,14 @@ The existing isolated Feature Demo Center can demonstrate detector code paths wi
 
 ## 6. Demonstrate Feature 9 AI/ML
 
-1. Use actual completed capture groups and verified labels; do not use demo fixtures.
-2. Show dataset provenance and group-separated train/validation/test split.
-3. Start training explicitly as an administrator, then show the actual job and evaluation metrics.
-4. Promote only after the validation policy succeeds. Show model ID, version, artifact integrity and real lifecycle state.
-5. Run inference on an eligible explicit capture and show source provenance.
+1. As an administrator, import independently adjudicated labels only for actual completed, non-truncated Feature 1 captures whose Feature 2 records are retained.
+2. Register the imported dataset manifest. Show source, license/provenance, class distribution, record count, capture IDs, validation report, and the computed canonical Feature 2 record-set SHA-256. Original PCAP hashes are marked administrator-attested/unverified or unavailable because ingestion does not retain original uploads.
+3. Start training explicitly as an administrator. Show the job, configuration, random seed, capture IDs and per-split record/class counts. Verify that capture groups are disjoint and preprocessing was fitted on training rows only.
+4. Review the actual independent test metrics and their baseline comparison. Null metrics stay unavailable; uncalibrated anomaly/vote scores are not probabilities.
+5. Promote only after dataset, independent test, artifact integrity and schema checks pass. Show model ID/version, artifact hash, administrator identity and lifecycle history. Rejection and rollback are explicit audited actions.
+6. Run inference on an eligible explicit capture and show actual Feature 2 flow references, source/run provenance, model version and measured inference latency. AI/ML assessment lookup is also available as a read-only Copilot capability.
 
-If no dataset or promoted model is present, show `MODEL_NOT_READY` / the current real status. Do not report accuracy, model readiness, or alerting without measured evidence.
+If no genuine dataset or promoted model is present, show `MODEL_NOT_READY` / the current actual status. Do not report accuracy, model readiness, or alerting without measured evidence. Test fixtures and generated PCAP/PCAPNG captures demonstrate software paths only.
 
 ## 7. Demonstrate Feature 10 IOC correlation
 
@@ -86,7 +87,7 @@ Save an administrator-approved correlation policy and explicitly run correlation
 
 ## 9. Demonstrate Copilot capabilities
 
-Open `/copilot` and show the registry returned by `GET /api/v1/copilot/capabilities`. Run a capability using an existing record identifier (flow, alert, capture, IOC, or incident) and inspect the result's status, evidence, and provenance. The capability registry currently exposes 19 tested read-only local actions. They do not call external providers or execute enforcement. If an identifier has no record, the correct result is `NO_DATA`.
+Open `/copilot` and show the registry returned by `GET /api/v1/copilot/capabilities`. Run a capability using an existing record identifier (flow, alert, AI/ML assessment, capture, IOC, or incident) and inspect the result's status, evidence, and provenance. The capability registry currently exposes 20 tested read-only local actions. They do not call external providers or execute enforcement. If an identifier has no record, the correct result is `NO_DATA`.
 
 The free-form chat endpoint is a separate optional AI-provider/fallback path. Do not present generated prose as measured detection evidence.
 

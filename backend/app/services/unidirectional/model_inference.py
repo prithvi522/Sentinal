@@ -17,6 +17,8 @@ class ArtifactError(ValueError):
 
 
 def validate_artifact(artifact: dict[str, Any], *, model_type: str, model_id: str) -> None:
+    if model_type not in {"ISOLATION_FOREST", "RANDOM_FOREST"}:
+        raise ArtifactError("Unsupported model type")
     if not isinstance(artifact, dict) or artifact.get("format") != ARTIFACT_FORMAT:
         raise ArtifactError("Unsupported or missing safe model artifact format")
     if artifact.get("model_type") != model_type or artifact.get("model_id") != model_id:
@@ -45,8 +47,58 @@ def validate_artifact(artifact: dict[str, Any], *, model_type: str, model_id: st
     names = artifact["transform"].get("feature_names")
     if not isinstance(names, list) or not names or any(name not in FEATURE_NAMES for name in names):
         raise ArtifactError("Model artifact feature list is invalid")
-    if model_type == "RANDOM_FOREST" and not isinstance(artifact.get("classes"), list):
-        raise ArtifactError("Classifier class metadata is missing")
+    if len(names) != len(set(names)):
+        raise ArtifactError("Model artifact feature list contains duplicates")
+    transform = artifact["transform"]
+    transform_maps = (
+        "imputation_medians", "normalization_means", "normalization_scales",
+        "missing_mask_means", "missing_mask_scales",
+    )
+    for field in transform_maps:
+        values = transform.get(field)
+        if not isinstance(values, dict) or set(values) != set(names):
+            raise ArtifactError(f"Model artifact transform {field} does not match its feature list")
+        for value in values.values():
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)):
+                raise ArtifactError(f"Model artifact transform {field} contains a non-finite value")
+    if any(float(value) <= 0 for value in transform["normalization_scales"].values()):
+        raise ArtifactError("Model artifact normalization scales must be positive")
+    if any(float(value) <= 0 for value in transform["missing_mask_scales"].values()):
+        raise ArtifactError("Model artifact missing-mask scales must be positive")
+    for tree in trees:
+        left, right = tree["children_left"], tree["children_right"]
+        features, thresholds = tree["feature"], tree["threshold"]
+        for node, (left_child, right_child, feature, threshold) in enumerate(zip(left, right, features, thresholds)):
+            if any(isinstance(value, bool) or not isinstance(value, int) for value in (left_child, right_child, feature)):
+                raise ArtifactError("Model artifact tree contains non-integer topology data")
+            if isinstance(threshold, bool) or not isinstance(threshold, (int, float)) or not math.isfinite(float(threshold)):
+                raise ArtifactError("Model artifact tree contains a non-finite threshold")
+            if left_child == right_child:
+                if left_child != -1 or feature >= 0:
+                    raise ArtifactError(f"Model artifact leaf node {node} has invalid topology")
+            elif not (0 <= left_child < len(left) and 0 <= right_child < len(left)
+                      and 0 <= feature < len(names)):
+                raise ArtifactError(f"Model artifact decision node {node} has invalid child or feature indices")
+        if model_type == "ISOLATION_FOREST":
+            samples = tree["n_node_samples"]
+            if any(isinstance(value, bool) or not isinstance(value, int) or value < 0 for value in samples):
+                raise ArtifactError("Isolation Forest sample counts must be non-negative integers")
+        else:
+            values = tree["values"]
+            classes = artifact.get("classes")
+            if (not isinstance(classes, list) or not classes or len(classes) != len(set(classes))
+                    or any(not isinstance(label, str) or label not in {"BENIGN", "DDOS", "BOTNET_C2", "DGA_DNS_TUNNELLING", "ENCRYPTED_TRAFFIC_ANOMALY", "RECONNAISSANCE", "DATA_EXFILTRATION"} for label in classes)):
+                raise ArtifactError("Classifier class metadata is malformed")
+            for node_values in values:
+                if not isinstance(node_values, list) or len(node_values) != len(classes):
+                    raise ArtifactError("Classifier tree node class values do not match its classes")
+                if any(isinstance(value, bool) or not isinstance(value, (int, float))
+                       or not math.isfinite(float(value)) or float(value) < 0 for value in node_values):
+                    raise ArtifactError("Classifier tree contains invalid class counts")
+    if model_type == "ISOLATION_FOREST":
+        count = artifact.get("max_samples")
+        if isinstance(count, bool) or not isinstance(count, int) or count < 2:
+            raise ArtifactError("Isolation Forest max_samples is invalid")
 
 
 def _leaf(tree: dict[str, Any], row: list[float]) -> tuple[int, int]:

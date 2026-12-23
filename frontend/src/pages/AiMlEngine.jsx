@@ -75,6 +75,7 @@ export default function AiMlEngine() {
   const [models, setModels] = useState([]);
   const [jobs, setJobs] = useState([]);
   const [datasets, setDatasets] = useState([]);
+  const [lifecycle, setLifecycle] = useState({});
   const [captures, setCaptures] = useState([]);
   const [assessments, setAssessments] = useState([]);
   const [selectedCaptures, setSelectedCaptures] = useState([]);
@@ -85,6 +86,13 @@ export default function AiMlEngine() {
   const [labelSource, setLabelSource] = useState('');
   const [labelNotes, setLabelNotes] = useState('');
   const [labelsAttested, setLabelsAttested] = useState(false);
+  const [registrationVersion, setRegistrationVersion] = useState('');
+  const [registrationName, setRegistrationName] = useState('');
+  const [registrationSource, setRegistrationSource] = useState('');
+  const [registrationLicense, setRegistrationLicense] = useState('');
+  const [sourceFileName, setSourceFileName] = useState('');
+  const [sourceFileSha256, setSourceFileSha256] = useState('');
+  const [registrationAttested, setRegistrationAttested] = useState(false);
   const [datasetVersions, setDatasetVersions] = useState([]);
   const [modelVersion, setModelVersion] = useState('');
   const [historicalCapture, setHistoricalCapture] = useState('');
@@ -122,7 +130,7 @@ export default function AiMlEngine() {
           setDraftReady(true);
         }
       }
-      setMessage('');
+      if (!quiet) setMessage('');
     } catch (error) {
       setMessage(errorText(error));
     } finally {
@@ -219,8 +227,48 @@ export default function AiMlEngine() {
       const result = await api.post('/unidirectional/ai-ml/datasets/labels', Object.assign({}, parsed, {
         label_source: labelSource.trim(), provenance_description: labelNotes.trim(), ground_truth_attested: true,
       }));
+      setRegistrationVersion(String(parsed.dataset_version || ''));
       setMessage(valueText(result.data.records_added) + ' actual Feature 2 records imported.');
       await load(true);
+    } catch (error) { setMessage(errorText(error)); }
+    finally { setBusy(false); }
+  }
+
+  async function registerDataset(event) {
+    event.preventDefault();
+    if (!registrationVersion || registrationName.trim().length < 2 || registrationSource.trim().length < 3
+        || registrationLicense.trim().length < 10 || !registrationAttested) {
+      setMessage('Complete the dataset provenance and license fields, then attest the administrator review.');
+      return;
+    }
+    if (sourceFileSha256.trim() && (!sourceFileName.trim() || !/^[a-f\d]{64}$/i.test(sourceFileSha256.trim()))) {
+      setMessage('Provide a file name and a complete 64-character SHA-256 value, or leave both source-file hash fields empty.');
+      return;
+    }
+    const sourceHashes = sourceFileSha256.trim()
+      ? [{ file_name: sourceFileName.trim(), sha256: sourceFileSha256.trim().toLowerCase() }]
+      : [];
+    setBusy(true);
+    try {
+      const result = await api.post('/unidirectional/ai-ml/datasets/register', {
+        dataset_version: registrationVersion,
+        dataset_name: registrationName.trim(),
+        original_source: registrationSource.trim(),
+        data_format: 'FEATURE2_FLOW_JSON',
+        license_provenance: registrationLicense.trim(),
+        source_file_hashes: sourceHashes,
+        provenance_attested: true,
+      });
+      setMessage('Dataset manifest saved. Dataset content SHA-256 was computed from persisted Feature 2 records; supplied original file hashes are marked unverified.');
+      setRegistrationVersion('');
+      setRegistrationName('');
+      setRegistrationSource('');
+      setRegistrationLicense('');
+      setSourceFileName('');
+      setSourceFileSha256('');
+      setRegistrationAttested(false);
+      await load(true);
+      return result;
     } catch (error) { setMessage(errorText(error)); }
     finally { setBusy(false); }
   }
@@ -245,6 +293,37 @@ export default function AiMlEngine() {
       await api.post('/unidirectional/ai-ml/models/' + encodeURIComponent(modelId) + '/promote', {});
       setMessage('Model promotion saved after artifact and validation checks.');
       await load(true);
+    } catch (error) { setMessage(errorText(error)); }
+    finally { setBusy(false); }
+  }
+
+  async function rollback(modelId) {
+    setBusy(true);
+    try {
+      await api.post('/unidirectional/ai-ml/models/' + encodeURIComponent(modelId) + '/rollback', {});
+      setMessage('Rollback activated the previously approved model after artifact and dataset verification.');
+      await load(true);
+    } catch (error) { setMessage(errorText(error)); }
+    finally { setBusy(false); }
+  }
+
+  async function reject(modelId) {
+    setBusy(true);
+    try {
+      await api.post('/unidirectional/ai-ml/models/' + encodeURIComponent(modelId) + '/reject', {
+        reason: 'Administrator rejected the candidate after reviewing its provenance and independent evaluation.',
+      });
+      setMessage('Candidate rejection and administrator identity were recorded.');
+      await load(true);
+    } catch (error) { setMessage(errorText(error)); }
+    finally { setBusy(false); }
+  }
+
+  async function loadLifecycle(modelId) {
+    setBusy(true);
+    try {
+      const response = await api.get('/unidirectional/ai-ml/models/' + encodeURIComponent(modelId) + '/lifecycle');
+      setLifecycle((current) => Object.assign({}, current, { [modelId]: response.data.items || [] }));
     } catch (error) { setMessage(errorText(error)); }
     finally { setBusy(false); }
   }
@@ -297,11 +376,11 @@ export default function AiMlEngine() {
 
       <section className={panel}>
         <div className="mb-3 flex items-center gap-2"><Activity size={17} className="text-cyan" /><h2 className="font-semibold">Model registry</h2></div>
-        {!models.length && <p className="text-sm text-amber-100">MODEL_NOT_READY — no actual trained model artifact is registered.</p>}
+        {!status?.enabled_active_models?.length && <p className="text-sm text-amber-100">MODEL_NOT_READY — no verified, approved model is currently eligible for inference.</p>}
         <div className="space-y-3">{models.map((model) => <article key={model.model_id} className="rounded-lg border border-white/10 bg-black/15 p-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div><p className="font-medium">{model.model_type} · {model.model_version}</p><p className="mt-1 break-all text-[10px] text-white/40">{model.model_id} · dataset {model.dataset_version} · schema {model.feature_schema_version}</p></div>
-            <div className="flex items-center gap-2"><Badge>{model.validation_status || model.status}</Badge><Badge>{model.status}</Badge>{admin && ['TRAINED_REVIEW', 'SUPERSEDED'].includes(model.status) && model.validation_status !== 'VALIDATION_INCOMPLETE' && <button disabled={busy} onClick={() => promote(model.model_id)} className="rounded bg-cyan px-3 py-1.5 text-xs font-semibold text-slate-950">Promote</button>}</div>
+            <div className="flex flex-wrap items-center gap-2"><Badge>{model.validation_status || model.status}</Badge><Badge>{model.status}</Badge>{model.artifact_integrity && <Badge>{model.artifact_integrity.status}</Badge>}{admin && model.status === 'TRAINED_REVIEW' && model.promotion_validation?.valid && <button disabled={busy} onClick={() => promote(model.model_id)} className="rounded bg-cyan px-3 py-1.5 text-xs font-semibold text-slate-950">Promote</button>}{admin && model.status === 'SUPERSEDED' && <button disabled={busy || !model.promotion_validation?.valid || !model.artifact_integrity?.valid} onClick={() => rollback(model.model_id)} className="rounded border border-cyan/40 px-3 py-1.5 text-xs text-cyan">Rollback</button>}{admin && ['TRAINED_REVIEW', 'VALIDATION_INCOMPLETE'].includes(model.status) && <button disabled={busy} onClick={() => reject(model.model_id)} className="rounded border border-rose-400/30 px-3 py-1.5 text-xs text-rose-100">Reject</button>}{admin && <button disabled={busy} onClick={() => loadLifecycle(model.model_id)} className="rounded border border-white/15 px-3 py-1.5 text-xs text-white/70">Lifecycle</button>}</div>
           </div>
           <div className="mt-3 grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
             <Metric label="Training observations" value={model.training_data?.observations} />
@@ -309,9 +388,19 @@ export default function AiMlEngine() {
             <Metric label="Artifact size (bytes)" value={model.artifact_size_bytes} />
             <Metric label="Artifact SHA-256" value={model.artifact_sha256} />
           </div>
+          <p className="mt-2 break-all text-[10px] text-white/40">Dataset SHA-256: {model.dataset_sha256 || 'UNAVAILABLE'} · Preprocessing: {model.preprocessing_version || 'UNAVAILABLE'} · Approved by: {model.approved_by || 'UNAVAILABLE'}</p>
+          {model.promotion_validation?.reason && <p className="mt-1 text-[10px] text-amber-100">Promotion blocked: {model.promotion_validation.reason}</p>}
+          {lifecycle[model.model_id] && <details open className="mt-2 rounded border border-white/10 p-2"><summary className="cursor-pointer text-xs text-cyan">Persisted lifecycle decisions</summary><pre className="mt-2 max-h-56 overflow-auto whitespace-pre-wrap break-all text-[10px] text-white/60">{JSON.stringify(lifecycle[model.model_id], null, 2)}</pre></details>}
           {model.evaluation && <details className="mt-2 rounded border border-white/10 p-2"><summary className="cursor-pointer text-xs text-cyan">Actual evaluation data</summary><pre className="mt-2 max-h-72 overflow-auto whitespace-pre-wrap break-all text-[10px] text-white/60">{JSON.stringify(model.evaluation, null, 2)}</pre></details>}
           {model.feature_importance?.length > 0 && <details className="mt-2 rounded border border-white/10 p-2"><summary className="cursor-pointer text-xs text-cyan">Global feature importance</summary><p className="mt-1 text-[10px] text-white/40">{model.explanation_method}</p><pre className="mt-2 text-[10px] text-white/60">{JSON.stringify(model.feature_importance, null, 2)}</pre></details>}
         </article>)}</div>
+      </section>
+
+      <section className={panel}>
+        <h2 className="font-semibold">Quality and drift observations</h2>
+        <p className="mt-1 text-[10px] text-white/40">Summaries describe persisted inference only. No configured drift threshold or later ground-truth labels are available to claim verified drift or performance change.</p>
+        <div className="mt-2 grid gap-2 sm:grid-cols-2 lg:grid-cols-4"><Metric label="Feature distribution" value={status?.quality_monitoring?.feature_distribution_status} /><Metric label="Prediction distribution" value={status?.quality_monitoring?.prediction_distribution_status} /><Metric label="Reliable performance feedback" value={status?.quality_monitoring?.measured_performance_status} /><Metric label="Persisted assessment sample" value={status?.quality_monitoring?.assessment_count} /></div>
+        {status?.quality_monitoring?.models?.map((item) => <details key={item.model_id} className="mt-2 rounded border border-white/10 p-2"><summary className="cursor-pointer text-xs text-cyan">{item.model_version} · {item.assessment_count} persisted assessments</summary><pre className="mt-2 max-h-56 overflow-auto whitespace-pre-wrap break-all text-[10px] text-white/60">{JSON.stringify(item, null, 2)}</pre></details>)}
       </section>
 
       {admin && <section className={panel}>
@@ -353,6 +442,16 @@ export default function AiMlEngine() {
             <textarea value={labelJson} onChange={(event) => setLabelJson(event.target.value)} placeholder={'{"dataset_version":"v1","captures":[{"capture_id":"...","flow_labels":{"actual-flow-id":"BENIGN"}}]}'} className="min-h-28 w-full rounded border border-white/15 bg-black/25 p-2 font-mono text-xs" />
             <button disabled={busy} className="inline-flex items-center gap-2 rounded border border-cyan/40 px-3 py-2 text-xs text-cyan"><Upload size={14} />Import actual labels</button>
           </form>
+          {registrationVersion && <form onSubmit={registerDataset} className="mt-4 space-y-2 rounded-lg border border-cyan/20 bg-black/15 p-3">
+            <h3 className="text-xs font-semibold text-cyan">Register dataset provenance · {registrationVersion}</h3>
+            <input value={registrationName} onChange={(event) => setRegistrationName(event.target.value)} placeholder="Dataset name" className="w-full rounded border border-white/15 bg-black/25 p-2 text-xs" />
+            <input value={registrationSource} onChange={(event) => setRegistrationSource(event.target.value)} placeholder="Original source and acquisition method" className="w-full rounded border border-white/15 bg-black/25 p-2 text-xs" />
+            <textarea value={registrationLicense} onChange={(event) => setRegistrationLicense(event.target.value)} placeholder="License and provenance documentation" className="min-h-16 w-full rounded border border-white/15 bg-black/25 p-2 text-xs" />
+            <p className="text-[10px] text-white/40">Original PCAP files are not retained by this ingestion path. Optional source-file hashes are administrator-attested and cannot be recomputed here. The service computes and verifies a separate SHA-256 over persisted Feature 2 vectors and labels.</p>
+            <div className="grid gap-2 sm:grid-cols-2"><input value={sourceFileName} onChange={(event) => setSourceFileName(event.target.value)} placeholder="Optional original file name" className="rounded border border-white/15 bg-black/25 p-2 text-xs" /><input value={sourceFileSha256} onChange={(event) => setSourceFileSha256(event.target.value)} placeholder="Optional original SHA-256" className="rounded border border-white/15 bg-black/25 p-2 font-mono text-xs" /></div>
+            <label className="flex gap-2 text-[10px] text-white/60"><input type="checkbox" checked={registrationAttested} onChange={(event) => setRegistrationAttested(event.target.checked)} />I reviewed dataset source, license/provenance, and the source-hash verification limitation.</label>
+            <button disabled={busy || !registrationAttested} className="rounded bg-cyan px-3 py-2 text-xs font-semibold text-slate-950">Register validated dataset</button>
+          </form>}
         </div>
       </section>}
 
@@ -360,7 +459,7 @@ export default function AiMlEngine() {
         <div className={panel}>
           <h2 className="font-semibold">Capture-level supervised classifier</h2>
           {!datasets.length && <p className="mt-2 text-xs text-amber-100">DATASET_NOT_CONFIGURED — no labelled Feature 2 records stored.</p>}
-          <div className="mt-2 space-y-1">{datasets.map((dataset) => <label key={dataset.dataset_version} className="flex gap-2 text-xs text-white/60"><input type="checkbox" checked={datasetVersions.includes(dataset.dataset_version)} onChange={(event) => setDatasetVersions((items) => event.target.checked ? [...items, dataset.dataset_version] : items.filter((version) => version !== dataset.dataset_version))} />{dataset.dataset_version} · {dataset.record_count} records · {dataset.capture_ids.length} captures · {JSON.stringify(dataset.class_distribution)}</label>)}</div>
+          <div className="mt-2 space-y-2">{datasets.map((dataset) => { const supervised = Array.isArray(dataset.label_schema?.labels) && dataset.label_schema.labels.length > 0 && dataset.label_schema.ground_truth_available !== false; return <article key={dataset.dataset_version} className="rounded border border-white/10 p-2"><div className="flex gap-2 text-xs text-white/60">{dataset.registration_status === 'REGISTERED' && supervised && <input aria-label={'Select dataset ' + dataset.dataset_version} type="checkbox" checked={datasetVersions.includes(dataset.dataset_version)} disabled={dataset.validation_state !== 'VALIDATED'} onChange={(event) => setDatasetVersions((items) => event.target.checked ? [...items, dataset.dataset_version] : items.filter((version) => version !== dataset.dataset_version))} />}<span>{dataset.dataset_version} · {dataset.record_count} records · {dataset.capture_ids.length} captures · {dataset.registration_status || 'REGISTERED'}{dataset.registration_status === 'REGISTERED' && !supervised ? ' · unlabelled baseline' : ''}</span></div><p className="mt-1 break-all text-[10px] text-white/40">{dataset.validation_state} · {dataset.source_file_hash_status || 'UNAVAILABLE'} · data SHA-256 {dataset.dataset_sha256 || 'UNAVAILABLE'}</p>{dataset.registration_status === 'UNREGISTERED' && <p className="mt-1 text-[10px] text-amber-100">Register source and license provenance before training.</p>}</article>; })}</div>
           <form onSubmit={startClassifier} className="mt-3 space-y-2"><input value={modelVersion} onChange={(event) => setModelVersion(event.target.value)} placeholder="Administrator model version" className="w-full rounded border border-white/15 bg-black/25 p-2 text-sm" /><button disabled={busy || !datasets.length} className="inline-flex items-center gap-2 rounded bg-cyan px-3 py-2 text-xs font-semibold text-slate-950"><Play size={14} />Train Random Forest</button></form>
         </div>
         <div className={panel}>

@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import math
+import hashlib
+import json
 import threading
 from collections import Counter
 from datetime import datetime, timezone
@@ -12,7 +14,7 @@ from sklearn.ensemble import IsolationForest, RandomForestClassifier
 from sklearn.metrics import accuracy_score, average_precision_score, confusion_matrix, precision_recall_fscore_support, roc_auc_score
 from sklearn.utils.class_weight import compute_class_weight
 
-from app.services.unidirectional.feature_vectors import FEATURE_NAMES, FEATURE_SCHEMA_VERSION
+from app.services.unidirectional.feature_vectors import FEATURE_NAMES, FEATURE_SCHEMA_VERSION, INPUT_FEATURE_SCHEMA_VERSION
 
 
 class TrainingError(ValueError):
@@ -21,6 +23,133 @@ class TrainingError(ValueError):
 
 class TrainingCancelled(RuntimeError):
     pass
+
+
+ALLOWED_LABELS = {
+    "BENIGN", "DDOS", "BOTNET_C2", "DGA_DNS_TUNNELLING", "ENCRYPTED_TRAFFIC_ANOMALY",
+    "RECONNAISSANCE", "DATA_EXFILTRATION",
+}
+
+
+def validate_training_rows(rows: list[dict[str, Any]], *, require_labels: bool = False) -> dict[str, Any]:
+    """Validate the exact versioned Feature 2 vector contract without imputing or dropping rows."""
+    if not rows:
+        raise TrainingError("Dataset contains no Feature 2 records.")
+    errors: list[str] = []
+    identities: set[tuple[str, str]] = set()
+    label_counts: Counter[str] = Counter()
+    missing_counts = Counter()
+    source_counts = Counter()
+    unsupported_groups: set[str] = set()
+    missing_timestamps = 0
+    for index, row in enumerate(rows):
+        capture_id = row.get("capture_id")
+        flow_id = row.get("flow_id")
+        vector = row.get("vector")
+        prefix = f"record[{index}]"
+        if not isinstance(capture_id, str) or not capture_id.strip():
+            errors.append(f"{prefix}.capture_id is missing")
+        if not isinstance(flow_id, str) or not flow_id.strip():
+            errors.append(f"{prefix}.flow_id is missing")
+        if isinstance(capture_id, str) and isinstance(flow_id, str):
+            identity = (capture_id, flow_id)
+            if identity in identities:
+                errors.append(f"{prefix} duplicates capture/flow identity {capture_id}/{flow_id}")
+            identities.add(identity)
+        if not isinstance(vector, dict):
+            errors.append(f"{prefix}.vector must be an object")
+            continue
+        if vector.get("feature_schema_version") != FEATURE_SCHEMA_VERSION:
+            errors.append(f"{prefix}.feature_schema_version is incompatible")
+        if vector.get("input_feature_schema_version") != INPUT_FEATURE_SCHEMA_VERSION:
+            errors.append(f"{prefix}.input_feature_schema_version is incompatible")
+        if vector.get("capture_id") != capture_id or vector.get("flow_id") != flow_id:
+            errors.append(f"{prefix} vector capture_id/flow_id does not match its record identity")
+        if vector.get("feature_names") != list(FEATURE_NAMES):
+            errors.append(f"{prefix}.feature_names does not match the supported Feature 9 allowlist")
+        values = vector.get("values")
+        if not isinstance(values, dict) or set(values) != set(FEATURE_NAMES):
+            errors.append(f"{prefix}.values must contain exactly the supported Feature 9 feature names")
+            continue
+        for name in FEATURE_NAMES:
+            value = values[name]
+            if value is None:
+                missing_counts[name] += 1
+                continue
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)):
+                errors.append(f"{prefix}.values.{name} must be a finite number or null")
+                continue
+            number = float(value)
+            if number < 0:
+                errors.append(f"{prefix}.values.{name} must be non-negative")
+            if name.endswith("_ratio") and number > 1:
+                errors.append(f"{prefix}.values.{name} must be between 0 and 1")
+            if name in {"encrypted_metadata_available", "protocol_tcp", "protocol_udp", "protocol_icmp", "protocol_dns", "protocol_tls_quic", "protocol_other"} and number not in {0.0, 1.0}:
+                errors.append(f"{prefix}.values.{name} must be 0 or 1")
+        timestamp = vector.get("timestamp")
+        if timestamp is None:
+            missing_timestamps += 1
+        elif not isinstance(timestamp, str):
+            errors.append(f"{prefix}.timestamp must be an ISO-8601 string or null")
+        else:
+            try:
+                parsed = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
+                if parsed.utcoffset() is None:
+                    errors.append(f"{prefix}.timestamp must include a UTC offset")
+            except (ValueError, OverflowError):
+                errors.append(f"{prefix}.timestamp is not a valid ISO-8601 timestamp")
+        source = vector.get("source_type")
+        if source is not None:
+            if source not in {"LIVE_SENSOR", "PCAP_REPLAY", "HISTORICAL_CAPTURE"}:
+                errors.append(f"{prefix}.source_type is unsupported")
+            else:
+                source_counts[source] += 1
+        unsupported_groups.update(item for item in (vector.get("unsupported_input_feature_groups") or []) if isinstance(item, str))
+        label = row.get("label")
+        if label is None:
+            if require_labels:
+                errors.append(f"{prefix}.label is required for supervised training")
+        elif label not in ALLOWED_LABELS:
+            errors.append(f"{prefix}.label is unsupported")
+        else:
+            label_counts[str(label)] += 1
+    if errors:
+        detail = "; ".join(errors[:30])
+        if len(errors) > 30:
+            detail += f"; and {len(errors) - 30} additional validation errors"
+        raise TrainingError("Dataset validation failed: " + detail)
+    counts = dict(sorted(label_counts.items()))
+    nonzero = [value for value in label_counts.values() if value > 0]
+    return {
+        "validation_state": "VALIDATED",
+        "record_count": len(rows),
+        "capture_count": len({str(row["capture_id"]) for row in rows}),
+        "class_distribution": counts,
+        "class_imbalance_ratio": max(nonzero) / min(nonzero) if len(nonzero) >= 2 else None,
+        "class_imbalance_status": "MEASURED" if len(nonzero) >= 2 else "NOT_APPLICABLE_OR_SINGLE_CLASS",
+        "missing_timestamp_count": missing_timestamps,
+        "missing_feature_counts": {name: int(missing_counts[name]) for name in FEATURE_NAMES if missing_counts[name]},
+        "missing_feature_rates": {name: missing_counts[name] / len(rows) for name in FEATURE_NAMES},
+        "source_provenance_distribution": dict(sorted(source_counts.items())),
+        "unsupported_input_feature_groups": sorted(unsupported_groups),
+        "duplicate_record_identities": 0,
+        "non_finite_values": 0,
+        "out_of_range_values": 0,
+        "target_or_identifier_features_excluded": True,
+        "feature_allowlist": list(FEATURE_NAMES),
+        "preprocessing_fit_scope": "TRAIN_SPLIT_ONLY",
+    }
+
+
+def canonical_dataset_sha256(rows: list[dict[str, Any]]) -> str:
+    canonical = [
+        {"capture_id": row.get("capture_id"), "flow_id": row.get("flow_id"),
+         "label": row.get("label"), "vector": row.get("vector")}
+        for row in rows
+    ]
+    canonical.sort(key=lambda item: (str(item.get("capture_id") or ""), str(item.get("flow_id") or ""), str(item.get("label") or "")))
+    raw = json.dumps(canonical, sort_keys=True, separators=(",", ":"), allow_nan=False, ensure_ascii=False).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
 
 
 def _fit_in_chunks(estimator: Any, x_values: np.ndarray, y_values: np.ndarray | None,
@@ -150,26 +279,35 @@ def _classification_metrics(y_true: list[str], y_pred: list[str], labels: list[s
     precision, recall, f1, support = precision_recall_fscore_support(
         y_true, y_pred, labels=labels, zero_division=0,
     )
+    weighted_precision, weighted_recall, weighted_f1, _ = precision_recall_fscore_support(
+        y_true, y_pred, labels=labels, average="weighted", zero_division=0,
+    )
     per_class = {
         label: {"precision": float(precision[i]), "recall": float(recall[i]), "f1": float(f1[i]), "support": int(support[i])}
         for i, label in enumerate(labels)
     }
-    false_positive_rates: list[float] = []
-    false_negative_rates: list[float] = []
+    false_positive_rates: list[float | None] = []
+    false_negative_rates: list[float | None] = []
     for index in range(len(labels)):
         tp = int(matrix[index, index])
         fn = int(matrix[index, :].sum() - tp)
         fp = int(matrix[:, index].sum() - tp)
         tn = int(matrix.sum() - tp - fn - fp)
-        false_positive_rates.append(fp / (fp + tn) if fp + tn else 0.0)
-        false_negative_rates.append(fn / (fn + tp) if fn + tp else 0.0)
+        false_positive_rates.append(fp / (fp + tn) if fp + tn else None)
+        false_negative_rates.append(fn / (fn + tp) if fn + tp else None)
+    available_fpr = [value for value in false_positive_rates if value is not None]
+    available_fnr = [value for value in false_negative_rates if value is not None]
     return {
         "accuracy": float(accuracy_score(y_true, y_pred)),
         "precision_macro": float(np.mean(precision)), "recall_macro": float(np.mean(recall)),
-        "f1_macro": float(np.mean(f1)), "per_class": per_class,
+        "f1_macro": float(np.mean(f1)), "precision_weighted": float(weighted_precision),
+        "recall_weighted": float(weighted_recall), "f1_weighted": float(weighted_f1),
+        "per_class": per_class,
         "confusion_matrix": {"labels": labels, "values": matrix.tolist()},
-        "false_positive_rate_macro": float(np.mean(false_positive_rates)),
-        "false_negative_rate_macro": float(np.mean(false_negative_rates)),
+        "false_positive_rate_macro": float(np.mean(available_fpr)) if available_fpr else None,
+        "false_negative_rate_macro": float(np.mean(available_fnr)) if available_fnr else None,
+        "false_positive_rate_unavailable_classes": [labels[i] for i, value in enumerate(false_positive_rates) if value is None],
+        "false_negative_rate_unavailable_classes": [labels[i] for i, value in enumerate(false_negative_rates) if value is None],
         "roc_auc": None, "pr_auc": None,
         "auc_unavailable_reason": "This model exposes uncalibrated hard-vote outputs; calibrated class probabilities are not implemented.",
     }
@@ -204,6 +342,7 @@ def train_model(
     requested_model_version: str | None = None,
     cancel_event: threading.Event | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
+    quality = validate_training_rows(rows, require_labels=model_type == "RANDOM_FOREST")
     if len(rows) > configuration["maximum_training_observations"]:
         raise TrainingError(f"Dataset contains {len(rows)} observations; maximum_training_observations is {configuration['maximum_training_observations']}.")
     splits = _capture_splits(rows, configuration["random_seed"])
@@ -226,14 +365,29 @@ def train_model(
     x_test = np.asarray([transform_one(rows[i]["vector"], transform)[0] for i in test_indices], dtype=np.float64)
     model_id = __import__("uuid").uuid4().hex
     trained_at = datetime.now(timezone.utc).isoformat()
+    class_distribution_by_split = {
+        split_name: dict(sorted(Counter(str(rows[index]["label"]) for index in indices if rows[index].get("label")).items()))
+        for split_name, indices in (("train", train_indices), ("validation", validation_indices), ("test", test_indices))
+    }
+    record_count_by_split = {"train": len(train_indices), "validation": len(validation_indices), "test": len(test_indices)}
+    capture_count_by_split = {name: len(groups) for name, groups in splits.items()}
+    split_details = {
+        "strategy": "deterministic capture/session-group split; related rows remain within one split",
+        "random_seed": configuration["random_seed"],
+        "capture_ids_by_split": splits,
+        "capture_count_by_split": capture_count_by_split,
+        "record_count_by_split": record_count_by_split,
+        "class_distribution_by_split": class_distribution_by_split,
+        "capture_overlap": False,
+    }
     metadata: dict[str, Any] = {
         "model_id": model_id, "model_type": model_type, "model_version": requested_model_version or f"{model_type.lower()}-{trained_at.replace(':', '').replace('-', '')}",
         "dataset_version": dataset_version, "feature_schema_version": FEATURE_SCHEMA_VERSION,
         "input_feature_schema_version": "1.0", "trained_at": trained_at,
+        "dataset_sha256": canonical_dataset_sha256(rows),
+        "data_quality": quality,
         "training_data": {"observations": len(rows), "features": len(transform["feature_names"]), "feature_names": transform["feature_names"],
-                          "capture_count": len(splits["train"]), "capture_ids_by_split": splits,
-                          "record_count_by_split": {"train": len(train_indices), "validation": len(validation_indices), "test": len(test_indices)},
-                          "capture_overlap": False},
+                          "capture_count": len({str(row["capture_id"]) for row in rows}), **split_details},
         "transform": transform,
         "evaluation": {},
         "calibration_status": "CALIBRATION_UNAVAILABLE",
@@ -272,6 +426,12 @@ def train_model(
             return _classification_metrics(actual, predicted, ["BENIGN", "ANOMALOUS_NETWORK_BEHAVIOR"])
         labelled_test_metrics = anomaly_metrics(labelled_test)
         labelled_validation_metrics = anomaly_metrics(labelled_validation)
+        benign_test_baseline = None
+        if labelled_test:
+            actual = ["ANOMALOUS_NETWORK_BEHAVIOR" if label != "BENIGN" else "BENIGN" for label, _ in labelled_test]
+            benign_test_baseline = _classification_metrics(
+                actual, ["BENIGN"] * len(actual), ["BENIGN", "ANOMALOUS_NETWORK_BEHAVIOR"],
+            )
         metadata.update({
             "validation_status": "BASELINE_REVIEWED",
             "baseline_description": baseline_description,
@@ -283,6 +443,11 @@ def train_model(
                 "metrics_unavailable_reason": None if labelled_test_metrics else "Independent labelled holdout observations are unavailable for this baseline dataset.",
                 "labelled_validation_metrics": labelled_validation_metrics,
                 "labelled_test_metrics": labelled_test_metrics,
+                "baseline_comparison": {
+                    "baseline": "always BENIGN on independently labelled test records",
+                    "test_metrics": benign_test_baseline,
+                    "unavailable_reason": None if benign_test_baseline else "Independent labelled test capture groups are unavailable.",
+                },
                 "ground_truth_available": bool(labelled_test),
                 "metrics_semantics": "Labelled holdout metrics are computed only from independently attested labels retained for test capture groups; no accuracy is reported without them.",
                 "validation_anomaly_score_summary": {
@@ -326,8 +491,15 @@ def train_model(
         validation_evaluation["ranking_metrics"] = _ranking_metrics(y_validation, [str(value) for value in estimator.classes_], validation_scores)
         train_labels = sorted(set(y_train))
         test_labels = sorted(set(y_test))
-        missing_test_labels = sorted(set(train_labels) - set(test_labels))
-        validation_status = "VALIDATION_INCOMPLETE" if missing_test_labels else "CAPTURE_HOLDOUT_EVALUATED"
+        validation_labels = sorted(set(y_validation))
+        observed_labels = set(labels)
+        missing_train_labels = sorted(observed_labels - set(train_labels))
+        missing_test_labels = sorted(observed_labels - set(test_labels))
+        missing_validation_labels = sorted(observed_labels - set(validation_labels))
+        validation_status = "VALIDATION_INCOMPLETE" if missing_train_labels or missing_test_labels or missing_validation_labels else "CAPTURE_HOLDOUT_EVALUATED"
+        majority_class = Counter(y_train).most_common(1)[0][0]
+        baseline_predictions = [majority_class] * len(y_test)
+        baseline_metrics = _classification_metrics(y_test, baseline_predictions, labels)
         artifact.update({"classes": [str(label) for label in estimator.classes_], "trees": _serialize_trees(estimator.estimators_, include_class_values=True)})
         importance = {name: float(estimator.feature_importances_[i]) for i, name in enumerate(transform["feature_names"])}
         metadata.update({
@@ -337,9 +509,16 @@ def train_model(
             "required_sih26145_threat_classes": ["DDOS", "BOTNET_C2", "DGA_DNS_TUNNELLING", "ENCRYPTED_TRAFFIC_ANOMALY", "RECONNAISSANCE", "DATA_EXFILTRATION"],
             "classes_not_trained": sorted({"DDOS", "BOTNET_C2", "DGA_DNS_TUNNELLING", "ENCRYPTED_TRAFFIC_ANOMALY", "RECONNAISSANCE", "DATA_EXFILTRATION"} - {str(value) for value in estimator.classes_}),
             "classes_missing_from_test": missing_test_labels,
+            "classes_missing_from_train": missing_train_labels,
+            "classes_missing_from_validation": missing_validation_labels,
             "evaluation": {"test": evaluation, "validation": validation_evaluation,
                            "test_capture_count": len(splits["test"]), "test_observation_count": len(test_indices),
-                           "split_strategy": "deterministic capture-level train/validation/test split"},
+                           "split_strategy": split_details["strategy"],
+                           "baseline_comparison": {
+                               "baseline": "most frequent training-split class",
+                               "baseline_class": majority_class,
+                               "test": baseline_metrics,
+                           }},
             "score_type": "uncalibrated_raw_vote_fraction",
             "threshold": configuration["classification_minimum_raw_vote_fraction"],
             "feature_importance": importance,
@@ -350,4 +529,16 @@ def train_model(
 
     metadata["artifact_format"] = artifact["format"]
     metadata["artifact_created_at"] = datetime.now(timezone.utc).isoformat()
+    metadata["preprocessing_version"] = "median-imputation-missingness-mask-standardization-v1"
+    metadata["training_configuration"] = {
+        "random_seed": configuration["random_seed"],
+        "minimum_observations": configuration["minimum_observations"],
+        "maximum_training_observations": configuration["maximum_training_observations"],
+        "minimum_capture_groups": configuration["minimum_capture_groups"],
+        "model_estimators": configuration["model_estimators"],
+        "model_max_samples": configuration["model_max_samples"],
+        "model_max_depth": configuration["model_max_depth"],
+        "anomaly_threshold": configuration["anomaly_threshold"],
+        "classification_minimum_raw_vote_fraction": configuration["classification_minimum_raw_vote_fraction"],
+    }
     return artifact, metadata
