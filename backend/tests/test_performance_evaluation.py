@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import time
 import inspect as pyinspect
+import json
 from datetime import datetime, timezone
 
 import pytest
@@ -14,16 +15,22 @@ from sqlalchemy.orm import sessionmaker
 from app.api.deps import get_current_user
 from app.api.v1.endpoints import performance_evaluation as performance_api
 from app.api.v1.endpoints import traffic_ingestion
-from app.db.session import Base, get_db
+from app.db.session import Base, contextual_session_factory, get_db
 from app.models.performance_evaluation import PerformanceBenchmarkRun
+from app.models.ddos_detection import DdosDetectionConfig, DdosDetectionAlert
 from app.models.traffic_capture import TrafficCapture
 from app.models.user import User
 from app.models.user import User
 from app.schemas.performance_evaluation import BenchmarkConfigurationPayload, BenchmarkStartRequest, SyntheticWorkloadPayload
 from app.services import performance_evaluation as performance_service
 from app.services.performance_evaluation import _measure, _unavailable, capture_rate_metrics, flow_throughput_metrics, latency_summary, throughput_metrics
+from app.services import performance_pipeline
+from app.services.performance_pcap import write_synthetic_capture
 from app.services.performance_workload import build_synthetic_workload
 from app.services.unidirectional import ingestion
+from app.services.unidirectional import botnet_detection, ddos_detection, dns_detection, encrypted_traffic, exfiltration_detection, recon_detection, replay
+from app.services.unidirectional import protected_networks
+from app.services.unidirectional.protected_networks import classify_packet_direction
 
 
 PREFIX = "/api/v1/unidirectional/performance"
@@ -43,9 +50,18 @@ def performance_client(tmp_path, monkeypatch):
     Base.metadata.create_all(database_engine)
     factory = sessionmaker(autocommit=False, autoflush=False, bind=database_engine)
     monkeypatch.setattr(performance_service, "SessionLocal", factory)
-    monkeypatch.setattr(ingestion, "SessionLocal", factory)
+    monkeypatch.setattr(ingestion, "SessionLocal", contextual_session_factory(factory))
     monkeypatch.setattr(ingestion, "CAPTURE_STORAGE_DIR", tmp_path / "capture-metadata")
     monkeypatch.setattr(ingestion, "processing_active", lambda: False)
+    protected_networks_for_test = protected_networks._parse_cidr_list("10.0.0.0/24", "SYNTHETIC_TEST_FIXTURE")
+    for module in (
+        performance_pipeline, ingestion, botnet_detection, ddos_detection, dns_detection,
+        encrypted_traffic, exfiltration_detection, recon_detection,
+    ):
+        monkeypatch.setattr(module, "get_protected_network_configuration", lambda: protected_networks_for_test, raising=False)
+    monkeypatch.setattr(replay, "classify_packet_direction", lambda source, destination: classify_packet_direction(
+        source, destination, protected_networks_for_test,
+    ))
     monkeypatch.setattr(performance_service.pcap_replay, "task", None)
     monkeypatch.setattr(performance_service.live_capture, "performance_snapshot", lambda: {
         "status": "STOPPED", "capture_session_id": None, "captured": 0, "processed": 0,
@@ -280,6 +296,277 @@ def test_synthetic_benchmark_persists_hash_flow_rate_and_unavailable_pipeline_st
     assert run["results"]["proposal_targets"]["live_nic_line_rate"]["status"] == "NOT_MEASURED"
 
 
+@pytest.mark.parametrize("capture_format", ["PCAP", "PCAPNG"])
+def test_synthetic_pipeline_capture_writer_produces_parseable_timestamped_packets(tmp_path, capture_format):
+    profile = SyntheticWorkloadPayload.model_validate({
+        "workload_id": f"pipeline-{capture_format.lower()}", "random_seed": 8128,
+        "flow_count": 4, "packets_per_flow": 2,
+        "protocol_weights": {"TCP": 1, "UDP": 1},
+        "application_weights": {"DNS": 1, "TLS": 1, "QUIC": 1, "GENERIC": 1},
+        "packet_size_min_bytes": 64, "packet_size_max_bytes": 1400,
+        "capture_format": capture_format, "packet_interval_microseconds": 25_000,
+    })
+    path = tmp_path / f"generated.{capture_format.lower()}"
+    metadata = write_synthetic_capture(profile, path)
+
+    reader = ingestion.PcapReader(str(path))
+    try:
+        packets = list(reader)
+    finally:
+        reader.close()
+    timestamps = [float(packet.time) for packet in packets]
+    assert len(packets) == 8
+    assert metadata["packet_count"] == 8
+    assert metadata["flow_count_generated"] == 4
+    assert metadata["provenance"] == "SYNTHETIC_BENCHMARK"
+    assert metadata["packet_transmission"] == "NONE"
+    assert timestamps == sorted(timestamps)
+    assert timestamps[-1] - timestamps[0] == pytest.approx(7 * 0.025)
+    assert set(metadata["protocol_distribution"]).issubset({"TCP", "UDP", "ICMP", "OTHER"})
+
+
+def test_pipeline_benchmark_measures_existing_ingestion_and_replay_without_operational_writes(performance_client):
+    client, factory, _, _, _ = performance_client
+    _configure(client)
+    profile = {
+        "workload_id": "phase-7-1-small-pipeline", "random_seed": 173,
+        "flow_count": 4, "packets_per_flow": 2,
+        "protocol_weights": {"TCP": 1, "UDP": 1},
+        "packet_size_min_bytes": 64, "packet_size_max_bytes": 512,
+        "capture_format": "PCAP", "packet_interval_microseconds": 20_000,
+    }
+    response = client.post(f"{PREFIX}/benchmarks", json={
+        "source_classification": "SYNTHETIC_PIPELINE_BENCHMARK",
+        "feature_code": "END_TO_END",
+        "stages": ["PCAP_PARSER", "FEATURE1_INGESTION", "FEATURE2_EXTRACTION"],
+        "record_limit": 8, "duration_seconds": 5, "synthetic_workload": profile,
+    })
+    assert response.status_code == 202, response.text
+    run = _wait_for_run(client, response.json()["run_id"], timeout=15)
+    assert run["state"] == "COMPLETED", run["errors"]
+    assert run["source_classification"] == "SYNTHETIC_PIPELINE_BENCHMARK"
+    assert run["results"]["provenance"]["network_access"] == "NONE"
+    assert run["results"]["provenance"]["packet_transmission"] == "NONE"
+    assert len(run["results"]["provenance"]["capture_sha256"]) == 64
+    stages = run["results"]["stages"]
+    assert stages["pcap_parser"]["processed_records"] == 8
+    assert stages["feature1_ingestion"]["processed_records"] == 8, stages
+    assert stages["feature1_ingestion"]["state"] == "MEASURED"
+    assert stages["feature2_extraction"]["processed_records"] == 8
+    assert stages["feature2_feature1_path"]["processed_records"] == 8
+    assert stages["replay"]["processed_records"] == 8
+    assert stages["replay"]["duration_seconds"] is not None
+    assert stages["detection_engines"]["FEATURE3"]["state"] == "NOT_SELECTED"
+    assert run["results"]["stage_coverage"]["full_pipeline_claim_allowed"] is False
+    assert run["results"]["end_to_end"]["packets_processed"] is None
+
+    db = factory()
+    try:
+        assert db.query(TrafficCapture).count() == 0
+    finally:
+        db.close()
+
+
+def test_uploaded_real_pcap_pipeline_runs_actual_stages_in_isolated_storage(performance_client, tmp_path):
+    client, factory, _, _, _ = performance_client
+    _configure(client)
+    profile = SyntheticWorkloadPayload.model_validate({
+        "workload_id": "phase71-upload-source", "random_seed": 173,
+        "flow_count": 4, "packets_per_flow": 2,
+        "protocol_weights": {"TCP": 1, "UDP": 1},
+        "packet_size_min_bytes": 64, "packet_size_max_bytes": 512,
+        "capture_format": "PCAPNG",
+    })
+    source_path = tmp_path / "uploaded-source.pcapng"
+    write_synthetic_capture(profile, source_path)
+    request_json = {
+        "source_classification": "REAL_PCAP_PIPELINE", "feature_code": "END_TO_END",
+        "stages": ["PCAP_PARSER", "FEATURE1_INGESTION", "FEATURE2_EXTRACTION", "END_TO_END_REPLAY"],
+        "record_limit": 8, "duration_seconds": 5,
+    }
+    with source_path.open("rb") as capture_file:
+        response = client.post(f"{PREFIX}/benchmarks/pcap", data={"request_json": json.dumps(request_json)},
+                               files={"file": ("actual-upload.pcapng", capture_file, "application/octet-stream")})
+    assert response.status_code == 202, response.text
+    run = _wait_for_run(client, response.json()["run_id"], timeout=15)
+    assert run["state"] == "COMPLETED", run["errors"]
+    assert run["source_classification"] == "REAL_PCAP_PIPELINE"
+    assert run["request"].get("_uploaded_capture_path") is None
+    assert run["results"]["workload"]["source_mode"] == "REAL_PCAP_PIPELINE"
+    assert run["results"]["provenance"]["workload_source"] == "REAL_PCAP_PIPELINE"
+    assert run["results"]["provenance"]["capture_format"] == "PCAPNG"
+    assert run["results"]["provenance"]["capture_sha256"] == run["provenance"]["capture_sha256"]
+    stages = run["results"]["stages"]
+    assert stages["pcap_parser"]["processed_records"] == 8
+    assert stages["feature1_ingestion"]["processed_records"] == 8
+    assert stages["feature2_extraction"]["processed_records"] == 8
+    assert stages["replay"]["processed_records"] == 8
+    assert run["results"]["stage_coverage"]["full_pipeline_claim_allowed"] is False
+    db = factory()
+    try:
+        assert db.query(TrafficCapture).count() == 0
+        assert db.query(DdosDetectionAlert).count() == 0
+        persisted = db.get(PerformanceBenchmarkRun, run["run_id"])
+        assert "_uploaded_capture_path" not in persisted.request_json
+    finally:
+        db.close()
+
+
+def test_uploaded_real_pcap_record_limit_rejects_before_feature_processing(performance_client, tmp_path):
+    client, factory, _, _, _ = performance_client
+    _configure(client)
+    profile = SyntheticWorkloadPayload.model_validate({
+        "workload_id": "phase71-limit-source", "random_seed": 3,
+        "flow_count": 2, "packets_per_flow": 2, "protocol_weights": {"TCP": 1},
+        "packet_size_min_bytes": 64, "packet_size_max_bytes": 128,
+    })
+    source_path = tmp_path / "limit-source.pcap"
+    write_synthetic_capture(profile, source_path)
+    request_json = {
+        "source_classification": "REAL_PCAP_PIPELINE", "feature_code": "END_TO_END",
+        "stages": ["PCAP_PARSER", "FEATURE1_INGESTION"], "record_limit": 3,
+        "duration_seconds": 5,
+    }
+    with source_path.open("rb") as capture_file:
+        response = client.post(f"{PREFIX}/benchmarks/pcap", data={"request_json": json.dumps(request_json)},
+                               files={"file": ("too-many.pcap", capture_file, "application/octet-stream")})
+    assert response.status_code == 202, response.text
+    run = _wait_for_run(client, response.json()["run_id"], timeout=15)
+    assert run["state"] == "FAILED"
+    assert any("record_limit (3)" in error for error in run["errors"])
+    db = factory()
+    try:
+        assert db.query(TrafficCapture).count() == 0
+    finally:
+        db.close()
+
+
+def test_pipeline_benchmark_uses_configured_feature3_engine_and_preserves_test_provenance(performance_client):
+    client, factory, _, _, _ = performance_client
+    _configure(client)
+    payload = {
+        "observation_windows_seconds": [1], "alert_cooldown_seconds": 0,
+        "deduplication_scope": "destination_category", "metrics_publish_interval_packets": 1,
+        "volumetric": {
+            "enabled": True, "minimum_packets": 1_000_000, "severity": "LOW",
+            "minimum_packets_per_second": 1e12, "minimum_bytes_per_second": None,
+        },
+    }
+    db = factory()
+    try:
+        db.add(DdosDetectionConfig(
+            id=1, version=7, payload=payload, updated_by="phase71-test-admin",
+        ))
+        db.commit()
+    finally:
+        db.close()
+    profile = {
+        "workload_id": "phase71-feature3-fixture", "random_seed": 92,
+        "flow_count": 4, "packets_per_flow": 2,
+        "protocol_weights": {"TCP": 1}, "packet_size_min_bytes": 64,
+        "packet_size_max_bytes": 128, "direction_mode": "EXTERNAL_TO_PROTECTED",
+    }
+    response = client.post(f"{PREFIX}/benchmarks", json={
+        "source_classification": "SYNTHETIC_PIPELINE_BENCHMARK",
+        "feature_code": "END_TO_END", "stages": ["FEATURE3_DETECTION"],
+        "record_limit": 8, "duration_seconds": 5, "synthetic_workload": profile,
+    })
+    assert response.status_code == 202, response.text
+    run = _wait_for_run(client, response.json()["run_id"], timeout=15)
+    assert run["state"] == "COMPLETED", run["errors"]
+    result = run["results"]["stages"]["detection_engines"]["FEATURE3"]
+    assert result["state"] == "MEASURED"
+    assert result["configuration_version"] == 7
+    assert len(result["configuration_sha256"]) == 64
+    assert result["records_processed"] == 8
+    assert result["alerts_persisted"] == 0
+    assert run["results"]["provenance"]["workload_source"] == "SYNTHETIC_PIPELINE_BENCHMARK"
+    assert run["results"]["provenance"]["packet_transmission"] == "NONE"
+    db = factory()
+    try:
+        assert db.query(DdosDetectionAlert).count() == 0
+        assert db.query(TrafficCapture).count() == 0
+    finally:
+        db.close()
+
+
+def test_pipeline_comparison_requires_matching_workload_and_compares_actual_stage_metrics(performance_client):
+    _, factory, _, _, _ = performance_client
+    workload = {
+        "workload_id": "compare-pipeline", "random_seed": 11, "flow_count": 4,
+        "packets_per_flow": 2, "protocol_weights": {"TCP": 1},
+        "application_weights": {"GENERIC": 1}, "packet_size_min_bytes": 64,
+        "packet_size_max_bytes": 128, "warmup_records": 0, "capture_format": "PCAP",
+        "source_count": 1, "destination_count": 1, "direction_mode": "EXTERNAL",
+        "packet_interval_microseconds": 20_000,
+    }
+    request_json = {
+        "record_limit": 8, "duration_seconds": 5, "configuration": CONFIG,
+        "synthetic_workload": workload, "detector_configuration_snapshots": {},
+    }
+    db = factory()
+    try:
+        for run_id, capture_id, pps in (("pipeline-base", "unique-capture-a", 100.0),
+                                        ("pipeline-candidate", "unique-capture-b", 125.0)):
+            db.add(PerformanceBenchmarkRun(
+                run_id=run_id, source_classification="SYNTHETIC_PIPELINE_BENCHMARK",
+                capture_id=capture_id, feature_code="END_TO_END",
+                stages=["PCAP_PARSER", "END_TO_END_REPLAY"], state="COMPLETED",
+                requested_by="benchmark-admin@example.test", request_json=request_json,
+                provenance={"workload_source": "SYNTHETIC_BENCHMARK"}, environment={
+                    "system": "test", "machine": "test", "cpu_model": "test",
+                    "python": "3", "logical_cpu_count": 1, "application_revision": "test",
+                },
+                progress={"phase": "COMPLETED"}, results={
+                    "stages": {"replay": {"throughput_records_per_second": pps,
+                                           "processing_megabits_per_second": pps / 10}},
+                    "end_to_end": {"processing_packets_per_second": None,
+                                   "processing_megabits_per_second": None},
+                },
+                errors=[], warnings=[], cancelled=False,
+            ))
+        db.commit()
+        comparison = performance_service.PerformanceCoordinator.compare(db, "pipeline-base", "pipeline-candidate")
+        assert comparison["compatible"] is True
+        assert comparison["comparisons"]["pipeline_replay_packets_per_second"]["difference"] == 25.0
+        assert comparison["comparisons"]["pipeline_replay_megabits_per_second"]["candidate"] == 12.5
+    finally:
+        db.close()
+
+
+def test_uploaded_pipeline_comparison_uses_capture_digest_not_ephemeral_capture_id(performance_client):
+    _, factory, _, _, _ = performance_client
+    db = factory()
+    try:
+        for run_id, capture_id, digest in (
+            ("real-pcap-base", "ephemeral-a", "same-capture-sha256"),
+            ("real-pcap-candidate", "ephemeral-b", "same-capture-sha256"),
+            ("real-pcap-different", "ephemeral-c", "different-capture-sha256"),
+        ):
+            db.add(PerformanceBenchmarkRun(
+                run_id=run_id, source_classification="REAL_PCAP_PIPELINE", capture_id=capture_id,
+                feature_code="END_TO_END", stages=["PCAP_PARSER", "END_TO_END_REPLAY"],
+                state="COMPLETED", requested_by="benchmark-admin@example.test",
+                request_json={"record_limit": 8, "duration_seconds": 5, "configuration": CONFIG,
+                              "detector_configuration_snapshots": {}, "synthetic_workload": None,
+                              "_uploaded_capture_sha256": digest, "_uploaded_capture_size_bytes": 128},
+                provenance={"capture_sha256": digest}, environment={
+                    "system": "test", "machine": "test", "cpu_model": "test",
+                    "python": "3", "logical_cpu_count": 1, "application_revision": "test",
+                }, progress={"phase": "COMPLETED"}, results={
+                    "stages": {"replay": {"throughput_records_per_second": 80.0}},
+                    "end_to_end": {"processing_packets_per_second": 70.0},
+                }, errors=[], warnings=[], cancelled=False,
+            ))
+        db.commit()
+        comparable = performance_service.PerformanceCoordinator.compare(db, "real-pcap-base", "real-pcap-candidate")
+        mismatch = performance_service.PerformanceCoordinator.compare(db, "real-pcap-base", "real-pcap-different")
+        assert comparable["compatible"] is True
+        assert comparable["comparisons"]["end_to_end_packets_per_second"]["difference"] == 0.0
+        assert mismatch["compatible"] is False
+        assert "request_json" in mismatch["incompatibilities"]
+    finally:
+        db.close()
 def test_interrupted_queued_and_running_benchmarks_recover_as_failed_without_resume(performance_client):
     _, factory, _, _, _ = performance_client
     now = datetime.now(timezone.utc).replace(tzinfo=None)

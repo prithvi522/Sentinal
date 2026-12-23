@@ -1,12 +1,14 @@
-"""Bounded, explicit Feature 12 measurements; never starts a detection pipeline."""
+"""Bounded, administrator-triggered Feature 12 measurements and isolated offline pipelines."""
 from __future__ import annotations
 
 import hashlib
 import json
 import platform
 import os
+import shutil
 import statistics
 import subprocess
+import tempfile
 import threading
 import time
 import uuid
@@ -21,14 +23,14 @@ from sqlalchemy.orm import Session
 from app.core.config import settings
 from app.db.session import SessionLocal
 from app.models.ai_ml import AiMlAssessment, AiMlModelRegistry
-from app.models.botnet_detection import BotnetDetectionAlert
-from app.models.ddos_detection import DdosDetectionAlert
-from app.models.dns_detection import DnsDetectionAlert
-from app.models.encrypted_traffic import EncryptedTrafficAlert, EncryptedTrafficObservation
-from app.models.exfiltration_detection import ExfiltrationDetectionAlert, ExfiltrationFlowObservation, ExfiltrationDetectionRun
-from app.models.incident_management import IncidentEvidence, ManagedIncident
+from app.models.botnet_detection import BotnetDetectionAlert, BotnetDetectionConfig
+from app.models.ddos_detection import DdosDetectionAlert, DdosDetectionConfig
+from app.models.dns_detection import DnsDetectionAlert, DnsDetectionConfig
+from app.models.encrypted_traffic import EncryptedTrafficAlert, EncryptedTrafficObservation, EncryptedTrafficConfig
+from app.models.exfiltration_detection import ExfiltrationDetectionAlert, ExfiltrationFlowObservation, ExfiltrationDetectionRun, ExfiltrationDetectionConfig
+from app.models.incident_management import IncidentCorrelationPolicy, IncidentEvidence, ManagedIncident
 from app.models.performance_evaluation import PerformanceBenchmarkConfiguration, PerformanceBenchmarkRun
-from app.models.recon_detection import ReconDetectionAlert
+from app.models.recon_detection import ReconDetectionAlert, ReconDetectionConfig
 from app.models.threat_intelligence_ioc import ThreatIntelCorrelationJob
 from app.models.traffic_capture import TrafficCapture
 from app.schemas.performance_evaluation import BenchmarkConfigurationPayload, BenchmarkStartRequest
@@ -376,11 +378,35 @@ def _active_detection_workers() -> list[str]:
     return [feature for feature, task in handles.items() if task is not None and not task.done()]
 
 
+def _pipeline_configuration_snapshots(db: Session) -> dict[str, Any]:
+    models = {
+        "FEATURE3": DdosDetectionConfig, "FEATURE4": ReconDetectionConfig,
+        "FEATURE5": BotnetDetectionConfig, "FEATURE6": DnsDetectionConfig,
+        "FEATURE7": EncryptedTrafficConfig, "FEATURE8": ExfiltrationDetectionConfig,
+        "FEATURE11": IncidentCorrelationPolicy,
+    }
+    snapshots: dict[str, Any] = {}
+    for feature, model in models.items():
+        row = db.get(model, 1)
+        if row is None:
+            continue
+        payload = row.payload
+        snapshots[feature] = {
+            "version": row.version, "payload": payload, "updated_by": row.updated_by,
+            "updated_at": row.updated_at.isoformat() if row.updated_at else None,
+            "sha256": hashlib.sha256(json.dumps(
+                payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+            ).encode("utf-8")).hexdigest(),
+        }
+    return snapshots
+
+
 class PerformanceCoordinator:
     def __init__(self) -> None:
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="sih-performance")
         self._lock = threading.RLock()
         self._cancel: dict[str, threading.Event] = {}
+        self._upload_directories: dict[str, tempfile.TemporaryDirectory[str]] = {}
         self._closed = False
 
     def active_run_id(self) -> str | None:
@@ -442,7 +468,95 @@ class PerformanceCoordinator:
         run.updated_at = _utcnow()
         db.commit()
 
+    def _execute_pipeline_benchmark(self, run_id: str, cancelled: threading.Event) -> None:
+        db = SessionLocal()
+        try:
+            run = db.get(PerformanceBenchmarkRun, run_id)
+            if run is None:
+                return
+            run.state = "RUNNING"
+            run.started_at = _utcnow()
+            run.progress = {"phase": ("VALIDATING_UPLOADED_CAPTURE" if run.source_classification == "REAL_PCAP_PIPELINE"
+                                      else "GENERATING_SYNTHETIC_CAPTURE"), "records_processed": 0,
+                            "records_total": run.request_json.get("record_limit"), "percent": 0}
+            request_json = dict(run.request_json)
+            capture_id = run.capture_id or uuid.uuid4().hex
+            requested_by = run.requested_by
+            duration_limit = int(run.request_json["duration_seconds"])
+            config = BenchmarkConfigurationPayload.model_validate(run.request_json["configuration"])
+            run.capture_id = capture_id
+            run.provenance = {**(run.provenance or {}), "capture_id": capture_id,
+                              "detector_configuration_versions": {
+                                  feature: {"version": value.get("version"), "sha256": value.get("sha256")}
+                                  for feature, value in (request_json.get("detector_configuration_snapshots") or {}).items()
+                              }}
+            run.updated_at = _utcnow()
+            db.commit()
+        finally:
+            db.close()
+
+        try:
+            from app.services.performance_pipeline import execute_pipeline_benchmark
+            outcome = execute_pipeline_benchmark(
+                run_id=run_id, capture_id=capture_id, requested_by=requested_by,
+                request_json=request_json, cancelled=cancelled,
+                maximum_duration_seconds=min(duration_limit, config.maximum_duration_seconds),
+                maximum_capture_bytes=int(settings.max_pcap_size_bytes),
+            )
+            final_state = outcome.get("state") or "COMPLETED"
+        except Exception as exc:
+            outcome = {"results": None, "errors": [f"{type(exc).__name__}: {exc}"[:1000]],
+                       "warnings": [], "provenance": {}}
+            final_state = "FAILED"
+
+        db = SessionLocal()
+        try:
+            run = db.get(PerformanceBenchmarkRun, run_id)
+            if run is None:
+                return
+            completed_at = _utcnow()
+            request_json = dict(run.request_json or {})
+            for private_key in ("_uploaded_capture_path", "_uploaded_capture_file_name",
+                                "_uploaded_capture_sha256", "_uploaded_capture_size_bytes"):
+                request_json.pop(private_key, None)
+            run.request_json = request_json
+            run.state = final_state
+            run.cancelled = final_state == "CANCELLED"
+            run.results = outcome.get("results")
+            run.errors = list(outcome.get("errors") or [])
+            run.warnings = list(outcome.get("warnings") or [])
+            run.provenance = {**(run.provenance or {}), **(outcome.get("provenance") or {})}
+            run.completed_at = completed_at
+            run.updated_at = completed_at
+            run.progress = {"phase": final_state,
+                            "records_processed": (run.results or {}).get("end_to_end", {}).get("packets_processed"),
+                            "records_total": run.request_json.get("record_limit"),
+                            "percent": 100 if final_state in {"COMPLETED", "CANCELLED", "FAILED"} else None,
+                            "updated_at": _iso(completed_at)}
+            db.commit()
+        except Exception:
+            db.rollback()
+            raise
+        finally:
+            db.close()
+
     def _execute(self, run_id: str, cancelled: threading.Event) -> None:
+        db = SessionLocal()
+        pipeline_run = db.get(PerformanceBenchmarkRun, run_id)
+        is_pipeline_run = pipeline_run is not None and pipeline_run.source_classification in {
+            "SYNTHETIC_PIPELINE_BENCHMARK", "REAL_PCAP_PIPELINE",
+        }
+        db.close()
+        if is_pipeline_run:
+            try:
+                self._execute_pipeline_benchmark(run_id, cancelled)
+            finally:
+                with self._lock:
+                    self._cancel.pop(run_id, None)
+                    upload_directory = self._upload_directories.pop(run_id, None)
+                if upload_directory is not None:
+                    upload_directory.cleanup()
+            return
         db = SessionLocal()
         try:
             run = db.get(PerformanceBenchmarkRun, run_id)
@@ -956,7 +1070,10 @@ class PerformanceCoordinator:
             },
         }
 
-    def start(self, db: Session, user: Any, request: BenchmarkStartRequest) -> dict[str, Any]:
+    def start(
+        self, db: Session, user: Any, request: BenchmarkStartRequest,
+        uploaded_capture: tuple[Path, str, str, int] | None = None,
+    ) -> dict[str, Any]:
         config_payload, config_version, config_errors = self.get_configuration(db)
         if config_payload is None:
             raise ValueError("A valid administrator benchmark configuration is required: " + "; ".join(config_errors))
@@ -981,6 +1098,8 @@ class PerformanceCoordinator:
         provenance: dict[str, Any] = {"classification_basis": request.source_classification}
         source_classification = request.source_classification
         capture_id = request.capture_id
+        detector_configuration_snapshots: dict[str, Any] = {}
+        run_temp_directory: tempfile.TemporaryDirectory[str] | None = None
         if source_classification in {"REAL_PCAP", "REAL_PCAPNG"}:
             start = time.perf_counter_ns()
             capture = db.get(TrafficCapture, capture_id)
@@ -1021,18 +1140,79 @@ class PerformanceCoordinator:
                                "random_seed": request.synthetic_workload.random_seed,
                                "network_access": "none", "packet_transmission": "none",
                                "measurement_stages": list(request.stages)})
+        elif source_classification == "SYNTHETIC_PIPELINE_BENCHMARK":
+            if request.synthetic_workload is None:
+                raise ValueError("SYNTHETIC_PIPELINE_BENCHMARK requires an explicit bounded synthetic_workload profile")
+            if ingestion.PcapReader is None:
+                raise ValueError(ingestion.PARSER_INITIALIZATION_ERROR or "Scapy PCAP parser is unavailable")
+            profile = request.synthetic_workload
+            if profile.direction_mode != "EXTERNAL":
+                protected = get_protected_network_configuration()
+                if not protected.valid or not protected.networks:
+                    raise ValueError("A protected direction workload requires configured and valid protected network CIDRs")
+            detector_configuration_snapshots = _pipeline_configuration_snapshots(db)
+            capture_id = uuid.uuid4().hex
+            provenance.update({
+                "workload_id": profile.workload_id, "workload_source": "SYNTHETIC_BENCHMARK",
+                "capture_format": profile.capture_format, "random_seed": profile.random_seed,
+                "measurement_stages": list(request.stages), "network_access": "none",
+                "packet_transmission": "none", "isolated_detector_database": True,
+                "detector_configuration_versions": {
+                    feature: {"version": value.get("version"), "sha256": value.get("sha256")}
+                    for feature, value in detector_configuration_snapshots.items()
+                },
+            })
+        elif source_classification == "REAL_PCAP_PIPELINE":
+            if uploaded_capture is None:
+                raise ValueError("REAL_PCAP_PIPELINE requires an uploaded PCAP or PCAPNG file")
+            if ingestion.PcapReader is None:
+                raise ValueError(ingestion.PARSER_INITIALIZATION_ERROR or "Scapy PCAP parser is unavailable")
+            source_path, file_name, file_sha256, file_size = uploaded_capture
+            suffix = Path(file_name).suffix.lower()
+            if suffix not in {".pcap", ".pcapng"}:
+                raise ValueError("Uploaded pipeline input must be a .pcap or .pcapng file")
+            if file_size <= 0 or file_size > int(settings.max_pcap_size_bytes):
+                raise ValueError("Uploaded capture is empty or exceeds the configured upload size limit")
+            if not source_path.is_file():
+                raise ValueError("Uploaded capture temporary file is unavailable")
+            run_temp_directory = tempfile.TemporaryDirectory(prefix="sentinel-feature12-upload-")
+            stored_path = Path(run_temp_directory.name) / f"input{suffix}"
+            try:
+                shutil.copyfile(source_path, stored_path)
+            except Exception:
+                run_temp_directory.cleanup()
+                raise
+            detector_configuration_snapshots = _pipeline_configuration_snapshots(db)
+            capture_id = uuid.uuid4().hex
+            provenance.update({
+                "workload_source": "REAL_PCAP_UPLOAD", "file_name": Path(file_name).name[:255],
+                "capture_format": suffix[1:].upper(), "file_size_bytes": file_size,
+                "capture_sha256": file_sha256, "network_access": "none",
+                "packet_transmission": "none", "isolated_detector_database": True,
+                "detector_configuration_versions": {
+                    feature: {"version": value.get("version"), "sha256": value.get("sha256")}
+                    for feature, value in detector_configuration_snapshots.items()
+                },
+            })
         else:
             capture_id = None
             provenance.update({"fixture_kind": "deterministic metadata records processed by an isolated StreamingFeatureExtractor",
                                "network_access": "none", "packet_transmission": "none"})
         run_id = uuid.uuid4().hex
+        internal_request = {**request.model_dump(mode="json"), "configuration_version": config_version,
+                            "configuration": config_payload.model_dump(mode="json"),
+                            "detector_configuration_snapshots": detector_configuration_snapshots,
+                            "record_limit": request.record_limit, "duration_seconds": request.duration_seconds}
+        if source_classification == "REAL_PCAP_PIPELINE":
+            internal_request.update({"_uploaded_capture_path": str(stored_path),
+                                     "_uploaded_capture_file_name": Path(file_name).name[:255],
+                                     "_uploaded_capture_sha256": file_sha256,
+                                     "_uploaded_capture_size_bytes": file_size})
         run = PerformanceBenchmarkRun(
             run_id=run_id, source_classification=source_classification, capture_id=capture_id,
             feature_code=request.feature_code, stages=request.stages, state="FAILED" if source_classification == "SOURCE_UNVERIFIED" else "QUEUED",
             requested_by=user.email,
-            request_json={**request.model_dump(mode="json"), "configuration_version": config_version,
-                          "configuration": config_payload.model_dump(mode="json"),
-                          "record_limit": request.record_limit, "duration_seconds": request.duration_seconds},
+            request_json=internal_request,
             provenance={**provenance, "run_insert_ms": None}, environment=_environment(),
             progress={"phase": "FAILED" if source_classification == "SOURCE_UNVERIFIED" else "QUEUED",
                       "records_processed": 0, "records_total": request.record_limit, "percent": 0},
@@ -1041,13 +1221,27 @@ class PerformanceCoordinator:
             completed_at=_utcnow() if source_classification == "SOURCE_UNVERIFIED" else None,
         )
         insert_started = time.perf_counter_ns()
-        db.add(run)
-        db.flush()
-        run.provenance = {**provenance, "run_insert_ms": (time.perf_counter_ns() - insert_started) / 1_000_000,
-                          "configuration_version": config_version}
-        db.commit()
+        try:
+            db.add(run)
+            db.flush()
+            run.provenance = {**provenance, "run_insert_ms": (time.perf_counter_ns() - insert_started) / 1_000_000,
+                              "configuration_version": config_version}
+            db.commit()
+        except Exception:
+            db.rollback()
+            if run_temp_directory is not None:
+                run_temp_directory.cleanup()
+            raise
+        if source_classification == "REAL_PCAP_PIPELINE":
+            assert run_temp_directory is not None
+            with self._lock:
+                self._upload_directories[run_id] = run_temp_directory
         initial_response = self.public_run(run)
         if source_classification != "SOURCE_UNVERIFIED" and not self.submit(run_id):
+            with self._lock:
+                upload_directory = self._upload_directories.pop(run_id, None)
+            if upload_directory is not None:
+                upload_directory.cleanup()
             run = db.get(PerformanceBenchmarkRun, run_id)
             run.state = "FAILED"
             run.errors = ["Benchmark worker could not be scheduled because the coordinator is busy or shutting down."]
@@ -1080,9 +1274,16 @@ class PerformanceCoordinator:
 
     @staticmethod
     def public_run(row: PerformanceBenchmarkRun) -> dict[str, Any]:
+        public_request = dict(row.request_json or {})
+        # Feature configurations are admin-only; stage results and config digests
+        # remain visible to analyst readers without exposing threshold payloads.
+        public_request.pop("detector_configuration_snapshots", None)
+        for private_key in ("_uploaded_capture_path", "_uploaded_capture_file_name",
+                            "_uploaded_capture_sha256", "_uploaded_capture_size_bytes"):
+            public_request.pop(private_key, None)
         return {"run_id": row.run_id, "source_classification": row.source_classification,
                 "capture_id": row.capture_id, "feature_code": row.feature_code, "stages": row.stages,
-                "state": row.state, "requested_by": row.requested_by, "request": row.request_json,
+                "state": row.state, "requested_by": row.requested_by, "request": public_request,
                 "provenance": row.provenance, "environment": row.environment, "progress": row.progress,
                 "results": row.results, "errors": row.errors, "warnings": row.warnings,
                 "cancelled": row.cancelled, "started_at": _iso(row.started_at),
@@ -1114,9 +1315,19 @@ class PerformanceCoordinator:
         mismatches = []
         for field in comparable_fields:
             left, right = getattr(baseline, field), getattr(candidate, field)
+            if field == "capture_id" and baseline.source_classification in {
+                "SYNTHETIC_BENCHMARK", "SYNTHETIC_PIPELINE_BENCHMARK", "REAL_PCAP_PIPELINE", "SYNTHETIC_FIXTURE",
+            }:
+                continue
             if field == "request_json":
-                left = {key: left.get(key) for key in ("record_limit", "duration_seconds", "configuration")}
-                right = {key: right.get(key) for key in ("record_limit", "duration_seconds", "configuration")}
+                comparison_keys = (
+                    "record_limit", "duration_seconds", "configuration",
+                    "synthetic_workload", "detector_configuration_snapshots",
+                )
+                if baseline.source_classification == "REAL_PCAP_PIPELINE":
+                    comparison_keys = (*comparison_keys, "_uploaded_capture_sha256", "_uploaded_capture_size_bytes")
+                left = {key: left.get(key) for key in comparison_keys}
+                right = {key: right.get(key) for key in comparison_keys}
             if field == "environment":
                 left = {key: left.get(key) for key in ("system", "machine", "cpu_model", "python", "logical_cpu_count", "application_revision")}
                 right = {key: right.get(key) for key in ("system", "machine", "cpu_model", "python", "logical_cpu_count", "application_revision")}
@@ -1127,7 +1338,7 @@ class PerformanceCoordinator:
             node: Any = run.results
             for key in path:
                 node = node.get(key) if isinstance(node, dict) else None
-            value = node.get("value") if isinstance(node, dict) else None
+            value = node.get("value") if isinstance(node, dict) else node
             return float(value) if isinstance(value, (float, int)) else None
         metric_paths = {
             "processing_packets_per_second": ("packet_processing", "processing_packets_per_second"),
@@ -1139,6 +1350,23 @@ class PerformanceCoordinator:
             "cpu_utilization_percent": ("resources", "cpu_utilization"),
             "process_memory_peak_bytes": ("resources", "process_memory_peak_sampled"),
         }
+        if baseline.source_classification in {"SYNTHETIC_PIPELINE_BENCHMARK", "REAL_PCAP_PIPELINE"}:
+            metric_paths.update({
+                "pipeline_replay_packets_per_second": ("stages", "replay", "throughput_records_per_second"),
+                "pipeline_replay_megabits_per_second": ("stages", "replay", "processing_megabits_per_second"),
+                "end_to_end_packets_per_second": ("end_to_end", "processing_packets_per_second"),
+                "end_to_end_megabits_per_second": ("end_to_end", "processing_megabits_per_second"),
+            })
+            for stage_name in sorted(set((baseline.results or {}).get("stages", {})).intersection(
+                (candidate.results or {}).get("stages", {}),
+            )):
+                base_stage = (baseline.results or {}).get("stages", {}).get(stage_name)
+                candidate_stage = (candidate.results or {}).get("stages", {}).get(stage_name)
+                if isinstance(base_stage, dict) and isinstance(candidate_stage, dict):
+                    metric_paths[f"{stage_name}_records_per_second"] = (
+                        "stages", stage_name, "throughput_records_per_second",
+                    )
+                    metric_paths[f"{stage_name}_latency_p50_ms"] = ("stages", stage_name, "latency", "p50_ms")
         comparisons = {}
         for name, path in metric_paths.items():
             left = measure_value(baseline, path); right = measure_value(candidate, path)

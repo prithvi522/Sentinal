@@ -18,7 +18,8 @@ from typing import Any, Iterable
 from pydantic import ValidationError
 from sqlalchemy.exc import IntegrityError
 
-from app.db.session import SessionLocal
+from app.db.session import SessionLocal as _default_session_factory, contextual_session_factory
+SessionLocal = contextual_session_factory(_default_session_factory)
 from app.models.recon_detection import ReconDetectionAlert, ReconDetectionConfig
 from app.models.threat_event import ThreatEvent
 from app.schemas.recon_detection import ReconConfigurationPayload

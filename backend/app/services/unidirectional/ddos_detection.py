@@ -16,7 +16,8 @@ from typing import Any, Iterable
 from pydantic import ValidationError
 from sqlalchemy.exc import IntegrityError
 
-from app.db.session import SessionLocal
+from app.db.session import SessionLocal as _default_session_factory, contextual_session_factory
+SessionLocal = contextual_session_factory(_default_session_factory)
 from app.models.ddos_detection import DdosDetectionAlert, DdosDetectionConfig
 from app.models.threat_event import ThreatEvent
 from app.models.unidirectional import UnidirectionalAlert
@@ -384,6 +385,9 @@ class DdosDetectionEngine:
                 "unknown_direction_packets": 0,
                 "target_state_capacity_drops": 0,
                 "processing_errors": 0,
+                "processing_latency_ms_total": 0.0,
+                "processing_latency_ms_max": 0.0,
+                "processing_latency_count": 0,
                 "last_processing_error": None,
                 "alerts_generated": 0,
                 "alerts_updated": 0,
@@ -590,6 +594,7 @@ class DdosDetectionEngine:
                     continue
                 await wake_event.wait()
                 continue
+            processing_started = time.perf_counter()
             try:
                 await self._process_queued_item(item)
             except asyncio.CancelledError:
@@ -599,6 +604,12 @@ class DdosDetectionEngine:
                 metric["processing_errors"] += 1
                 metric["last_processing_error"] = f"{type(exc).__name__}: {exc}"[:300]
             finally:
+                metrics = self._metrics.get(item["source_type"])
+                if metrics is not None:
+                    elapsed_ms = max(0.0, (time.perf_counter() - processing_started) * 1000)
+                    metrics["processing_latency_ms_total"] += elapsed_ms
+                    metrics["processing_latency_ms_max"] = max(metrics["processing_latency_ms_max"], elapsed_ms)
+                    metrics["processing_latency_count"] += 1
                 self.queue.task_done()
 
     async def _process_queued_item(self, item: dict[str, Any]) -> None:

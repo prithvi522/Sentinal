@@ -16,7 +16,8 @@ from typing import Any, Iterable
 from pydantic import ValidationError
 from sqlalchemy import desc, select
 
-from app.db.session import SessionLocal
+from app.db.session import SessionLocal as _default_session_factory, contextual_session_factory
+SessionLocal = contextual_session_factory(_default_session_factory)
 from app.models.encrypted_traffic import (
     EncryptedFingerprintIntelligence, EncryptedTrafficAlert, EncryptedTrafficConfig,
     EncryptedTrafficObservation,

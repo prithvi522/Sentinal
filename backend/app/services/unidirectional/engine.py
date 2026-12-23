@@ -4,7 +4,8 @@ import asyncio, hashlib, math, time, uuid
 from collections import Counter, deque
 from datetime import datetime, timezone
 from typing import Any
-from app.db.session import SessionLocal
+from app.db.session import SessionLocal as _default_session_factory, contextual_session_factory
+SessionLocal = contextual_session_factory(_default_session_factory)
 from app.models.threat_event import ThreatEvent
 from app.models.unidirectional import NetworkBaseline, UnidirectionalAlert, UnidirectionalFlow
 from app.services.websocket_manager import ConnectionManager

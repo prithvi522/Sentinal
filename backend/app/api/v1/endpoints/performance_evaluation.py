@@ -2,19 +2,22 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import importlib.util
 import io
 import json
+import tempfile
 from datetime import datetime
 from html import escape
 from pathlib import Path
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile, status
 from fastapi.responses import Response
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
+from app.core.config import settings
 from app.api.deps import require_role
 from app.db.session import get_db
 from app.models.performance_evaluation import PerformanceBenchmarkRun
@@ -101,14 +104,18 @@ def performance_status(db: Session = Depends(get_db), user: User = Depends(reade
                              "capture_session_id": live.get("capture_session_id")},
             "synthetic_fixture": "ISOLATED_FEATURE2_EXTRACTOR_ONLY",
             "synthetic_benchmark": "BOUNDED_REPRODUCIBLE_ISOLATED_FEATURE2_WORKLOAD",
+            "synthetic_pipeline_benchmark": "BOUNDED_GENERATED_PCAP_THROUGH_ISOLATED_FEATURE1_REPLAY_AND_CONFIGURED_DETECTORS",
+            "real_pcap_pipeline": "BOUNDED_UPLOADED_PCAP_THROUGH_ISOLATED_FEATURE1_REPLAY_AND_CONFIGURED_DETECTORS",
             "isolated_test": "TESTS_ONLY_NOT_A_PRODUCTION_BENCHMARK_SOURCE",
         },
         "capabilities": {"metadata_scan": metadata_storage_exists,
                           "feature2_extraction": True,
                           "synthetic_benchmark": True,
+                          "synthetic_pipeline_benchmark": ingestion.PcapReader is not None,
+                          "real_pcap_pipeline": ingestion.PcapReader is not None,
                           "live_capture_snapshot": live.get("status") in {"WAITING_FOR_TRAFFIC", "RECEIVING", "LIVE", "DEGRADED"},
                           "pdf_export": importlib.util.find_spec("reportlab") is not None},
-        "measurement_policy": "Missing counters and timings remain UNAVAILABLE; no detection engine is executed by this module.",
+        "measurement_policy": "Missing counters and timings remain UNAVAILABLE; explicit pipeline runs execute selected existing detector engines in isolated per-run SQLite only.",
     }
 
 
@@ -169,6 +176,60 @@ def start_benchmark(request: BenchmarkStartRequest, db: Session = Depends(get_db
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
+@router.post("/benchmarks/pcap", status_code=status.HTTP_202_ACCEPTED)
+async def start_uploaded_pcap_benchmark(
+    file: UploadFile = File(...), request_json: str = Form(..., max_length=32_000),
+    db: Session = Depends(get_db), user: User = Depends(administrator),
+):
+    """Run an uploaded offline capture through the isolated benchmark pipeline."""
+    try:
+        payload_data = json.loads(request_json)
+        request = BenchmarkStartRequest.model_validate(payload_data)
+    except (json.JSONDecodeError, TypeError, ValueError) as exc:
+        raise HTTPException(status_code=422, detail=f"Invalid benchmark request_json: {exc}") from exc
+    if request.source_classification != "REAL_PCAP_PIPELINE":
+        raise HTTPException(status_code=422, detail="This upload endpoint requires REAL_PCAP_PIPELINE source classification")
+
+    filename = (file.filename or "").replace("\\", "/").rsplit("/", 1)[-1]
+    suffix = Path(filename).suffix.lower()
+    if suffix not in {".pcap", ".pcapng"}:
+        raise HTTPException(status_code=415, detail="Upload a .pcap or .pcapng file")
+    signature = await file.read(4)
+    await file.seek(0)
+    if not ingestion.is_supported_pcap_signature(signature):
+        raise HTTPException(status_code=415, detail="File signature is not PCAP or PCAPNG")
+    if ingestion.PcapReader is None:
+        raise HTTPException(status_code=503, detail=ingestion.PARSER_INITIALIZATION_ERROR or "PCAP parser is unavailable")
+
+    digest = hashlib.sha256()
+    file_size = 0
+    try:
+        with tempfile.TemporaryDirectory(prefix="sentinel-feature12-upload-stage-") as directory:
+            source_path = Path(directory) / f"capture{suffix}"
+            with source_path.open("xb") as output:
+                while chunk := await file.read(ingestion.UPLOAD_CHUNK_BYTES):
+                    file_size += len(chunk)
+                    if file_size > settings.max_pcap_size_bytes:
+                        raise HTTPException(status_code=413, detail="Capture exceeds the configured upload size limit")
+                    digest.update(chunk)
+                    output.write(chunk)
+            if file_size < 4:
+                raise HTTPException(status_code=415, detail="Capture file is empty or incomplete")
+            try:
+                return performance_coordinator.start(
+                    db, user, request,
+                    uploaded_capture=(source_path, filename, digest.hexdigest(), file_size),
+                )
+            except KeyError as exc:
+                raise HTTPException(status_code=404, detail=str(exc)) from exc
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+            except RuntimeError as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
+    finally:
+        await file.close()
+
+
 @router.post("/benchmarks/{run_id}/cancel")
 def cancel_benchmark(run_id: str, db: Session = Depends(get_db), _: User = Depends(administrator)):
     _get_run(db, run_id)
@@ -184,9 +245,10 @@ def benchmark_history(
     start: datetime | None = None, end: datetime | None = None,
     db: Session = Depends(get_db), _: User = Depends(reader),
 ):
-    if source and source not in {"REAL_PCAP", "REAL_PCAPNG", "LIVE_CAPTURE", "SYNTHETIC_BENCHMARK", "SYNTHETIC_FIXTURE", "ISOLATED_TEST", "SOURCE_UNVERIFIED"}:
+    if source and source not in {"REAL_PCAP", "REAL_PCAPNG", "REAL_PCAP_PIPELINE", "LIVE_CAPTURE", "SYNTHETIC_BENCHMARK",
+                                 "SYNTHETIC_PIPELINE_BENCHMARK", "SYNTHETIC_FIXTURE", "ISOLATED_TEST", "SOURCE_UNVERIFIED"}:
         raise HTTPException(status_code=422, detail="Unknown source classification")
-    if feature and feature not in {f"FEATURE{number}" for number in range(1, 12)}:
+    if feature and feature not in {*{f"FEATURE{number}" for number in range(1, 12)}, "END_TO_END"}:
         raise HTTPException(status_code=422, detail="Unknown feature code")
     if start and end and start > end:
         raise HTTPException(status_code=422, detail="start must be earlier than or equal to end")

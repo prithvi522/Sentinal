@@ -1,5 +1,9 @@
 from sqlalchemy import create_engine
-from sqlalchemy.orm import declarative_base, sessionmaker
+from contextlib import contextmanager
+from contextvars import ContextVar
+from typing import Callable, Iterator
+
+from sqlalchemy.orm import Session, declarative_base, sessionmaker
 
 from app.core.config import settings
 
@@ -15,6 +19,29 @@ engine_kwargs = {"connect_args": {"check_same_thread": False}} if is_sqlite else
 engine = create_engine(database_url, pool_pre_ping=True, **engine_kwargs)
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 Base = declarative_base()
+
+_session_factory_override: ContextVar[Callable[[], Session] | None] = ContextVar(
+    "sentinel_session_factory_override", default=None,
+)
+
+
+def contextual_session_factory(default_factory: Callable[[], Session]) -> Callable[[], Session]:
+    """Return a session factory that honors a context-local isolated override."""
+    def create_session() -> Session:
+        selected = _session_factory_override.get() or default_factory
+        return selected()
+
+    return create_session
+
+
+@contextmanager
+def bind_session_factory(factory: Callable[[], Session]) -> Iterator[None]:
+    """Bind sessions created in this execution context to an isolated database."""
+    token = _session_factory_override.set(factory)
+    try:
+        yield
+    finally:
+        _session_factory_override.reset(token)
 
 
 def get_db():

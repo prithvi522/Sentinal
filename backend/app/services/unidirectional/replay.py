@@ -69,8 +69,19 @@ class PcapReplayManager:
 
     ACTIVE_STATES = {"STARTING", "RUNNING", "PAUSED"}
 
-    def __init__(self, traffic_engine: Any) -> None:
+    def __init__(self, traffic_engine: Any, *, detectors: dict[str, Any] | None = None,
+                 ai_ml_engine: Any | None = None, include_ai_ml: bool = True,
+                 enabled_detectors: set[str] | None = None) -> None:
         self.engine = traffic_engine
+        self.detectors = detectors
+        self._selected_detectors: dict[str, Any] | None = None
+        self._explicit_ai_ml_engine = ai_ml_engine
+        self.ai_ml_engine = hybrid_ai_ml_engine if include_ai_ml and ai_ml_engine is None else ai_ml_engine
+        self.include_ai_ml = include_ai_ml
+        self.enabled_detectors = set(enabled_detectors) if enabled_detectors is not None else {
+            "feature_3", "feature_4", "feature_5", "feature_6", "feature_7", "feature_8",
+        }
+
         self.task: asyncio.Task | None = None
         self._resume_event: asyncio.Event | None = None
         self._file_path: Path | None = None
@@ -108,6 +119,10 @@ class PcapReplayManager:
         self._first_packet_epoch: float | None = None
         self._capture_timestamp_span: float | None = None
         self._processing_latency_sum_ms = self._processing_latency_max_ms = 0.0
+        self._pcap_parser_latency_samples_ms: list[float] = []
+        self._feature2_latency_samples_ms: list[float] = []
+        self._feature2_cpu_time_seconds = 0.0
+        self._detection_handoff_latency_samples_ms: list[float] = []
         self._queue_depth_max = 0
         self._cpu_started = 0.0
         self._cpu_finished: float | None = None
@@ -117,20 +132,50 @@ class PcapReplayManager:
         self._source_metrics_start: dict[str, float] = {}
         self._feature_records_truncated = False
 
+    def _engine(self, name: str) -> Any:
+        if self._selected_detectors is not None:
+            return self._selected_detectors[name]
+        if self.detectors is not None:
+            return self.detectors[name]
+        return {
+            "feature_3": ddos_detection_engine,
+            "feature_4": recon_detection_engine,
+            "feature_5": botnet_detection_engine,
+            "feature_6": dns_detection_engine,
+            "feature_7": encrypted_traffic_engine,
+            "feature_8": exfiltration_detection_engine,
+        }[name]
+
     def overview(self) -> dict[str, Any]:
         measurement_end = self._finished_monotonic if self._finished_monotonic is not None else time.monotonic()
         elapsed = max(0.0, measurement_end - self._started_monotonic) if self._started_monotonic else 0.0
         engine_metrics = self.engine.source_metrics["pcap_replay"]
-        ddos_metrics = ddos_detection_engine._metrics["PCAP_REPLAY"]
-        recon_status = recon_detection_engine.source_status("PCAP_REPLAY")
-        botnet_status = botnet_detection_engine.status()
+        ddos_engine = self._engine("feature_3")
+        recon_engine = self._engine("feature_4")
+        botnet_engine = self._engine("feature_5")
+        dns_engine = self._engine("feature_6")
+        encrypted_engine = self._engine("feature_7")
+        exfiltration_engine = self._engine("feature_8")
+        ddos_metrics = ddos_engine._metrics["PCAP_REPLAY"]
+        recon_status = recon_engine.source_status("PCAP_REPLAY")
+        botnet_status = botnet_engine.status()
         botnet_source = botnet_status.get("sources", {}).get("PCAP_REPLAY", {})
-        dns_status = dns_detection_engine.status()
+        dns_status = dns_engine.status()
         dns_source = dns_status.get("sources", {}).get("PCAP_REPLAY", {})
-        encrypted_status = encrypted_traffic_engine.status()
+        encrypted_status = encrypted_engine.status()
         encrypted_source = encrypted_status.get("sources", {}).get("PCAP_REPLAY", {})
-        exfiltration_status = exfiltration_detection_engine.status()
+        exfiltration_status = exfiltration_engine.status()
         exfiltration_source = exfiltration_status.get("sources", {}).get("PCAP_REPLAY", {})
+        if "feature_4" not in self.enabled_detectors:
+            recon_status = {"state": "NOT_SELECTED", "reason": "Detector stage was not requested."}
+        if "feature_5" not in self.enabled_detectors:
+            botnet_source = {"state": "NOT_SELECTED", "reason": "Detector stage was not requested."}
+        if "feature_6" not in self.enabled_detectors:
+            dns_source = {"state": "NOT_SELECTED", "reason": "Detector stage was not requested."}
+        if "feature_7" not in self.enabled_detectors:
+            encrypted_source = {"state": "NOT_SELECTED", "reason": "Detector stage was not requested."}
+        if "feature_8" not in self.enabled_detectors:
+            exfiltration_source = {"state": "NOT_SELECTED", "reason": "Detector stage was not requested."}
         if recon_status.get("capture_id") != self._run_id:
             recon_status = {
                 "state": (
@@ -406,6 +451,10 @@ class PcapReplayManager:
         self._first_packet_epoch = None
         self._capture_timestamp_span = None
         self._processing_latency_sum_ms = self._processing_latency_max_ms = 0.0
+        self._pcap_parser_latency_samples_ms.clear()
+        self._feature2_latency_samples_ms.clear()
+        self._feature2_cpu_time_seconds = 0.0
+        self._detection_handoff_latency_samples_ms.clear()
         self._queue_depth_max = self.engine.queue.qsize()
         self._cpu_started = time.process_time()
         self._cpu_finished = None
@@ -416,27 +465,55 @@ class PcapReplayManager:
         self._resume_event = asyncio.Event()
         self._resume_event.set()
         self._state = "RUNNING"
-        ddos_result = await ddos_detection_engine.start_source("PCAP_REPLAY", self._run_id)
-        self._ddos_started = bool(ddos_result.get("started"))
-        self._ddos_metrics_start = dict(ddos_detection_engine._metrics["PCAP_REPLAY"])
-        recon_result = await recon_detection_engine.start_source("PCAP_REPLAY", self._run_id)
-        self._recon_started = bool(recon_result.get("started"))
-        self._recon_start_reason = recon_result.get("reason")
-        botnet_result = await botnet_detection_engine.start_source("PCAP_REPLAY", self._run_id, self._run_id)
-        self._botnet_started = bool(botnet_result.get("started"))
-        self._botnet_start_reason = botnet_result.get("reason")
-        dns_result = await dns_detection_engine.start_source("PCAP_REPLAY", self._run_id, self._run_id)
-        self._dns_started = bool(dns_result.get("started"))
-        self._dns_start_reason = dns_result.get("reason")
-        encrypted_result = await encrypted_traffic_engine.start_source("PCAP_REPLAY", source_run_id=self._run_id, capture_id=self._run_id)
-        self._encrypted_started = bool(encrypted_result.get("started"))
-        self._encrypted_start_reason = encrypted_result.get("reason")
-        exfiltration_result = await exfiltration_detection_engine.start_source("PCAP_REPLAY", source_run_id=self._run_id, capture_id=self._run_id)
-        self._exfiltration_started = bool(exfiltration_result.get("started"))
-        self._exfiltration_start_reason = exfiltration_result.get("reason")
-        ai_ml_result = await hybrid_ai_ml_engine.start_source("PCAP_REPLAY", source_run_id=self._run_id, capture_id=self._run_id)
-        self._ai_ml_started = bool(ai_ml_result.get("started"))
-        self._ai_ml_start_reason = ai_ml_result.get("reason")
+        ddos_engine = self._engine("feature_3")
+        recon_engine = self._engine("feature_4")
+        botnet_engine = self._engine("feature_5")
+        dns_engine = self._engine("feature_6")
+        encrypted_engine = self._engine("feature_7")
+        exfiltration_engine = self._engine("feature_8")
+        if "feature_3" in self.enabled_detectors:
+            ddos_result = await ddos_engine.start_source("PCAP_REPLAY", self._run_id)
+            self._ddos_started = bool(ddos_result.get("started"))
+            self._ddos_metrics_start = dict(ddos_engine._metrics["PCAP_REPLAY"])
+        else:
+            self._recon_start_reason = "Detector stage was not requested."
+        if "feature_4" in self.enabled_detectors:
+            recon_result = await recon_engine.start_source("PCAP_REPLAY", self._run_id)
+            self._recon_started = bool(recon_result.get("started"))
+            self._recon_start_reason = recon_result.get("reason")
+        else:
+            self._recon_start_reason = "Detector stage was not requested."
+        if "feature_5" in self.enabled_detectors:
+            botnet_result = await botnet_engine.start_source("PCAP_REPLAY", self._run_id, self._run_id)
+            self._botnet_started = bool(botnet_result.get("started"))
+            self._botnet_start_reason = botnet_result.get("reason")
+        else:
+            self._botnet_start_reason = "Detector stage was not requested."
+        if "feature_6" in self.enabled_detectors:
+            dns_result = await dns_engine.start_source("PCAP_REPLAY", self._run_id, self._run_id)
+            self._dns_started = bool(dns_result.get("started"))
+            self._dns_start_reason = dns_result.get("reason")
+        else:
+            self._dns_start_reason = "Detector stage was not requested."
+        if "feature_7" in self.enabled_detectors:
+            encrypted_result = await encrypted_engine.start_source("PCAP_REPLAY", source_run_id=self._run_id, capture_id=self._run_id)
+            self._encrypted_started = bool(encrypted_result.get("started"))
+            self._encrypted_start_reason = encrypted_result.get("reason")
+        else:
+            self._encrypted_start_reason = "Detector stage was not requested."
+        if "feature_8" in self.enabled_detectors:
+            exfiltration_result = await exfiltration_engine.start_source("PCAP_REPLAY", source_run_id=self._run_id, capture_id=self._run_id)
+            self._exfiltration_started = bool(exfiltration_result.get("started"))
+            self._exfiltration_start_reason = exfiltration_result.get("reason")
+        else:
+            self._exfiltration_start_reason = "Detector stage was not requested."
+        if self.ai_ml_engine is not None:
+            ai_ml_result = await self.ai_ml_engine.start_source("PCAP_REPLAY", source_run_id=self._run_id, capture_id=self._run_id)
+            self._ai_ml_started = bool(ai_ml_result.get("started"))
+            self._ai_ml_start_reason = ai_ml_result.get("reason")
+        else:
+            self._ai_ml_started = False
+            self._ai_ml_start_reason = "Feature 9 is excluded from this benchmark because the approved model is MODEL_NOT_READY."
         self._resource_task = asyncio.create_task(self._sample_resources())
         self.task = asyncio.create_task(self._run())
         return self.overview()
@@ -614,6 +691,7 @@ class PcapReplayManager:
                 packet_started = time.perf_counter()
                 metadata = self._packet_metadata(packet)
                 parse_latency_ms = (time.perf_counter() - packet_started) * 1000
+                self._pcap_parser_latency_samples_ms.append(parse_latency_ms)
                 timestamp = metadata["timestamp"]
                 if previous_timestamp is not None and self._speed > 0:
                     await self._wait_for_replay_delay(max(0.0, timestamp - previous_timestamp) / self._speed)
@@ -629,47 +707,48 @@ class PcapReplayManager:
                 feature_packet["flow_id"] = None
                 feature_packet["direction"] = classify_packet_direction(metadata["source_ip"], metadata["destination_ip"])
                 feature_started = time.perf_counter()
+                feature2_started = time.perf_counter()
+                feature2_cpu_started = time.thread_time()
                 feature_record = extractor.consume(feature_packet)
+                self._feature2_latency_samples_ms.append((time.perf_counter() - feature2_started) * 1000)
+                self._feature2_cpu_time_seconds += max(0.0, time.thread_time() - feature2_cpu_started)
+                detection_handoff_started = time.perf_counter()
                 if feature_record is not None:
                     feature_packet["flow_id"] = feature_record.get("flow_id")
-                    await hybrid_ai_ml_engine.submit_record(
-                        feature_record, source_type="PCAP_REPLAY", source_run_id=self._run_id,
-                        capture_id=self._run_id, wait_for_capacity=True,
+                    if self.ai_ml_engine is not None:
+                        await self.ai_ml_engine.submit_record(
+                            feature_record, source_type="PCAP_REPLAY", source_run_id=self._run_id,
+                            capture_id=self._run_id, wait_for_capacity=True,
+                        )
+                if "feature_3" in self.enabled_detectors:
+                    await self._engine("feature_3").submit_packet(
+                        feature_packet, "PCAP_REPLAY", feature_record=feature_record, capture_id=self._run_id,
                     )
-                await ddos_detection_engine.submit_packet(
-                    feature_packet,
-                    "PCAP_REPLAY",
-                    feature_record=feature_record,
-                    capture_id=self._run_id,
-                )
-                await recon_detection_engine.submit_packet(
-                    feature_packet,
-                    "PCAP_REPLAY",
-                    feature_record=feature_record,
-                    capture_id=self._run_id,
-                )
-                await botnet_detection_engine.submit_packet(
-                    feature_packet,
-                    "PCAP_REPLAY",
-                    feature_record=feature_record,
-                    capture_id=self._run_id,
-                )
-                await dns_detection_engine.submit_packet(
-                    feature_packet,
-                    "PCAP_REPLAY",
-                    capture_id=self._run_id,
-                )
-                encrypted_segment = PassiveEncryptedPacketParser.packet_segment(packet)
-                # Submit every observed capture packet so Feature 7 packet-count
-                # publication intervals and source throughput use the same basis
-                # as live and historical processing. The parser inspects bytes
-                # only for supported encrypted transport candidates.
-                await encrypted_traffic_engine.submit_packet(
-                    {**feature_packet, "_encrypted_transport_segment": encrypted_segment},
-                    "PCAP_REPLAY", capture_id=self._run_id,
-                )
-                await exfiltration_detection_engine.submit_packet(
-                    feature_packet, "PCAP_REPLAY", capture_id=self._run_id, feature_record=feature_record,
+                if "feature_4" in self.enabled_detectors:
+                    await self._engine("feature_4").submit_packet(
+                        feature_packet, "PCAP_REPLAY", feature_record=feature_record, capture_id=self._run_id,
+                    )
+                if "feature_5" in self.enabled_detectors:
+                    await self._engine("feature_5").submit_packet(
+                        feature_packet, "PCAP_REPLAY", feature_record=feature_record, capture_id=self._run_id,
+                    )
+                if "feature_6" in self.enabled_detectors:
+                    await self._engine("feature_6").submit_packet(
+                        feature_packet, "PCAP_REPLAY", capture_id=self._run_id,
+                    )
+                if "feature_7" in self.enabled_detectors:
+                    encrypted_segment = PassiveEncryptedPacketParser.packet_segment(packet)
+                    # The existing Feature 7 parser receives visible transport metadata only.
+                    await self._engine("feature_7").submit_packet(
+                        {**feature_packet, "_encrypted_transport_segment": encrypted_segment},
+                        "PCAP_REPLAY", capture_id=self._run_id,
+                    )
+                if "feature_8" in self.enabled_detectors:
+                    await self._engine("feature_8").submit_packet(
+                        feature_packet, "PCAP_REPLAY", capture_id=self._run_id, feature_record=feature_record,
+                    )
+                self._detection_handoff_latency_samples_ms.append(
+                    (time.perf_counter() - detection_handoff_started) * 1000,
                 )
                 latency_ms = parse_latency_ms + (time.perf_counter() - feature_started) * 1000
                 self._processing_latency_sum_ms += latency_ms
@@ -730,25 +809,25 @@ class PcapReplayManager:
                 self._resource_task = None
             await self.engine.stop_workers("pcap_replay")
             if self._ddos_started:
-                await ddos_detection_engine.stop_source("PCAP_REPLAY")
+                await self._engine("feature_3").stop_source("PCAP_REPLAY")
                 self._ddos_started = False
             if self._recon_started:
-                await recon_detection_engine.stop_source("PCAP_REPLAY")
+                await self._engine("feature_4").stop_source("PCAP_REPLAY")
                 self._recon_started = False
             if self._botnet_started:
-                await botnet_detection_engine.stop_source("PCAP_REPLAY")
+                await self._engine("feature_5").stop_source("PCAP_REPLAY")
                 self._botnet_started = False
             if self._dns_started:
-                await dns_detection_engine.stop_source("PCAP_REPLAY")
+                await self._engine("feature_6").stop_source("PCAP_REPLAY")
                 self._dns_started = False
             if self._encrypted_started:
-                await encrypted_traffic_engine.stop_source("PCAP_REPLAY")
+                await self._engine("feature_7").stop_source("PCAP_REPLAY")
                 self._encrypted_started = False
             if self._exfiltration_started:
-                await exfiltration_detection_engine.stop_source("PCAP_REPLAY", cancelled=self._state != "COMPLETED")
+                await self._engine("feature_8").stop_source("PCAP_REPLAY", cancelled=self._state != "COMPLETED")
                 self._exfiltration_started = False
-            if self._ai_ml_started:
-                await hybrid_ai_ml_engine.stop_source("PCAP_REPLAY", source_run_id=self._run_id)
+            if self._ai_ml_started and self.ai_ml_engine is not None:
+                await self.ai_ml_engine.stop_source("PCAP_REPLAY", source_run_id=self._run_id)
                 self._ai_ml_started = False
             if self._owns_file and self._file_path is not None:
                 self._file_path.unlink(missing_ok=True)

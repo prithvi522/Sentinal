@@ -1,8 +1,8 @@
 # Feature 12 performance validation
 
 **Validation date:** 2026-12-23 (Asia/Calcutta)  
-**Scope:** bounded benchmark support and local Feature 2 extractor measurement.  
-**Readiness:** Feature 12 records reproducible measurements for its implemented stages. Full ingestion-to-detection/alert performance is not available from the currently retained capture data.
+**Scope:** bounded benchmark support, local Feature 2 measurement, and Phase 7.1 multi-stage offline PCAP pipeline benchmarking.
+**Readiness:** Feature 12 can now run explicit synthetic or uploaded PCAP/PCAPNG input through selected existing parser, Feature 1, Feature 2, Features 3–8, alert persistence and Feature 11 stages in isolated per-run SQLite. Full-pipeline claims remain conditional on valid saved configurations and all required stages actually completing.
 
 ## Benchmark design
 
@@ -22,7 +22,7 @@ flowchart LR
   G --> H[History, compatible comparison, JSON/CSV/PDF]
 ```
 
-Feature 12 does not start sensors or replay jobs, does not send or inject packets, does not execute Features 3–8 on generated input, does not create alerts/incidents, and cannot run Feature 9 inference while Feature 9 reports `MODEL_NOT_READY`. Existing PCAP benchmark runs scan retained Feature 1 packet metadata and may run a separate Feature 2 extractor. They do not repeat Feature 1 parsing or upload. Feature 3–11 benchmark selections snapshot already persisted, matching metrics only.
+Feature 12 does not start sensors, does not send or inject packets, and does not run Feature 9 inference while Feature 9 reports `MODEL_NOT_READY`. The existing `REAL_PCAP` and `REAL_PCAPNG` source selections continue to scan retained Feature 1 metadata. The separate `REAL_PCAP_PIPELINE` upload route runs the actual file parser, Feature 1 ingestion and incremental replay through selected existing detection services. Its capture, metadata, alert and incident writes use temporary per-run SQLite and are deleted when execution ends. Operational Feature 1–11 tables are not used for detector output.
 
 ## Workloads and provenance
 
@@ -31,9 +31,11 @@ Supported API source modes:
 - `REAL_PCAP` / `REAL_PCAPNG`: an existing completed Feature 1 capture with a matching filename suffix and readable metadata sidecars. The original upload is deleted by the existing ingestion path. The API hashes canonical metadata records it actually iterates; it cannot provide an independently verified hash of the original PCAP bytes.
 - `LIVE_CAPTURE`: samples an already active approved passive sensor session. Feature 12 cannot start/stop it. Received bytes are reported separately from processed bytes and do not establish processing throughput.
 - `SYNTHETIC_BENCHMARK`: explicitly requested, deterministic metadata for the isolated Feature 2 extractor. Each request records workload ID, seed, weighted protocol distribution, flow/packet counts, packet-size distribution, warm-up, concurrency, generated input SHA-256 and generation duration. Addresses are documentation-only reserved ranges. There are no sockets, sends, detector/alert writes, or external network access.
+- `SYNTHETIC_PIPELINE_BENCHMARK`: seeded bounded PCAP/PCAPNG passed through the actual parser, Feature 1 ingestion, Feature 2 replay and selected configured detector/incident stages in isolated temporary SQLite.
+- `REAL_PCAP_PIPELINE`: an administrator uploads a `.pcap` or `.pcapng` for offline pipeline processing. The upload is size-bounded by existing server configuration, hashed, copied to a run-owned temporary directory, parsed incrementally, and rejected before Feature 1/replay if its actual packet count exceeds the administrator-supplied `record_limit`. Temporary upload and detector outputs are removed after the run. This source does not create a production capture record.
 - `SYNTHETIC_FIXTURE`: backward-compatible small test fixture; not a capacity workload.
 
-Synthetic benchmark limits: at most 20,000 packet records per run, 20,000 flows, and one sequential benchmark worker. The administrator still configures the total Feature 12 record/duration limits. Warm-up is performed on a separate extractor and excluded from measured extraction duration. API history allows repeated independent runs; the local script reports mean and sample standard deviation across a bounded number of repetitions.
+Synthetic workload limits: at most 20,000 packet records per run and one sequential benchmark worker. All pipeline sources also obey the saved administrator record and duration limits and existing upload-size bound. The parser reads at most `record_limit` records plus one boundary record to detect overflow; an oversized-by-record-count file fails before later pipeline stages. Warm-up remains separate and applies only to the isolated Feature 2 extractor benchmark. API history allows repeated independent runs; the local script reports mean and sample standard deviation across a bounded number of repetitions.
 
 ## Measurement definitions
 
@@ -47,7 +49,7 @@ Synthetic benchmark limits: at most 20,000 packet records per run, 20,000 flows,
 - Queue and drop metrics are available only when the existing passive sensor exposes counters. Offline extractor has no queue; its queue metrics are `UNAVAILABLE`. Feature 2 flow-state losses are reported from actual tracked/untracked state evidence.
 - Failed, cancelled or interrupted runs are persisted but excluded from completed-run charts and report export. Interrupted work is not resumed after restart.
 
-The results identify requested and measured stages. They explicitly mark raw Feature 1 parsing/ingestion, Features 3–8 detector processing, Feature 9 inference, Feature 10–11 alert/incident creation, and full ingestion-to-alert end-to-end processing as `NOT_MEASURED` in this implementation. They are not inferred from the selected feature label.
+Pipeline results identify requested and measured stages separately: parser, Feature 1 ingestion and metadata storage, Feature 2 extraction/replay, each configured selected detector, alert persistence, Feature 11 correlation, and total selected-stage end-to-end elapsed time. Unconfigured/disabled engines remain unavailable or not selected. Feature 9 remains `MODEL_NOT_READY`; Feature 10 correlation is not part of replay. A completed parser or replay stage alone does not permit a full-pipeline claim. Full-pipeline readiness requires parser, Feature 1, Feature 2, end-to-end replay, valid configurations and measured results for Features 3–8, alert persistence, and Feature 11 policy/correlation. The exact blockers are retained in `stage_coverage.full_pipeline_blockers`.
 
 ## Bounded local practical benchmark
 
@@ -110,3 +112,27 @@ Verification on 2026-12-23: focused Feature 12 tests **19 passed**; full backend
 5. Concurrency is fixed to one worker. Parallel load behavior and system-wide contention are not evaluated.
 6. The bounded synthetic workload cannot establish real capture distributions, detector behavior, NIC line rate, physical one-way isolation, or production capacity.
 7. Measurements are specific to this development machine, current Python process/runtime, workload, and Feature 2 implementation.
+
+## Phase 7.1 multi-stage and end-to-end benchmarking
+
+`SYNTHETIC_PIPELINE_BENCHMARK` builds a reproducible PCAP or PCAPNG from a validated seed/profile. `REAL_PCAP_PIPELINE` accepts an explicit administrator upload at `POST /api/v1/unidirectional/performance/benchmarks/pcap` as multipart fields `file` and `request_json`. `request_json` uses the same `BenchmarkStartRequest` schema, with source `REAL_PCAP_PIPELINE`, feature `END_TO_END`, selected stages, an administrator-bounded `record_limit`, and duration. Example request JSON:
+
+```json
+{
+  "source_classification": "REAL_PCAP_PIPELINE",
+  "feature_code": "END_TO_END",
+  "stages": ["PCAP_PARSER", "FEATURE1_INGESTION", "FEATURE2_EXTRACTION", "END_TO_END_REPLAY"],
+  "record_limit": 1000,
+  "duration_seconds": 60
+}
+```
+
+The upload endpoint requires administrator authorization, rejects unsupported signatures/extensions, streams to a temporary file while enforcing the existing maximum upload size, and computes SHA-256. The coordinator keeps a private temporary copy only for the run. Public run responses omit temporary filesystem paths. The parser reads at most the configured record limit plus one packet; overflow fails before Feature 1 or replay so the pipeline cannot silently process beyond its requested cap. A source file is never treated as `LIVE_CAPTURE`.
+
+All detector output for these pipeline runs is directed to a fresh temporary SQLite database. The isolated session factory follows pipeline work into the ingestion thread and existing async replay/detector services. It is disposed and its temporary directory removed when the run ends. No production capture, detection alert or incident rows are created. Pipeline duration is measured with a monotonic clock from parser start through the selected stages; replay-only throughput is reported separately. Comparisons require the same source class, stage selection, saved benchmark limits, detector configuration snapshots and environment. Real upload comparisons additionally require matching file SHA-256 and byte size; unique temporary capture IDs do not make otherwise identical runs incomparable.
+
+Feature 9 remains `MODEL_NOT_READY`; Feature 10 IOC correlation is not called by the replay path. Missing detector configuration, no alert persistence samples, missing Feature 11 policy, parser/replay errors, cancellation, or incomplete required stages prevent `full_pipeline_claim_allowed`. A zero-alert run can show measured detector processing and zero persisted alerts where those counters are available, but that is not proof of detection efficacy.
+
+The upload integration tests use temporary generated PCAP/PCAPNG input and temporary SQLite, not a genuine production capture. They verify upload provenance/hash, parser/Feature 1/Feature 2/replay counts, operational table isolation, and rejection of a file exceeding its declared packet record limit. These checks establish software-path behavior only; they are not throughput observations or an independent detector accuracy evaluation.
+
+Final Phase 7.1 regression verification on 2026-12-23: focused Feature 12 tests **27 passed**; full backend suite **491 passed, 235 warnings** using temporary SQLite and Scapy cache locations; frontend tests **88 passed**; Vite production build passed (2,971 modules); and `git diff --check` passed. No genuine capture or live sensor was used for a throughput result.
