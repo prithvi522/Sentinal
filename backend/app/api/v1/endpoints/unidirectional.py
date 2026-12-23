@@ -544,7 +544,6 @@ def live_operations_status(
         }
 
     intel_status = sih_threat_intelligence.status()
-    intel_live_integration = "HISTORICAL_CAPTURE_BATCH_ONLY"
     if intel_status.get("state") == "NO_INTELLIGENCE_IMPORTED":
         intel_readiness = "NO_INTELLIGENCE_IMPORTED"
     elif intel_status.get("state") in {"INTELLIGENCE_UNAVAILABLE"}:
@@ -553,12 +552,13 @@ def live_operations_status(
         intel_readiness = "READY"
     components["feature_10"] = {
         "name": "Feature 10 · Threat intelligence",
-        "state": intel_readiness,
-        "source": "HISTORICAL_CAPTURE" if intel_status.get("correlation_count", 0) else None,
+        "state": intel_status.get("live_worker", {}).get("state", intel_readiness),
+        "source": "LIVE_SENSOR" if intel_status.get("live_worker", {}).get("capture_id") else "HISTORICAL_CAPTURE" if intel_status.get("correlation_count", 0) else None,
         "worker_count": intel_status.get("active_correlation_job_count") or 0,
-        "records_processed": intel_status.get("correlation_count"),
-        "live_integration": intel_live_integration,
-        "reason": "Live IOC matching is not connected to the passive packet stream.",
+        "records_processed": intel_status.get("live_worker", {}).get("records_processed") if intel_status.get("live_worker", {}).get("capture_id") else intel_status.get("correlation_count"),
+        "live_integration": "CONNECTED" if intel_status.get("live_worker", {}).get("worker_count") else "WAITING_FOR_AUTHORIZED_CAPTURE",
+        "last_processed_at": intel_status.get("live_worker", {}).get("last_processed_at"),
+        "reason": intel_status.get("live_worker", {}).get("last_error") or "Live local IOC matching starts only during an explicitly authorized capture and only when an approved enabled IOC feed is available.",
     }
 
     policy, policy_version, policy_errors = IncidentService.get_policy(db)
@@ -734,6 +734,11 @@ async def live_start(
     async def prepare_pipeline() -> None:
         pipeline["attempted"] = True
         capture_id = live_capture.capture_session_id
+        try:
+            pipeline["feature_10"] = sih_threat_intelligence.start_live_capture(capture_id, user.email)
+        except Exception as exc:
+            pipeline["feature_10"] = {"state": "DEGRADED", "capture_id": capture_id, "worker_count": 0,
+                                      "reason": f"Feature 10 live correlation could not start ({type(exc).__name__})."}
         live_detection_dispatcher.begin_capture(capture_id)
         pipeline["ddos"] = await ddos_detection_engine.start_source("LIVE_SENSOR", capture_id=capture_id)
         pipeline["recon"] = await recon_detection_engine.start_source("LIVE_SENSOR", capture_id=capture_id)
@@ -768,6 +773,7 @@ async def live_start(
         await dns_detection_engine.stop_source("LIVE_SENSOR")
         await encrypted_traffic_engine.stop_source("LIVE_SENSOR")
         await exfiltration_detection_engine.stop_source("LIVE_SENSOR", cancelled=True)
+        sih_threat_intelligence.stop_live_capture(live_capture.capture_session_id)
         live_detection_dispatcher.end_capture(live_capture.capture_session_id)
     if pipeline["attempted"] and result.get("capture_active"):
         result["live_detection"] = {
@@ -788,6 +794,7 @@ async def live_start(
         result["encrypted_traffic"] = {"started": pipeline["encrypted"].get("started", False), "reason": pipeline["encrypted"].get("reason")}
         result["data_exfiltration_detection"] = {"started": pipeline["exfiltration"].get("started", False), "reason": pipeline["exfiltration"].get("reason")}
         result["ai_ml_detection"] = pipeline["feature9"]
+        result["feature_10_threat_intelligence"] = pipeline["feature_10"]
     return result
 
 @router.post("/live/stop")
@@ -802,6 +809,7 @@ async def live_stop(_: User = Depends(require_live_capture_admin)):
     await dns_detection_engine.stop_source("LIVE_SENSOR")
     await encrypted_traffic_engine.stop_source("LIVE_SENSOR")
     await exfiltration_detection_engine.stop_source("LIVE_SENSOR")
+    result["feature_10_threat_intelligence"] = sih_threat_intelligence.stop_live_capture(feature9_run_id)
     live_detection_dispatcher.end_capture(live_capture.capture_session_id)
     return result
 

@@ -1,4 +1,6 @@
 """Small additive schema upgrades required by existing installations."""
+import time
+
 from sqlalchemy import CheckConstraint, UniqueConstraint, event, func, inspect, select
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import SQLAlchemyError
@@ -222,3 +224,136 @@ def ensure_vulnerability_scan_owner_nullable(engine: Engine) -> None:
 
     if not inspect(engine).get_columns(table_name):
         raise RuntimeError("Vulnerability scan migration did not recreate the table.")
+
+
+def _threat_intelligence_reliability_tables():
+    from app.models.threat_intelligence_ioc import (
+        ThreatIntelCorrelationJobEvent,
+        ThreatIntelCorrelationJobMetadata,
+        ThreatIntelProviderRateWindow,
+    )
+
+    return (
+        ThreatIntelProviderRateWindow.__table__,
+        ThreatIntelCorrelationJobMetadata.__table__,
+        ThreatIntelCorrelationJobEvent.__table__,
+    )
+
+
+def ensure_threat_intelligence_reliability_persistence(engine: Engine) -> None:
+    """Add Feature 10 shared-rate and durable-job tables without replacing data."""
+    if engine.dialect.name not in _ENFORCEMENT_SUPPORTED_DIALECTS:
+        raise RuntimeError(
+            f"Threat intelligence reliability persistence is unsupported for database dialect {engine.dialect.name}."
+        )
+    if not inspect(engine).has_table("sih_threat_intel_correlation_jobs"):
+        raise RuntimeError("Feature 10 core correlation jobs must exist before the reliability migration.")
+
+    tables = _threat_intelligence_reliability_tables()
+    try:
+        with engine.begin() as connection:
+            for table in tables:
+                table.create(bind=connection, checkfirst=True)
+    except SQLAlchemyError:
+        # Worker startups may race through checkfirst. Accept a DDL conflict
+        # only when another worker completed the full compatible migration.
+        expected_names = {table.name for table in tables}
+        for _ in range(20):
+            if expected_names.issubset(set(inspect(engine).get_table_names())):
+                break
+            time.sleep(0.05)
+        else:
+            raise
+
+    # A missing bucket is a startup/migration error at lookup time, so create
+    # one durable provider-account scope for each supported provider.
+    from app.models.threat_intelligence_ioc import ThreatIntelProviderRateWindow
+    from datetime import datetime, timezone
+
+    seed = [{"provider": provider, "window_started_at": datetime.now(timezone.utc).replace(tzinfo=None),
+             "request_count": 0, "updated_at": datetime.now(timezone.utc).replace(tzinfo=None)}
+            for provider in ("threatfox", "virustotal", "abuseipdb", "shodan")]
+    if engine.dialect.name == "sqlite":
+        from sqlalchemy.dialects.sqlite import insert
+    else:
+        from sqlalchemy.dialects.postgresql import insert
+    with engine.begin() as connection:
+        statement = insert(ThreatIntelProviderRateWindow.__table__).values(seed).on_conflict_do_nothing(
+            index_elements=["provider"],
+        )
+        connection.execute(statement)
+
+    inspector = inspect(engine)
+    for table in tables:
+        if not inspector.has_table(table.name):
+            raise RuntimeError(f"Feature 10 reliability migration did not create {table.name}.")
+        actual_columns = {item["name"] for item in inspector.get_columns(table.name)}
+        if not {column.name for column in table.columns}.issubset(actual_columns):
+            raise RuntimeError(f"Feature 10 reliability table {table.name} is missing expected columns.")
+        expected_fks = {
+            (tuple(element.parent.name for element in constraint.elements),
+             tuple(element.target_fullname for element in constraint.elements))
+            for constraint in table.foreign_key_constraints
+        }
+        actual_fks = {
+            (tuple(item["constrained_columns"]),
+             tuple(f"{item['referred_table']}.{name}" for name in item["referred_columns"]))
+            for item in inspector.get_foreign_keys(table.name)
+        }
+        if not expected_fks.issubset(actual_fks):
+            raise RuntimeError(f"Feature 10 reliability table {table.name} is missing a required foreign key.")
+        expected_primary_key = tuple(column.name for column in table.primary_key.columns)
+        actual_primary_key = tuple(inspector.get_pk_constraint(table.name).get("constrained_columns") or ())
+        if expected_primary_key != actual_primary_key:
+            raise RuntimeError(f"Feature 10 reliability table {table.name} is missing its primary key constraint.")
+        expected_uniques = {
+            tuple(column.name for column in constraint.columns)
+            for constraint in table.constraints if isinstance(constraint, UniqueConstraint)
+        }
+        actual_uniques = {
+            tuple(item.get("column_names") or ()) for item in inspector.get_unique_constraints(table.name)
+        }
+        if not expected_uniques.issubset(actual_uniques):
+            raise RuntimeError(f"Feature 10 reliability table {table.name} is missing a required unique constraint.")
+        expected_checks = {
+            constraint.name for constraint in table.constraints
+            if isinstance(constraint, CheckConstraint) and constraint.name
+        }
+        actual_checks = {item.get("name") for item in inspector.get_check_constraints(table.name)}
+        if not expected_checks.issubset(actual_checks):
+            raise RuntimeError(f"Feature 10 reliability table {table.name} is missing a required check constraint.")
+        expected_indexes = {index.name for index in table.indexes}
+        actual_indexes = {item["name"] for item in inspector.get_indexes(table.name)}
+        if not expected_indexes.issubset(actual_indexes):
+            raise RuntimeError(f"Feature 10 reliability table {table.name} is missing a required index.")
+
+    from sqlalchemy import select
+    from app.models.threat_intelligence_ioc import ThreatIntelProviderRateWindow
+    with engine.connect() as connection:
+        providers = set(connection.execute(select(ThreatIntelProviderRateWindow.provider)).scalars())
+    if providers != {"threatfox", "virustotal", "abuseipdb", "shodan"}:
+        raise RuntimeError("Feature 10 provider rate-limit buckets are incomplete.")
+
+
+def downgrade_threat_intelligence_reliability_persistence(
+    engine: Engine, *, allow_data_loss: bool = False,
+) -> None:
+    """Drop only the additive Phase 8.1 tables; protect correlation audit data."""
+    if engine.dialect.name not in _ENFORCEMENT_SUPPORTED_DIALECTS:
+        raise RuntimeError(
+            f"Threat intelligence reliability persistence is unsupported for database dialect {engine.dialect.name}."
+        )
+    tables = _threat_intelligence_reliability_tables()
+    inspector = inspect(engine)
+    present = [table for table in tables if inspector.has_table(table.name)]
+    protected = [table for table in present if table.name != "sih_threat_intel_provider_rate_windows"]
+    if not allow_data_loss:
+        with engine.connect() as connection:
+            nonempty = [table.name for table in protected
+                        if connection.execute(select(func.count()).select_from(table)).scalar_one()]
+        if nonempty:
+            raise RuntimeError("Refusing to remove non-empty Feature 10 reliability tables: " + ", ".join(nonempty))
+    with engine.begin() as connection:
+        # Child event rows first, then job metadata, then ephemeral limiter state.
+        for table in reversed(present):
+            table.drop(bind=connection, checkfirst=True)

@@ -5,6 +5,7 @@ import {
   Network, Radar, Radio, ScanLine, Search, Settings2, Shield, ShieldAlert,
   Siren, ScrollText, Terminal, Users, Waypoints, Wifi,
 } from 'lucide-react';
+import { ROUTES } from './routes';
 
 const feature = (number, name) => `Feature ${number} · ${name}`;
 
@@ -25,10 +26,10 @@ export const ADMIN_NAV_GROUPS = [
     label: 'Network Operations',
     items: [
       { to: '/admin/network-management', label: 'Capture Interfaces & Approval', icon: Wifi, search: 'live sensor interface allow list approve' },
-      { to: '/unidirectional-defense', label: 'Live Capture & Replay Console', icon: Radio, search: 'capture replay live sensor' },
-      { to: '/unidirectional-defense/traffic-ingestion', label: `${feature(1, 'Passive Traffic Ingestion')}`, icon: HardDrive, search: 'pcap pcapng upload ingestion history' },
-      { to: '/unidirectional-defense/network-features', label: `${feature(2, 'Network Features & Protected CIDRs')}`, icon: Waypoints, search: 'flows extraction direction cidr configuration' },
-      { to: '/unidirectional-defense/feature-demos', label: 'Feature Demonstration Center', icon: Beaker, search: 'isolated examples demonstrations all features' },
+      { to: ROUTES.unidirectionalConsole, label: 'Live Capture & Replay Console', icon: Radio, search: 'capture replay live sensor' },
+      { to: ROUTES.feature1, label: `${feature(1, 'Passive Traffic Ingestion')}`, icon: HardDrive, search: 'pcap pcapng upload ingestion history' },
+      { to: ROUTES.feature2, label: `${feature(2, 'Network Features & Protected CIDRs')}`, icon: Waypoints, search: 'flows extraction direction cidr configuration' },
+      { to: ROUTES.featureDemos, label: 'Feature Demonstration Center', icon: Beaker, search: 'isolated examples demonstrations all features' },
     ],
   },
   {
@@ -36,30 +37,30 @@ export const ADMIN_NAV_GROUPS = [
     label: 'Detection Configuration',
     items: [
       { to: '/admin/detection-management', label: 'Detection Configuration Hub', icon: Settings2, search: 'configure engines' },
-      { to: '/unidirectional-defense/ddos-detection', label: `${feature(3, 'DDoS Detection')}`, icon: ShieldAlert, search: 'thresholds configuration alerts' },
-      { to: '/unidirectional-defense/recon-detection', label: `${feature(4, 'Reconnaissance Detection')}`, icon: Radar, search: 'port scan host discovery thresholds' },
-      { to: '/unidirectional-defense/botnet-detection', label: `${feature(5, 'Botnet C2 Detection')}`, icon: Network, search: 'beaconing command control' },
-      { to: '/unidirectional-defense/dns-detection', label: `${feature(6, 'DGA / DNS Detection')}`, icon: Globe2, search: 'dns tunnelling domain generation' },
-      { to: '/unidirectional-defense/encrypted-traffic', label: `${feature(7, 'Encrypted Traffic Analysis')}`, icon: LockKeyhole, search: 'tls quic metadata' },
-      { to: '/unidirectional-defense/exfiltration-detection', label: `${feature(8, 'Data Exfiltration Detection')}`, icon: FileSearch, search: 'egress transfer' },
+      { to: ROUTES.feature3, label: `${feature(3, 'DDoS Detection')}`, icon: ShieldAlert, search: 'thresholds configuration alerts' },
+      { to: ROUTES.feature4, label: `${feature(4, 'Reconnaissance Detection')}`, icon: Radar, search: 'port scan host discovery thresholds' },
+      { to: ROUTES.feature5, label: `${feature(5, 'Botnet C2 Detection')}`, icon: Network, search: 'beaconing command control' },
+      { to: ROUTES.feature6, label: `${feature(6, 'DGA / DNS Detection')}`, icon: Globe2, search: 'dns tunnelling domain generation' },
+      { to: ROUTES.feature7, label: `${feature(7, 'Encrypted Traffic Analysis')}`, icon: LockKeyhole, search: 'tls quic metadata' },
+      { to: ROUTES.feature8, label: `${feature(8, 'Data Exfiltration Detection')}`, icon: FileSearch, search: 'egress transfer' },
     ],
   },
   {
     id: 'admin-intelligence',
     label: 'Intelligence & AI',
     items: [
-      { to: '/unidirectional-defense/ai-ml-engine', label: `${feature(9, 'Hybrid AI/ML Engine')}`, icon: BrainCircuit, search: 'models training assessment' },
-      { to: '/admin/ai-ml-management', label: `${feature(9, 'Hybrid AI/ML Management')}`, icon: BrainCircuit, search: 'models training promotion' },
-      { to: '/unidirectional-defense/threat-intelligence', label: `${feature(10, 'Threat Intelligence')}`, icon: Radar, search: 'ioc correlation' },
-      { to: '/admin/threat-intelligence', label: `${feature(10, 'Threat Intelligence & IOC Governance')}`, icon: Radar, search: 'feed import approval correlation' },
+      { to: ROUTES.feature9, label: `${feature(9, 'Hybrid AI/ML Engine')}`, icon: BrainCircuit, search: 'models training assessment' },
+      { to: ROUTES.adminAiMl, label: `${feature(9, 'Hybrid AI/ML Management')}`, icon: BrainCircuit, search: 'models training promotion' },
+      { to: ROUTES.feature10, label: `${feature(10, 'Threat Intelligence')}`, icon: Radar, search: 'ioc correlation' },
+      { to: ROUTES.adminThreatIntelligence, label: `${feature(10, 'Threat Intelligence & IOC Governance')}`, icon: Radar, search: 'feed import approval correlation' },
     ],
   },
   {
     id: 'admin-incidents',
     label: 'Incident Operations',
     items: [
-      { to: '/unidirectional-defense/incident-management', label: `${feature(11, 'Incident Management Results')}`, icon: ClipboardList, search: 'alerts cases evidence' },
-      { to: '/admin/incident-management', label: `${feature(11, 'Incident Management')}`, icon: ClipboardList, search: 'assignment policy evidence investigation' },
+      { to: ROUTES.feature11, label: `${feature(11, 'Incident Management Results')}`, icon: ClipboardList, search: 'alerts cases evidence' },
+      { to: ROUTES.adminIncidentManagement, label: `${feature(11, 'Incident Management')}`, icon: ClipboardList, search: 'assignment policy evidence investigation' },
       { to: '/incident-response', label: 'Legacy Incident Response', icon: Siren, search: 'response plan report' },
     ],
   },
@@ -67,10 +68,10 @@ export const ADMIN_NAV_GROUPS = [
     id: 'admin-evaluation',
     label: 'System Evaluation',
     items: [
-      { to: '/unidirectional-defense/performance-evaluation', label: `${feature(12, 'Performance Evaluation')}`, icon: Gauge, search: 'benchmark throughput results' },
-      { to: '/admin/performance', label: `${feature(12, 'Performance Evaluation')}`, icon: Gauge, search: 'benchmark throughput' },
-      { to: '/unidirectional-defense/one-way-safety', label: `${feature(13, 'One-Way Safety Verification')}`, icon: Cable, search: 'data diode verification results' },
-      { to: '/admin/safety-verification', label: `${feature(13, 'One-Way Safety Verification')}`, icon: Cable, search: 'data diode verification' },
+      { to: ROUTES.feature12, label: `${feature(12, 'Performance Evaluation')}`, icon: Gauge, search: 'benchmark throughput results' },
+      { to: ROUTES.adminPerformance, label: `${feature(12, 'Performance Evaluation')}`, icon: Gauge, search: 'benchmark throughput' },
+      { to: ROUTES.feature13, label: `${feature(13, 'One-Way Safety Verification')}`, icon: Cable, search: 'data diode verification results' },
+      { to: ROUTES.adminSafetyVerification, label: `${feature(13, 'One-Way Safety Verification')}`, icon: Cable, search: 'data diode verification' },
     ],
   },
   {
@@ -117,16 +118,16 @@ export const ANALYST_NAV_GROUPS = [
     id: 'analyst-network',
     label: 'Network Security',
     items: [
-      { to: '/unidirectional-defense/traffic-ingestion', label: `${feature(1, 'Passive Traffic Ingestion')}`, icon: HardDrive, search: 'pcap pcapng capture history' },
-      { to: '/unidirectional-defense/network-features', label: `${feature(2, 'Network Feature Extraction & Protected CIDRs')}`, icon: Waypoints, search: 'flows features direction cidr totals' },
+      { to: ROUTES.feature1, label: `${feature(1, 'Passive Traffic Ingestion')}`, icon: HardDrive, search: 'pcap pcapng capture history' },
+      { to: ROUTES.feature2, label: `${feature(2, 'Network Feature Extraction & Protected CIDRs')}`, icon: Waypoints, search: 'flows features direction cidr totals' },
       { to: '/analyst/network-analysis', label: 'Network Analysis Workspace', icon: Network, search: 'flows features direction' },
-      { to: '/unidirectional-defense/feature-demos', label: 'Feature Demonstration Center', icon: Beaker, search: 'isolated examples demonstrations all features' },
-      { to: '/unidirectional-defense/ddos-detection', label: `${feature(3, 'DDoS Detection')}`, icon: ShieldAlert, search: 'alerts evidence' },
-      { to: '/unidirectional-defense/recon-detection', label: `${feature(4, 'Reconnaissance Detection')}`, icon: Radar, search: 'scan' },
-      { to: '/unidirectional-defense/botnet-detection', label: `${feature(5, 'Botnet C2 Detection')}`, icon: Network, search: 'beaconing' },
-      { to: '/unidirectional-defense/dns-detection', label: `${feature(6, 'DGA / DNS Detection')}`, icon: Globe2, search: 'tunnelling' },
-      { to: '/unidirectional-defense/encrypted-traffic', label: `${feature(7, 'Encrypted Traffic Analysis')}`, icon: LockKeyhole, search: 'tls quic' },
-      { to: '/unidirectional-defense/exfiltration-detection', label: `${feature(8, 'Data Exfiltration Detection')}`, icon: FileSearch, search: 'transfer' },
+      { to: ROUTES.featureDemos, label: 'Feature Demonstration Center', icon: Beaker, search: 'isolated examples demonstrations all features' },
+      { to: ROUTES.feature3, label: `${feature(3, 'DDoS Detection')}`, icon: ShieldAlert, search: 'alerts evidence' },
+      { to: ROUTES.feature4, label: `${feature(4, 'Reconnaissance Detection')}`, icon: Radar, search: 'scan' },
+      { to: ROUTES.feature5, label: `${feature(5, 'Botnet C2 Detection')}`, icon: Network, search: 'beaconing' },
+      { to: ROUTES.feature6, label: `${feature(6, 'DGA / DNS Detection')}`, icon: Globe2, search: 'tunnelling' },
+      { to: ROUTES.feature7, label: `${feature(7, 'Encrypted Traffic Analysis')}`, icon: LockKeyhole, search: 'tls quic' },
+      { to: ROUTES.feature8, label: `${feature(8, 'Data Exfiltration Detection')}`, icon: FileSearch, search: 'transfer' },
     ],
   },
   {
@@ -134,9 +135,9 @@ export const ANALYST_NAV_GROUPS = [
     label: 'Threat Investigation',
     items: [
       { to: '/analyst/security-alerts', label: 'Security Alerts', icon: ShieldAlert, search: 'triage' },
-      { to: '/unidirectional-defense/ai-ml-engine', label: `${feature(9, 'Hybrid AI/ML Results')}`, icon: BrainCircuit, search: 'model assessment' },
-      { to: '/unidirectional-defense/threat-intelligence', label: `${feature(10, 'Threat Intelligence Results')}`, icon: Radar, search: 'ioc correlation' },
-      { to: '/unidirectional-defense/incident-management', label: `${feature(11, 'Incident Management')}`, icon: ClipboardList, search: 'case evidence' },
+      { to: ROUTES.feature9, label: `${feature(9, 'Hybrid AI/ML Results')}`, icon: BrainCircuit, search: 'model assessment' },
+      { to: ROUTES.feature10, label: `${feature(10, 'Threat Intelligence Results')}`, icon: Radar, search: 'ioc correlation' },
+      { to: ROUTES.feature11, label: `${feature(11, 'Incident Management')}`, icon: ClipboardList, search: 'case evidence' },
       { to: '/analyst/incidents', label: `${feature(11, 'Incident Management')}`, icon: ClipboardList, search: 'incident queue' },
       { to: '/analyst/investigation', label: 'Incident Investigation & Evidence', icon: FileSearch, search: 'evidence audit history' },
       { to: '/incident-response', label: 'Incident Response', icon: Siren, search: 'response reports' },
@@ -169,8 +170,8 @@ export const ANALYST_NAV_GROUPS = [
     label: 'Reports & Verification',
     items: [
       { to: '/analyst/reports', label: 'Performance Reports', icon: Gauge, search: 'benchmark report' },
-      { to: '/unidirectional-defense/performance-evaluation', label: `${feature(12, 'Performance Evaluation Results')}`, icon: ChartNoAxesCombined, search: 'evaluation history' },
-      { to: '/unidirectional-defense/one-way-safety', label: `${feature(13, 'One-Way Safety Verification Results')}`, icon: Cable, search: 'verification history' },
+      { to: ROUTES.feature12, label: `${feature(12, 'Performance Evaluation Results')}`, icon: ChartNoAxesCombined, search: 'evaluation history' },
+      { to: ROUTES.feature13, label: `${feature(13, 'One-Way Safety Verification Results')}`, icon: Cable, search: 'verification history' },
     ],
   },
 ];

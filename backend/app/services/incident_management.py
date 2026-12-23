@@ -25,7 +25,7 @@ from app.models.incident_management import (
     IncidentEvidence, IncidentNote, ManagedIncident,
 )
 from app.models.recon_detection import ReconDetectionAlert
-from app.models.threat_intelligence_ioc import ThreatIntelCorrelation
+from app.models.threat_intelligence_ioc import ThreatIntelCorrelation, ThreatIntelProviderLookup
 from app.models.traffic_capture import TrafficCapture
 from app.models.user import User
 from app.schemas.incident_management import IncidentCorrelationPolicyPayload
@@ -352,7 +352,7 @@ class IncidentService:
 
         quota = allocations[source_index]
         ti_rows = db.query(ThreatIntelCorrelation).filter(
-            ThreatIntelCorrelation.match_status.in_(("MATCH_CONFIRMED", "IOC_EXPIRED")),
+            ThreatIntelCorrelation.match_status == "MATCH_CONFIRMED",
         ).order_by(ThreatIntelCorrelation.detected_at.desc(), ThreatIntelCorrelation.correlation_id.desc()).limit(quota + 1).all() if quota > 0 else []
         if len(ti_rows) > quota:
             truncated = True
@@ -364,20 +364,30 @@ class IncidentService:
                 continue
             value_type = row.ioc_type
             value = row.matched_observed_value
+            provider_rows = db.query(ThreatIntelProviderLookup).filter(
+                ThreatIntelProviderLookup.ioc_id == row.ioc_id,
+                ThreatIntelProviderLookup.state == "AVAILABLE",
+            ).order_by(ThreatIntelProviderLookup.completed_at.desc()).limit(4).all() if row.ioc_id else []
+            provider_evidence = [{"provider": item.provider, "lookup_id": item.lookup_id,
+                                  "completed_at": _iso(item.completed_at),
+                                  "response_sha256": item.response_sha256,
+                                  "response": item.response_summary}
+                                 for item in provider_rows]
             payload = {"source_table": ThreatIntelCorrelation.__tablename__, "source_record": evidence,
                        "source_columns": {"correlation_id": row.correlation_id, "ioc_id": row.ioc_id,
                                           "capture_id": row.capture_id, "flow_id": row.flow_id,
                                           "source_module": row.source_module, "match_status": row.match_status,
                                           "ioc_type": value_type, "matched_observed_value": value,
                                           "intelligence_confidence": row.intelligence_confidence,
-                                          "observed_at": _iso(row.observed_at)}}
+                                          "observed_at": _iso(row.observed_at)},
+                       "provider_enrichment_evidence": provider_evidence}
             candidate = _make_source_record(
                 source_module="FEATURE10", source_record_id=row.correlation_id,
                 source_type=row.source_module, capture_id=row.capture_id, flow_id=row.flow_id,
                 observed_at=row.observed_at, category=f"IOC_{row.match_status}", severity=None,
-                confidence_score=None, source_payload=payload, ioc_id=row.ioc_id,
+                confidence_score=None, source_payload=payload, ioc_id=row.ioc_id, evidence_type="IOC_MATCH",
             )
-            if value and value_type in {"IPV4", "IPV6"}:
+            if value and value_type in {"IPV4", "IPV6", "CIDR"}:
                 candidate.source_ips.add(str(value).lower())
             if value and value_type == "DOMAIN":
                 candidate.domains.add(str(value).lower().rstrip("."))

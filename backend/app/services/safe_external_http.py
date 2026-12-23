@@ -37,7 +37,9 @@ class ProviderRequestError(RuntimeError):
 
 def _provider_path_is_allowed(provider: str, path: str) -> bool:
     if provider == "virustotal":
-        return re.fullmatch(r"/api/v3/(?:ip_addresses|domains)/[A-Za-z0-9_.:-]{1,253}", path) is not None
+        return re.fullmatch(r"/api/v3/(?:ip_addresses|domains)/[A-Za-z0-9_.:-]{1,253}", path) is not None or re.fullmatch(
+            r"/api/v3/files/(?:[A-Fa-f0-9]{32}|[A-Fa-f0-9]{40}|[A-Fa-f0-9]{64})", path,
+        ) is not None
     if provider == "threatfox":
         return path in {"/api/v1/", "/api/v1"}
     if provider == "abuseipdb":
@@ -250,6 +252,8 @@ def _request_once(
                 raise ProviderRequestError("provider credential was specified more than once")
             query_params["key"] = api_key
             credential_header = None
+        elif provider == "threatfox":
+            credential_header = ("Auth-Key", api_key)
         elif provider in {"ipinfo", "ipinfo_batch"}:
             if "token" in query_params:
                 raise ProviderRequestError("provider credential was specified more than once")
@@ -259,6 +263,8 @@ def _request_once(
             raise ProviderRequestError("provider does not accept API credentials")
     else:
         credential_header = None
+        if provider == "threatfox":
+            raise ProviderRequestError("provider credential is missing")
 
     target = parsed.path
     if query_params:

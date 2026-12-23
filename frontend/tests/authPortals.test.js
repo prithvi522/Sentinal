@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
+import { ROUTES } from '../src/lib/routes.js';
 
 import {
   dashboardPathForRole,
@@ -43,8 +44,12 @@ test('router keeps separate login portals and role-guards the restored original 
   assert.match(source, /path: '\/analyst\/login'\s*,\s*element: <Login portal="analyst" \/>/);
   assert.match(source, /path: '\/admin\/dashboard'\s*,\s*element: <ProtectedRoute requiredRole="admin"><Dashboard \/><\/ProtectedRoute>/);
   assert.match(source, /path: '\/dashboard'\s*,\s*element: <ProtectedRoute requiredRole="analyst"><Dashboard \/><\/ProtectedRoute>/);
-  for (const path of ['/admin/users', '/admin/network-management', '/admin/detection-management', '/admin/ai-ml-management', '/admin/threat-intelligence', '/admin/incident-management', '/admin/performance', '/admin/safety-verification', '/admin/audit-logs']) {
+  for (const path of ['/admin/users', '/admin/network-management', '/admin/detection-management', '/admin/audit-logs']) {
     assert.match(source, new RegExp(`path: '${path.replaceAll('/', '\\/')}'[^\\n]*requiredRole="admin"`));
+  }
+  for (const key of ['adminAiMl', 'adminThreatIntelligence', 'adminIncidentManagement', 'adminPerformance', 'adminSafetyVerification']) {
+    assert.ok(source.includes(`path: ROUTES.${key}, element: <ProtectedRoute requiredRole="admin">`), `${key} stays admin-protected`);
+    assert.ok(Object.values(ROUTES).includes(ROUTES[key]));
   }
   for (const path of ['/analyst/live-monitoring', '/analyst/security-alerts', '/analyst/network-analysis', '/analyst/incidents', '/analyst/investigation', '/analyst/reports']) {
     assert.match(source, new RegExp(`path: '${path.replaceAll('/', '\\/')}'[^\\n]*requiredRole="analyst"`));

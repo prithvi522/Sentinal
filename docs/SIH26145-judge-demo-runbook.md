@@ -79,7 +79,7 @@ If no genuine dataset or promoted model is present, show `MODEL_NOT_READY` / the
 3. Show indicator type/value, feed/import provenance, observed flow/capture, match status, expiry and truncation flag.
 4. State that local equality matching is not an independent reputation verdict.
 
-External VirusTotal, ThreatFox, AbuseIPDB or Shodan calls are optional and require separately configured credentials, egress authorization, and a data-disclosure review. They are not required for local IOC correlation.
+External VirusTotal, ThreatFox, AbuseIPDB or Shodan calls are optional and require server credentials, saved administrator provider and exact IOC-ID allowlists, an eligible public indicator, and an explicit lookup click. Review the indicator sharing and provider terms first. Do not perform this step during a local-only demonstration unless external disclosure was authorized. Copilot, dashboard and hunter views do not trigger provider calls.
 
 ## 8. Demonstrate Feature 11 incident investigation
 

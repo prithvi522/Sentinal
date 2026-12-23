@@ -19,6 +19,7 @@ from app.api.v1.router import api_router
 from app.core.config import settings, validate_jwt_secret
 from app.db.migrations import (
     ensure_capture_directional_statistics_column,
+    ensure_threat_intelligence_reliability_persistence,
     ensure_vulnerability_scan_owner_nullable,
     mark_persisted_enforcement_operations_unverified,
 )
@@ -50,6 +51,7 @@ from app.services.realtime.manager import live_capture
 from app.services.realtime.interface_approvals import interface_approval_sets
 from app.services.performance_evaluation import performance_coordinator
 from app.services.unidirectional import ingestion
+from app.services.sih_threat_intelligence import sih_threat_intelligence
 
 _live_feature_extractor: StreamingFeatureExtractor | None = None
 _live_feature_capture_id: str | None = None
@@ -246,7 +248,18 @@ async def on_startup():
     validate_jwt_secret(settings.jwt_secret, settings.environment)
     validate_rate_limit_configuration(settings)
     validate_response_security_configuration(settings)
-    Base.metadata.create_all(bind=engine)
+    # Feature 10 Phase 8.1 owns an explicit additive schema migration rather
+    # than relying on create_all to create its new persistence tables.
+    reliability_tables = {
+        "sih_threat_intel_provider_rate_windows",
+        "sih_threat_intel_correlation_job_metadata",
+        "sih_threat_intel_correlation_job_events",
+    }
+    Base.metadata.create_all(
+        bind=engine,
+        tables=[table for table in Base.metadata.sorted_tables if table.name not in reliability_tables],
+    )
+    ensure_threat_intelligence_reliability_persistence(engine)
     ensure_capture_directional_statistics_column(engine)
     ensure_vulnerability_scan_owner_nullable(engine)
     # Phase 3 schema installation is a separately executed additive migration.
@@ -254,6 +267,7 @@ async def on_startup():
     mark_persisted_enforcement_operations_unverified(engine, SessionLocal)
     with SessionLocal() as db:
         performance_coordinator.recover_interrupted_runs(db)
+        sih_threat_intelligence.reconcile_interrupted_jobs(db)
     load_database_protected_networks()
     _refresh_live_interface_approvals()
     _recover_interrupted_live_capture_sessions()

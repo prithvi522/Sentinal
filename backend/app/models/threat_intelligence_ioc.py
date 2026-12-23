@@ -1,7 +1,7 @@
 """Persistent, source-preserving storage for offline SIH IOC intelligence."""
 from datetime import datetime, timezone
 
-from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Index, Integer, JSON, String, Text, UniqueConstraint
+from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Index, Integer, JSON, String, Text, UniqueConstraint, CheckConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db.session import Base
@@ -143,4 +143,95 @@ class ThreatIntelCorrelation(Base):
     intelligence_confidence: Mapped[float | None] = mapped_column(Float, nullable=True)
     evidence: Mapped[dict] = mapped_column(JSON, nullable=False)
     provenance: Mapped[list] = mapped_column(JSON, nullable=False)
+
+
+class ThreatIntelProviderLookup(Base):
+    """Redacted audit record for one explicitly authorized provider request."""
+
+    __tablename__ = "sih_threat_intel_provider_lookups"
+    __table_args__ = (
+        Index("ix_sih_ti_provider_lookup_time", "provider", "requested_at"),
+        Index("ix_sih_ti_provider_lookup_ioc_time", "ioc_id", "requested_at"),
+    )
+
+    lookup_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    ioc_id: Mapped[str | None] = mapped_column(
+        ForeignKey("sih_threat_intel_iocs.ioc_id", ondelete="SET NULL"), index=True, nullable=True,
+    )
+    provider: Mapped[str] = mapped_column(String(32), index=True, nullable=False)
+    state: Mapped[str] = mapped_column(String(32), index=True, nullable=False)
+    requested_by: Mapped[str] = mapped_column(String(255), nullable=False)
+    requested_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow_naive, index=True, nullable=False)
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    from_cache: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    response_summary: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    response_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    error_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
+
+
+class ThreatIntelProviderRateWindow(Base):
+    """Shared account-level fixed-window limiter state, one row per provider."""
+
+    __tablename__ = "sih_threat_intel_provider_rate_windows"
+    __table_args__ = (CheckConstraint("request_count >= 0", name="ck_sih_ti_rate_count_nonnegative"),)
+
+    # This application has one server-side credential per provider. The
+    # provider row is therefore the current provider-account scope.
+    provider: Mapped[str] = mapped_column(String(32), primary_key=True)
+    window_started_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    request_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow_naive, nullable=False)
+
+
+class ThreatIntelCorrelationJobMetadata(Base):
+    """Durable correlation identity/progress independent of result rows."""
+
+    __tablename__ = "sih_threat_intel_correlation_job_metadata"
+    __table_args__ = (
+        Index("ix_sih_ti_job_meta_source_state", "source_mode", "result_state"),
+        Index("ix_sih_ti_job_meta_created", "created_at"),
+    )
+
+    job_id: Mapped[str] = mapped_column(
+        ForeignKey("sih_threat_intel_correlation_jobs.job_id", ondelete="CASCADE"), primary_key=True,
+    )
+    source_mode: Mapped[str] = mapped_column(String(32), nullable=False)
+    capture_reference: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    analysis_start_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    analysis_end_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    configuration_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow_naive, nullable=False)
+    processing_started_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    processing_completed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    processing_stage: Mapped[str] = mapped_column(String(48), default="QUEUED", nullable=False)
+    records_received: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    records_processed: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    unavailable_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    invalid_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    error_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    # NULL means the producer could not establish a drop count.
+    dropped_records: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    result_state: Mapped[str] = mapped_column(String(32), default="RECOVERING", nullable=False)
+    completion_reason: Mapped[str | None] = mapped_column(String(1000), nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow_naive, onupdate=_utcnow_naive, nullable=False)
+
+
+class ThreatIntelCorrelationJobEvent(Base):
+    """Append-only, credential-free lifecycle evidence for correlation jobs."""
+
+    __tablename__ = "sih_threat_intel_correlation_job_events"
+    __table_args__ = (
+        Index("ix_sih_ti_job_event_order", "job_id", "created_at", "event_id"),
+    )
+
+    event_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    job_id: Mapped[str] = mapped_column(
+        ForeignKey("sih_threat_intel_correlation_jobs.job_id", ondelete="CASCADE"), index=True, nullable=False,
+    )
+    event_type: Mapped[str] = mapped_column(String(48), nullable=False)
+    state: Mapped[str] = mapped_column(String(32), nullable=False)
+    processing_stage: Mapped[str] = mapped_column(String(48), nullable=False)
+    actor: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow_naive, index=True, nullable=False)
+    details: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
 

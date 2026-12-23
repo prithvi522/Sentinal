@@ -33,7 +33,7 @@ def test_provider_adapters_keep_scoring_metadata_and_approved_destinations(monke
         raise AssertionError("unexpected provider")
 
     monkeypatch.setattr(threat_intelligence_module, "safe_reputation_request", fake_request)
-    result = asyncio.run(ThreatIntelligence.enrich_ip("8.8.8.8"))
+    result = asyncio.run(ThreatIntelligence.enrich_ip("8.8.8.8", allow_external=True))
 
     assert result["provider"] == "enriched"
     assert result["malicious"] is True
@@ -60,7 +60,7 @@ def test_provider_failures_do_not_log_indicators_urls_or_credentials(monkeypatch
         raise RuntimeError(f"request to https://provider.invalid/{marker} used {secret}")
 
     monkeypatch.setattr(threat_intelligence_module, "safe_reputation_request", failed_request)
-    result = asyncio.run(ThreatIntelligence.enrich_ip("8.8.4.4"))
+    result = asyncio.run(ThreatIntelligence.enrich_ip("8.8.4.4", allow_external=True))
     rendered_logs = caplog.text
 
     assert result["provider"] == "unavailable"
@@ -82,10 +82,27 @@ def test_domain_indicator_is_canonicalized_before_provider_path_construction(mon
         return {"data": {"attributes": {"last_analysis_stats": {"malicious": 1, "undetected": 9}}}}
 
     monkeypatch.setattr(threat_intelligence_module, "safe_reputation_request", fake_request)
-    result = asyncio.run(ThreatIntelligence.analyze_indicator("BÜCHER.example.", kind="domain"))
+    result = asyncio.run(ThreatIntelligence.analyze_indicator("BÜCHER.example.", kind="domain", allow_external=True))
 
     assert calls == [("virustotal", "https://www.virustotal.com/api/v3/domains/xn--bcher-kva.example")]
     assert result["provider"] == "enriched"
     assert result["threat_reputation_score"] == 10
+    _reset_service_cache()
+
+
+def test_legacy_reputation_service_does_not_contact_provider_by_default(monkeypatch):
+    _reset_service_cache()
+    calls = []
+
+    async def unexpected_request(*args, **kwargs):
+        calls.append((args, kwargs))
+        raise AssertionError("default reputation path must not contact a provider")
+
+    monkeypatch.setattr(threat_intelligence_module, "safe_reputation_request", unexpected_request)
+    result = asyncio.run(ThreatIntelligence.enrich_ip("8.8.8.8"))
+
+    assert calls == []
+    assert result["provider"] == "unavailable"
+    assert "explicit administrator-approved" in result["provider_reason"]
     _reset_service_cache()
 

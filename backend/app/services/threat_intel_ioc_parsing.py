@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import io
 import ipaddress
 import json
@@ -41,6 +42,7 @@ class ParsedIocRecord:
 TYPE_ALIASES = {
     "IP": "IP", "IPV4": "IP", "IPV4_ADDRESS": "IP", "IPV4-ADDR": "IP",
     "IPV6": "IP", "IPV6_ADDRESS": "IP", "IPV6-ADDR": "IP",
+    "CIDR": "CIDR", "IPV4_CIDR": "CIDR", "IPV6_CIDR": "CIDR", "NETWORK": "CIDR",
     "DOMAIN": "DOMAIN", "DOMAIN_NAME": "DOMAIN", "DOMAIN-NAME": "DOMAIN", "HOSTNAME": "DOMAIN",
     "URL": "URL", "MD5": "MD5", "SHA1": "SHA1", "SHA-1": "SHA1",
     "SHA256": "SHA256", "SHA-256": "SHA256", "JA3": "JA3", "JA3S": "JA3S", "JA4": "JA4",
@@ -107,6 +109,9 @@ def normalize_ioc(raw_type: str | None, raw_value: Any) -> tuple[str, str]:
         if explicit_type in {"IPV6", "IPV6_ADDRESS", "IPV6-ADDR"} and parsed.version != 6:
             raise ValueError("IOC value is not an IPv6 address as declared")
         return ("IPV4" if parsed.version == 4 else "IPV6", parsed.compressed.lower())
+    if alias == "CIDR":
+        network = ipaddress.ip_network(value, strict=False)
+        return "CIDR", network.with_prefixlen.lower()
     if alias == "DOMAIN":
         return alias, _normalize_domain(value)
     if alias == "URL":
@@ -165,6 +170,8 @@ def _extract_stix(record: dict[str, Any]) -> tuple[str | None, str | None]:
     object_type = match.group("object").lower()
     if object_type in {"ipv4-addr", "ipv6-addr", "domain-name", "url"}:
         value = match.group("value").replace("\\'", "'").replace("\\\\", "\\")
+        if object_type in {"ipv4-addr", "ipv6-addr"} and "/" in value:
+            return "CIDR", value
         return {"ipv4-addr": "IPV4", "ipv6-addr": "IPV6", "domain-name": "DOMAIN", "url": "URL"}[object_type], value
     hash_name = (match.group("hash") or match.group("plain_hash") or "").strip("' ").upper().replace("-", "")
     value = match.group("value").replace("\\'", "'").replace("\\\\", "\\")
@@ -190,6 +197,8 @@ def _record_from_dict(index: int, raw: dict[str, Any], *, source_format: str,
         raw_type, raw_value = _extract_stix(record)
         source_reference = record.get("id")
         first_seen_value = record.get("first_seen")
+        if source_format == "STIX":
+            first_seen_value = record.get("valid_from") or first_seen_value
         last_seen_value = record.get("last_seen")
         expires_value = record.get("valid_until") or record.get("expires_at")
         confidence_value = record.get("confidence")
@@ -198,7 +207,7 @@ def _record_from_dict(index: int, raw: dict[str, Any], *, source_format: str,
         raw_type = record.get("ioc_type") or record.get("type") or record.get("indicator_type")
         raw_value = record.get("value") or record.get("indicator") or record.get("observable_value")
         if not raw_type:
-            for field, kind in (("ipv4", "IPV4"), ("ipv6", "IPV6"), ("domain", "DOMAIN"), ("url", "URL"),
+            for field, kind in (("ipv4", "IPV4"), ("ipv6", "IPV6"), ("cidr", "CIDR"), ("domain", "DOMAIN"), ("url", "URL"),
                                 ("md5", "MD5"), ("sha1", "SHA1"), ("sha256", "SHA256"),
                                 ("ja3", "JA3"), ("ja3s", "JA3S"), ("ja4", "JA4")):
                 if record.get(field) is not None:

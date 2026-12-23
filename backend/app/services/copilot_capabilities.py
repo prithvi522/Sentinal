@@ -22,7 +22,8 @@ from app.models.incident_management import IncidentAudit, IncidentEvidence, Inci
 from app.models.ai_ml import AiMlAssessment
 from app.models.recon_detection import ReconDetectionAlert
 from app.models.threat_intelligence_ioc import (
-    ThreatIntelCorrelation, ThreatIntelIoc, ThreatIntelIocProvenance,
+    ThreatIntelCorrelation, ThreatIntelFeed, ThreatIntelIoc, ThreatIntelIocProvenance,
+    ThreatIntelProviderLookup,
 )
 from app.models.unidirectional import UnidirectionalAlert, UnidirectionalFlow
 
@@ -159,6 +160,7 @@ def execute_capability(
             "flow_id": row.flow_id, "source_module": row.source_module, "ioc_type": row.ioc_type,
             "match_status": row.match_status, "confidence": row.intelligence_confidence,
             "evidence": row.evidence, "provenance": row.provenance,
+            "provider_enrichment": _provider_evidence(db, row.ioc_id),
         } for row in rows]
         return _result(definition, "AVAILABLE" if rows else "NO_DATA", f"Found {len(rows)} persisted correlation records (maximum 100 returned).", evidence)
     model_for = {
@@ -314,26 +316,47 @@ def _normalize_indicator(kind: str, value: str) -> str:
 
 def _local_ioc_lookup(db: Session, definition: Capability, kind: str, normalized: str) -> dict[str, Any]:
     now = datetime.now(timezone.utc).replace(tzinfo=None)
+    ioc_types = {"IP": ("IPV4", "IPV6"), "DOMAIN": ("DOMAIN",), "HASH": ("MD5", "SHA1", "SHA256")}[kind]
     rows = db.query(ThreatIntelIoc).filter(
-        ThreatIntelIoc.ioc_type == kind, ThreatIntelIoc.normalized_value == normalized,
+        ThreatIntelIoc.ioc_type.in_(ioc_types), ThreatIntelIoc.normalized_value == normalized,
     ).limit(10).all()
     evidence = []
     for ioc in rows:
-        provenance_rows = db.query(ThreatIntelIocProvenance).filter(
-            ThreatIntelIocProvenance.ioc_id == ioc.ioc_id,
-        ).order_by(ThreatIntelIocProvenance.imported_at.desc()).limit(25).all()
-        active = [item for item in provenance_rows if item.validity_status == "VALID" and (item.expires_at is None or item.expires_at > now)]
+        pairs = db.query(ThreatIntelIocProvenance, ThreatIntelFeed).join(
+            ThreatIntelFeed, ThreatIntelFeed.feed_id == ThreatIntelIocProvenance.feed_id,
+        ).filter(ThreatIntelIocProvenance.ioc_id == ioc.ioc_id).order_by(
+            ThreatIntelIocProvenance.imported_at.desc(),
+        ).limit(25).all()
+        active = [(item, feed) for item, feed in pairs if item.validity_status == "VALID"
+                  and feed.state == "APPROVED" and feed.enabled
+                  and (item.expires_at is None or item.expires_at > now)]
         evidence.append({
             "ioc_id": ioc.ioc_id, "indicator_type": ioc.ioc_type, "normalized_value": ioc.normalized_value,
             "active_source_count": len(active),
-            "sources": [{"feed_id": item.feed_id, "import_id": item.import_id, "validity_status": item.validity_status,
+            "sources": [{"feed_id": item.feed_id, "source_name": feed.source_name, "import_id": item.import_id,
+                         "validity_status": item.validity_status, "feed_state": feed.state, "feed_enabled": feed.enabled,
                          "expires_at": _iso(item.expires_at), "source_confidence": item.source_confidence,
                          "source_severity": item.source_severity, "source_reference": item.source_reference}
-                        for item in provenance_rows],
+                        for item, feed in pairs],
+            "provider_enrichment": _provider_evidence(db, ioc.ioc_id),
         })
     matched = any(item["active_source_count"] for item in evidence)
     return _result(definition, "MATCH" if matched else "NO_ACTIVE_MATCH", "Local imported IOC lookup only; no external provider was queried.", evidence,
-                   input_value=normalized, match_semantics="A match means at least one locally imported, currently valid provenance record. Reputation from an external provider is unavailable because none was queried.")
+                   input_value=normalized, match_semantics="A match means at least one approved, enabled, currently valid local provenance record. Provider results are previously stored, administrator-requested context and were not fetched by Copilot.")
+
+
+def _provider_evidence(db: Session, ioc_id: str | None) -> list[dict[str, Any]]:
+    if not ioc_id:
+        return []
+    rows = db.query(ThreatIntelProviderLookup).filter(
+        ThreatIntelProviderLookup.ioc_id == ioc_id,
+        ThreatIntelProviderLookup.state == "AVAILABLE",
+    ).order_by(ThreatIntelProviderLookup.completed_at.desc()).limit(4).all()
+    return [{"provider": row.provider, "lookup_id": row.lookup_id,
+             "completed_at": _iso(row.completed_at), "response_sha256": row.response_sha256,
+             "response": row.response_summary,
+             "interpretation": "Previously retrieved provider source data; not a SentinelAI detection or probability."}
+            for row in rows]
 
 
 def _incident_timeline(db: Session, definition: Capability, incident_id: str) -> dict[str, Any]:

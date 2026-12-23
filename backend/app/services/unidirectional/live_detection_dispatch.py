@@ -135,6 +135,7 @@ from app.services.unidirectional.botnet_detection import botnet_detection_engine
 from app.services.unidirectional.dns_detection import dns_detection_engine
 from app.services.unidirectional.encrypted_traffic import encrypted_traffic_engine
 from app.services.unidirectional.exfiltration_detection import exfiltration_detection_engine
+from app.services.sih_threat_intelligence import sih_threat_intelligence
 
 
 def _live_source_matches(engine: Any, capture_id: str | None) -> bool:
@@ -160,6 +161,7 @@ def _submit_if_live(engine: Any, submit: Callable, packet: dict[str, Any], featu
 
 
 live_detection_dispatcher = LiveDetectionDispatcher({
+    "feature_10": lambda packet, feature: sih_threat_intelligence.submit_live_record_threadsafe(packet, feature),
     "feature_3": lambda packet, feature: _submit_if_live(
         ddos_detection_engine, ddos_detection_engine.submit_packet_threadsafe, packet, feature,
     ),

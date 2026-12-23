@@ -8,6 +8,7 @@ import { createAlertsSocket } from '../lib/socket';
 import { buildReconConfigurationPayload, ReconConfigurationPayloadError } from '../lib/reconConfiguration';
 import { initialReconConfigurationDraft, reconConfigurationDraftReducer } from '../lib/reconConfigurationDraft';
 import { Link } from 'react-router-dom';
+import { ROUTES } from '../lib/routes';
 
 const PREFIX = '/unidirectional/recon';
 const CATEGORIES = [
@@ -220,7 +221,7 @@ export default function ReconDetection() {
             <p className="mt-1 text-[10px] text-white/45">{fmt(item?.packets_processed, 0)} packets · {fmt(item?.alerts_generated, 0)} incidents · capture {item?.capture_id || 'Unavailable'}</p>
           </button>;
         })}</div>
-        <p className="text-xs text-white/45">Start or stop passive capture through the existing <Link className="text-cyan hover:underline" to="/unidirectional-defense">Unidirectional Defense live sensor controls</Link>. This page reports the configured provider, allow-listed interfaces, permission result, packet timestamp, and errors.</p>
+        <p className="text-xs text-white/45">Start or stop passive capture through the existing <Link className="text-cyan hover:underline" to={ROUTES.unidirectionalConsole}>Unidirectional Defense live sensor controls</Link>. This page reports the configured provider, allow-listed interfaces, permission result, packet timestamp, and errors.</p>
         {source?.state === 'WAITING_FOR_TRAFFIC' && <p className="text-xs text-white/45">WAITING_FOR_TRAFFIC · This source has no observed packet updates in the current or latest source run.</p>}
       </section>
 

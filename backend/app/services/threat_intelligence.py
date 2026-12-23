@@ -48,12 +48,7 @@ class ThreatIntelligence:
 
     @staticmethod
     def _threatfox_endpoint() -> str | None:
-        value = settings.threatfox_api_key
-        if not value:
-            return None
-        if value.startswith("http://") or value.startswith("https://"):
-            return value
-        return "https://threatfox-api.abuse.ch/api/v1/"
+        return "https://threatfox-api.abuse.ch/api/v1/" if settings.threatfox_api_key else None
 
     @staticmethod
     def _parse_ip(ip: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
@@ -133,8 +128,8 @@ class ThreatIntelligence:
             }
 
     @staticmethod
-    async def enrich_ip(ip: str, user_agent: str | None = None) -> dict:
-        cache_key = f"{ip}|{user_agent or ''}"
+    async def enrich_ip(ip: str, user_agent: str | None = None, *, allow_external: bool = False) -> dict:
+        cache_key = f"{ip}|{user_agent or ''}|external={allow_external}"
         cached = ThreatIntelligence._ip_cache.get(cache_key)
         now = time.monotonic()
         if cached and now - cached[0] < ThreatIntelligence._ip_cache_ttl_seconds:
@@ -149,6 +144,12 @@ class ThreatIntelligence:
 
         result = ThreatIntelligence._basic_ip_profile(ip, user_agent=user_agent)
         sources = result.sources
+        if not allow_external:
+            sources["status"] = {"reason": "External lookups require an explicit administrator-approved Feature 10 IOC request."}
+            payload = result.as_dict()
+            payload["provider"] = "unavailable"
+            payload["provider_reason"] = sources["status"]["reason"]
+            return payload
         threatfox_endpoint = ThreatIntelligence._threatfox_endpoint()
         upstream_configured = bool(
             settings.virustotal_api_key or settings.abuseipdb_api_key or settings.shodan_api_key or threatfox_endpoint
@@ -196,6 +197,7 @@ class ThreatIntelligence:
                     threatfox_endpoint,
                     method="POST",
                     json_body={"query": "search_ioc", "search_term": ip},
+                    api_key=settings.threatfox_api_key,
                 )
                 if payload is not None:
                     sources["threatfox"] = payload
@@ -252,11 +254,18 @@ class ThreatIntelligence:
         return payload
 
     @staticmethod
-    async def analyze_indicator(indicator: str, kind: str = "ip", user_agent: str | None = None) -> dict:
+    async def analyze_indicator(indicator: str, kind: str = "ip", user_agent: str | None = None,
+                                *, allow_external: bool = False) -> dict:
         if kind == "ip":
-            return await ThreatIntelligence.enrich_ip(indicator, user_agent=user_agent)
+            return await ThreatIntelligence.enrich_ip(indicator, user_agent=user_agent, allow_external=allow_external)
 
-        cache_key = f"{kind}|{indicator}|{user_agent or ''}"
+        if not allow_external:
+            return {"indicator": indicator, "kind": kind, "malicious": None,
+                    "threat_reputation_score": None, "indicators": [], "sources": {"status": {
+                        "reason": "External lookups require an explicit administrator-approved Feature 10 IOC request."}},
+                    "provider": "unavailable", "provider_reason": "External lookup was not requested."}
+
+        cache_key = f"{kind}|{indicator}|{user_agent or ''}|external={allow_external}"
         cached = ThreatIntelligence._indicator_cache.get(cache_key)
         now = time.monotonic()
         if cached and now - cached[0] < ThreatIntelligence._ip_cache_ttl_seconds:
@@ -307,6 +316,7 @@ class ThreatIntelligence:
                     threatfox_endpoint,
                     method="POST",
                     json_body={"query": "search_ioc", "search_term": indicator},
+                    api_key=settings.threatfox_api_key,
                 )
                 if payload is not None:
                     sources["threatfox"] = payload

@@ -7,6 +7,7 @@ import { api } from '../lib/api';
 import { createAlertsSocket } from '../lib/socket';
 import { formatBytes, formatCount, valueOrUnavailable } from '../lib/roleDashboard';
 import { shouldRefreshAdminDashboard } from '../lib/adminDashboardEvents';
+import { ROUTES } from '../lib/routes';
 
 const SOURCES = {
   health: '/unidirectional/captures/health',
@@ -117,8 +118,8 @@ export default function AdminDashboard() {
           </div>
           <div className="mt-3 flex flex-wrap gap-2">
             <DashboardLink to="/admin/network-management" tone="amber">Open capture controls</DashboardLink>
-            <DashboardLink to="/unidirectional-defense/network-features" tone="amber">Protected CIDRs & Feature 2</DashboardLink>
-            <DashboardLink to="/unidirectional-defense/traffic-ingestion" tone="amber">Capture history</DashboardLink>
+            <DashboardLink to={ROUTES.feature2} tone="amber">Protected CIDRs & Feature 2</DashboardLink>
+            <DashboardLink to={ROUTES.feature1} tone="amber">Capture history</DashboardLink>
           </div>
           <div className="mt-4">
             <p className="mb-2 text-xs uppercase tracking-wider text-white/45">Approved interfaces</p>
@@ -137,7 +138,7 @@ export default function AdminDashboard() {
             <div className={panel}><p className="text-xs text-white/50">Feature 9 · AI/ML</p><p className="mt-1 font-semibold text-amber-100">{showState(sources.aiMl)}</p><p className="mt-1 text-[11px] text-white/40">Promoted models: {formatCount(sources.aiMl?.data?.active_model_count)}</p></div>
             <div className={panel}><p className="text-xs text-white/50">Feature 10 · Threat Intelligence</p><p className="mt-1 font-semibold text-amber-100">{showState(sources.threatIntel)}</p><p className="mt-1 text-[11px] text-white/40">Approved feeds: {formatCount(sources.threatIntel?.data?.enabled_feed_count)}</p></div>
           </div>
-          <div className="mt-3 flex flex-wrap gap-2"><DashboardLink to="/admin/detection-management" tone="amber">Manage detector configuration</DashboardLink><DashboardLink to="/admin/ai-ml-management" tone="amber">Open AI/ML management</DashboardLink><DashboardLink to="/admin/threat-intelligence" tone="amber">Open intelligence management</DashboardLink></div>
+          <div className="mt-3 flex flex-wrap gap-2"><DashboardLink to="/admin/detection-management" tone="amber">Manage detector configuration</DashboardLink><DashboardLink to={ROUTES.adminAiMl} tone="amber">Open AI/ML management</DashboardLink><DashboardLink to={ROUTES.adminThreatIntelligence} tone="amber">Open intelligence management</DashboardLink></div>
         </DashboardPanel>
 
         <DashboardPanel title="Incident Processing" subtitle="Feature 11 database-backed incident summary.">
@@ -145,7 +146,7 @@ export default function AdminDashboard() {
             <div className="grid gap-3 sm:grid-cols-3"><DashboardMetric label="Open incidents" value={formatCount(incidents.open_incidents)} /><DashboardMetric label="Investigating" value={formatCount(incidents.investigating_incidents)} /><DashboardMetric label="Unassigned" value={formatCount(incidents.unassigned_incidents)} /></div>
             {incidents.recently_updated?.length ? <div className="mt-3 space-y-2">{incidents.recently_updated.slice(0, 4).map((item) => <p key={item.incident_id} className={`${panel} text-sm text-white/75`}><span className="text-amber-100">{item.severity || 'UNAVAILABLE'}</span> · {item.title || item.incident_id} <span className="text-white/40">· {item.status}</span></p>)}</div> : <p className="mt-3 text-sm text-white/50">NO_INCIDENTS_AVAILABLE</p>}
           </> : <p className="text-sm text-white/50">Incident summary unavailable.</p>}
-          <div className="mt-3"><DashboardLink to="/admin/incident-management" tone="amber">Manage incidents</DashboardLink></div>
+          <div className="mt-3"><DashboardLink to={ROUTES.adminIncidentManagement} tone="amber">Manage incidents</DashboardLink></div>
         </DashboardPanel>
 
         <DashboardPanel title="Performance & One-Way Safety" subtitle="Latest persisted results. No benchmark or safety check is started automatically.">
@@ -153,7 +154,7 @@ export default function AdminDashboard() {
             <div className={panel}><p className="text-xs text-white/45">Feature 12 benchmark</p><p className="mt-1 text-sm font-semibold text-amber-100">{showState(sources.performance)}</p><p className="mt-1 text-xs text-white/45">Runs: {formatCount(sources.performance?.data?.history?.run_count)} · Active run: {valueOrUnavailable(sources.performance?.data?.active_run?.state)}</p></div>
             <div className={panel}><p className="text-xs text-white/45">Feature 13 safety</p><p className="mt-1 text-sm font-semibold text-amber-100">{showState(sources.safety)}</p><p className="mt-1 text-xs text-white/45">Last software result: {valueOrUnavailable(safety.latest_run?.software_assessment || safety.software_assessment)} · hardware: {valueOrUnavailable(safety.latest_run?.hardware_status || safety.hardware_status)}</p></div>
           </div>
-          <div className="mt-3 flex flex-wrap gap-2"><DashboardLink to="/admin/performance" tone="amber">Performance workspace</DashboardLink><DashboardLink to="/admin/safety-verification" tone="amber">Safety verification</DashboardLink></div>
+          <div className="mt-3 flex flex-wrap gap-2"><DashboardLink to={ROUTES.adminPerformance} tone="amber">Performance workspace</DashboardLink><DashboardLink to={ROUTES.adminSafetyVerification} tone="amber">Safety verification</DashboardLink></div>
         </DashboardPanel>
       </div>
       <p className="text-xs text-white/35">This overview reports API data availability and saved state. It does not infer provider health, detection accuracy, or hardware isolation.</p>

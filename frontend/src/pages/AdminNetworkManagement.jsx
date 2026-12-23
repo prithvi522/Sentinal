@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { RefreshCw } from 'lucide-react';
 import AppShell from '../components/AppShell';
+import { ROUTES } from '../lib/routes';
 import { DashboardLink, DashboardMetric, DashboardPanel } from '../components/RoleDashboardComponents';
 import { api } from '../lib/api';
 import { formatBytes, formatCount, valueOrUnavailable } from '../lib/roleDashboard';
@@ -25,7 +26,7 @@ export default function AdminNetworkManagement() {
 
   return <AppShell><div className="space-y-5">
     <header className="rounded-2xl border border-amber-300/20 bg-amber-300/5 p-5"><p className="text-[10px] uppercase tracking-[.24em] text-amber-100/65">Administrator workspace · Feature 1 and Feature 2</p><h1 className="mt-2 font-display text-3xl text-amber-100">Capture & Network Management</h1><p className="mt-2 text-sm text-white/60">Inspect provider and interface state here. Approval, start, stop, and CIDR changes remain explicit actions in the existing validated control pages.</p></header>
-    <div className="flex flex-wrap gap-2"><DashboardLink to="/unidirectional-defense">Open approved capture controls</DashboardLink><DashboardLink to="/unidirectional-defense/network-features">Configure protected CIDRs and inspect Feature 2</DashboardLink><DashboardLink to="/unidirectional-defense/traffic-ingestion">Upload and review offline captures</DashboardLink></div>
+    <div className="flex flex-wrap gap-2"><DashboardLink to={ROUTES.unidirectionalConsole}>Open approved capture controls</DashboardLink><DashboardLink to={ROUTES.feature2}>Configure protected CIDRs and inspect Feature 2</DashboardLink><DashboardLink to={ROUTES.feature1}>Upload and review offline captures</DashboardLink></div>
     {loading && <p role="status" className="text-sm text-white/50">Loading capture status…</p>}{error && <p role="alert" className="text-sm text-amber-100">{error}</p>}
     <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4"><DashboardMetric label="Capture status" value={snapshot?.live?.ui_state || snapshot?.live?.status || 'UNAVAILABLE'} detail={snapshot?.live?.error || snapshot?.live?.interface_name || 'Current single live capture session'} tone="amber"/><DashboardMetric label="Provider" value={snapshot?.live?.provider?.provider_name || snapshot?.live?.provider?.name || snapshot?.live?.provider?.status || 'UNAVAILABLE'} detail={snapshot?.live?.provider?.reason || snapshot?.live?.provider?.version || 'Provider detail unavailable'}/><DashboardMetric label="Packets received" value={formatCount(metrics.packets_received)} detail={`Processed: ${formatCount(metrics.packets_processed)}`}/><DashboardMetric label="Bytes received" value={formatBytes(metrics.bytes_received)} detail={`Drops: ${formatCount(metrics.dropped_packets)} · Queue: ${formatCount(metrics.queue_depth)}`}/></div>
     <div className="grid gap-4 xl:grid-cols-2">

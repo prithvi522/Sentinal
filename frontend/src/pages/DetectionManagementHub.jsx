@@ -2,14 +2,15 @@ import { useCallback, useEffect, useState } from 'react';
 import AppShell from '../components/AppShell';
 import { DashboardLink, DashboardPanel } from '../components/RoleDashboardComponents';
 import { api } from '../lib/api';
+import { ROUTES } from '../lib/routes';
 
 const detectors = [
-  ['Feature 3 · DDoS', '/unidirectional/ddos/status', '/unidirectional-defense/ddos-detection'],
-  ['Feature 4 · Reconnaissance', '/unidirectional/recon/status', '/unidirectional-defense/recon-detection'],
-  ['Feature 5 · Botnet C2', '/unidirectional/botnet/status', '/unidirectional-defense/botnet-detection'],
-  ['Feature 6 · DNS/DGA', '/unidirectional/dns/status', '/unidirectional-defense/dns-detection'],
-  ['Feature 7 · Encrypted Traffic', '/unidirectional/encrypted/status', '/unidirectional-defense/encrypted-traffic'],
-  ['Feature 8 · Exfiltration', '/unidirectional/exfiltration/status', '/unidirectional-defense/exfiltration-detection'],
+  ['Feature 3 · DDoS', '/unidirectional/ddos/status', ROUTES.feature3],
+  ['Feature 4 · Reconnaissance', '/unidirectional/recon/status', ROUTES.feature4],
+  ['Feature 5 · Botnet C2', '/unidirectional/botnet/status', ROUTES.feature5],
+  ['Feature 6 · DNS/DGA', '/unidirectional/dns/status', ROUTES.feature6],
+  ['Feature 7 · Encrypted Traffic', '/unidirectional/encrypted/status', ROUTES.feature7],
+  ['Feature 8 · Exfiltration', '/unidirectional/exfiltration/status', ROUTES.feature8],
 ];
 
 export default function DetectionManagementHub() {

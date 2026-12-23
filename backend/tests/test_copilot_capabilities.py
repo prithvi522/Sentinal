@@ -20,7 +20,7 @@ from app.models.exfiltration_detection import ExfiltrationDetectionAlert
 from app.models.incident_management import IncidentAudit, IncidentEvidence, IncidentNote, ManagedIncident
 from app.models.recon_detection import ReconDetectionAlert
 from app.models.threat_intelligence_ioc import (
-    ThreatIntelCorrelation, ThreatIntelIoc, ThreatIntelIocProvenance,
+    ThreatIntelCorrelation, ThreatIntelFeed, ThreatIntelIoc, ThreatIntelIocProvenance,
 )
 from app.models.unidirectional import UnidirectionalAlert, UnidirectionalFlow
 from app.models.user import User
@@ -48,6 +48,10 @@ def copilot_db(tmp_path):
     with factory() as db:
         now = datetime.now(timezone.utc).replace(tzinfo=None)
         db.add_all([
+            ThreatIntelFeed(feed_id="feed-test-1", source_name="approved-fixture", source_format="JSON",
+                            state="APPROVED", enabled=True, imported_by="fixture@example.test",
+                            approved_by="fixture@example.test", approved_at=now, imported_at=now,
+                            valid_record_count=3, invalid_record_count=0, unique_ioc_count=3, error_summary=[]),
             AiMlAssessment(assessment_id="assessment-test-1", model_id="model-test-1", model_version="rf-fixture-v1",
                            source_type="PCAP_REPLAY", source_run_id="replay-fixture-1", capture_id="capture-test-1",
                            flow_id="flow-test-1", threat_class="DDOS",
@@ -61,13 +65,13 @@ def copilot_db(tmp_path):
             EncryptedTrafficObservation(timestamp=now, source_type="SYNTHETIC_FIXTURE", source_run_id="tls-run-test", capture_id="capture-test-1", flow_id="flow-tls-test", source_ip="192.0.2.10", destination_ip="198.51.100.10", destination_port=443, classification="TLS", metadata_json={"ja3": "test-fingerprint", "tls_version": "TLS1.3"}),
             EncryptedTrafficAlert(alert_id="tls-alert-test-1", timestamp=now, source_type="SYNTHETIC_FIXTURE", source_run_id="tls-run-test", capture_id="capture-test-1", flow_id="flow-tls-test", threat_class="TLS_ANOMALY", severity="LOW", alert_json={"evidence": {"fingerprint": "test-fingerprint"}}),
             ExfiltrationDetectionAlert(alert_id="exfil-test-1", timestamp=now, source_type="SYNTHETIC_FIXTURE", source_run_id="exfil-run-test", capture_id="capture-test-1", source_ip="192.0.2.10", destination_ip="198.51.100.10", threat_class="DATA_EXFILTRATION", severity="HIGH", alert_json={"evidence": {"direction": "OUTBOUND", "bytes": 5000001}}),
-            ThreatIntelIoc(ioc_id="ioc-test-1", ioc_type="IP", normalized_value="198.51.100.10", created_at=now),
+            ThreatIntelIoc(ioc_id="ioc-test-1", ioc_type="IPV4", normalized_value="198.51.100.10", created_at=now),
             ThreatIntelIocProvenance(provenance_id="ioc-prov-test-1", ioc_id="ioc-test-1", feed_id="feed-test-1", import_id="import-test-1", record_index=0, validity_status="VALID", parsing_status="VALID", original_record={"fixture": True}, imported_at=now, expires_at=now + timedelta(days=1), source_confidence=0.8),
             ThreatIntelIoc(ioc_id="ioc-test-2", ioc_type="DOMAIN", normalized_value="example.test", created_at=now),
             ThreatIntelIocProvenance(provenance_id="ioc-prov-test-2", ioc_id="ioc-test-2", feed_id="feed-test-1", import_id="import-test-1", record_index=1, validity_status="VALID", parsing_status="VALID", original_record={"fixture": True}, imported_at=now, expires_at=now + timedelta(days=1), source_confidence=0.7),
-            ThreatIntelIoc(ioc_id="ioc-test-3", ioc_type="HASH", normalized_value="a" * 64, created_at=now),
+            ThreatIntelIoc(ioc_id="ioc-test-3", ioc_type="SHA256", normalized_value="a" * 64, created_at=now),
             ThreatIntelIocProvenance(provenance_id="ioc-prov-test-3", ioc_id="ioc-test-3", feed_id="feed-test-1", import_id="import-test-1", record_index=2, validity_status="VALID", parsing_status="VALID", original_record={"fixture": True}, imported_at=now, expires_at=now + timedelta(days=1), source_confidence=0.6),
-            ThreatIntelCorrelation(correlation_id="correlation-test-1", job_id="job-test-1", detected_at=now, observed_at=now, ioc_id="ioc-test-1", ioc_type="IP", matched_observed_value="198.51.100.10", capture_id="capture-test-1", flow_id="flow-test-1", source_module="ddos", match_status="MATCH", intelligence_confidence=0.8, evidence={"match": True}, provenance=[{"source": "test-feed"}]),
+            ThreatIntelCorrelation(correlation_id="correlation-test-1", job_id="job-test-1", detected_at=now, observed_at=now, ioc_id="ioc-test-1", ioc_type="IPV4", matched_observed_value="198.51.100.10", capture_id="capture-test-1", flow_id="flow-test-1", source_module="ddos", match_status="MATCH_CONFIRMED", intelligence_confidence=0.8, evidence={"match": True}, provenance=[{"source": "test-feed"}]),
             ManagedIncident(incident_id="incident-test-1", correlation_key="incident-correlation-test", title="Test incident", category="SYN_FLOOD", categories=["SYN_FLOOD"], status="OPEN", severity="HIGH", evidence_summary={"count": 1}, correlation_explanation={"rule": "test"}, created_at=now, updated_at=now),
             IncidentAudit(audit_id="audit-test-1", incident_id="incident-test-1", action="CREATED", reason="fixture", created_at=now),
             IncidentNote(note_id="note-test-1", incident_id="incident-test-1", note="Fixture note", created_at=now),

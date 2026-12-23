@@ -478,7 +478,7 @@ def test_live_operations_status_is_admin_only_and_reports_unconfigured_modules(l
         assert component["alerts_generated"] is None
     assert payload["components"]["feature_9"]["state"] == "MODEL_NOT_READY"
     assert payload["components"]["feature_10"]["state"] == "NO_INTELLIGENCE_IMPORTED"
-    assert payload["components"]["feature_10"]["live_integration"] == "HISTORICAL_CAPTURE_BATCH_ONLY"
+    assert payload["components"]["feature_10"]["live_integration"] == "WAITING_FOR_AUTHORIZED_CAPTURE"
     assert payload["components"]["feature_11"]["automatic_live_correlation"] == "MANUAL_RUN_ONLY"
     assert payload["components"]["feature_13"]["assessment"] is None
 

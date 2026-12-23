@@ -1,93 +1,121 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
+import { FEATURE_ROUTES, ROUTES } from '../src/lib/routes.js';
 
-const originalRoutes = [
+const originalLiteralRoutes = [
   '/', '/login', '/register', '/analyst', '/prompt-firewall', '/vulnerability-intelligence',
   '/live-attack-feed', '/attack-simulator', '/phishing-detector', '/log-analyzer',
   '/malware-analyzer', '/threat-map', '/command-center', '/new-ui', '/unidirectional',
-  '/unidirectional-defense', '/unidirectional-defense/traffic-ingestion',
-  '/unidirectional-defense/network-features', '/unidirectional-defense/ddos-detection',
-  '/unidirectional-defense/recon-detection', '/unidirectional-defense/botnet-detection',
-  '/unidirectional-defense/dns-detection', '/unidirectional-defense/encrypted-traffic',
-  '/unidirectional-defense/exfiltration-detection', '/unidirectional-defense/ai-ml-engine',
-  '/unidirectional-defense/threat-intelligence', '/unidirectional-defense/incident-management',
-  '/unidirectional-defense/performance-evaluation', '/unidirectional-defense/one-way-safety',
+  '/admin/users', '/admin/network-management', '/admin/detection-management', '/admin/audit-logs',
+  '/analyst/live-monitoring', '/analyst/security-alerts', '/analyst/network-analysis',
+  '/analyst/incidents', '/analyst/investigation', '/analyst/reports',
   '/voice-assistant', '/soc-activity-feed', '/integrity-monitor', '/lockdown-mode',
   '/threat-prediction', '/ai-recommendations', '/threat-intel', '/terminal-console',
   '/threat-hunter', '/incident-response', '/copilot',
 ];
 
-const moduleRoutes = [
-  '/unidirectional-defense/traffic-ingestion',
-  '/unidirectional-defense/network-features',
-  '/unidirectional-defense/ddos-detection',
-  '/unidirectional-defense/recon-detection',
-  '/unidirectional-defense/botnet-detection',
-  '/unidirectional-defense/dns-detection',
-  '/unidirectional-defense/encrypted-traffic',
-  '/unidirectional-defense/exfiltration-detection',
-  '/unidirectional-defense/ai-ml-engine',
-  '/unidirectional-defense/threat-intelligence',
-  '/unidirectional-defense/incident-management',
-  '/unidirectional-defense/performance-evaluation',
-  '/unidirectional-defense/one-way-safety',
+const featureComponentNames = [
+  'TrafficIngestion', 'NetworkFeatures', 'DdosDetection', 'ReconDetection', 'BotnetDetection',
+  'DnsDetection', 'EncryptedTraffic', 'ExfiltrationDetection', 'AiMlEngine', 'SihThreatIntelligence',
+  'IncidentManagement', 'PerformanceEvaluation', 'OneWaySafety',
 ];
 
-test('original routes remain registered and the original page is used for both role dashboards', async () => {
+function literalRoutePaths(source) {
+  return [...source.matchAll(/path: '([^']+)'/g)].map((match) => match[1]);
+}
+
+function routeKeys(source) {
+  return [...source.matchAll(/path: ROUTES\.([A-Za-z0-9_]+)/g)].map((match) => match[1]);
+}
+
+test('existing public, role and module routes remain registered', async () => {
   const app = await readFile(new URL('../src/App.jsx', import.meta.url), 'utf8');
-  const registered = [...app.matchAll(/path: '([^']+)'/g)].map((match) => match[1]);
-  for (const path of originalRoutes) assert.ok(registered.includes(path), `missing original route ${path}`);
+  const registered = literalRoutePaths(app);
+  for (const path of originalLiteralRoutes) assert.ok(registered.includes(path), `missing route ${path}`);
+  for (const name of ['adminAiMl', 'adminThreatIntelligence', 'adminIncidentManagement', 'adminPerformance', 'adminSafetyVerification']) {
+    assert.ok(routeKeys(app).includes(name), `missing administrator route ${name}`);
+  }
   assert.equal(registered.filter((path) => path === '/').length, 1, 'root landing route must not be duplicated');
   assert.match(app, /path: '\/admin\/dashboard', element: <ProtectedRoute requiredRole="admin"><Dashboard \/><\/ProtectedRoute>/);
   assert.match(app, /path: '\/dashboard', element: <ProtectedRoute requiredRole="analyst"><Dashboard \/><\/ProtectedRoute>/);
   assert.match(app, /path: '\/legacy-dashboard', element: <ProtectedRoute><Dashboard \/><\/ProtectedRoute>/);
   assert.match(app, /path: '\/', element: <PortalLanding \/>/);
+  assert.match(app, /path: '\*', element: <Navigate to='\/' replace \/>/, 'existing unknown-route fallback remains');
 });
 
-test('all Feature 1–13 pages are discoverable in the original navigation and registered', async () => {
+test('Features 1–13 use one canonical path for route registration and flat navigation', async () => {
   const app = await readFile(new URL('../src/App.jsx', import.meta.url), 'utf8');
   const shell = await readFile(new URL('../src/components/AppShell.jsx', import.meta.url), 'utf8');
-  const registered = new Set([...app.matchAll(/path: '([^']+)'/g)].map((match) => match[1]));
-  for (const path of moduleRoutes) {
-    assert.ok(shell.includes(`to: '${path}'`), `original flat navigation is missing ${path}`);
-    assert.ok(registered.has(path), `missing route ${path}`);
-  }
+  const portal = await readFile(new URL('../src/lib/portalNavigation.js', import.meta.url), 'utf8');
+  const registeredKeys = routeKeys(app);
+  const shellKeys = [...shell.matchAll(/to: ROUTES\.(feature\d+)/g)].map((match) => match[1]);
+
+  FEATURE_ROUTES.forEach((feature) => {
+    const key = `feature${feature.feature}`;
+    assert.equal(ROUTES[key], feature.path, `canonical path changed for Feature ${feature.feature}`);
+    assert.equal(registeredKeys.filter((item) => item === key).length, 1, `route must be registered once: ${key}`);
+    assert.equal(shellKeys.filter((item) => item === key).length, 1, `flat nav must link once: ${key}`);
+    assert.ok(portal.includes(`to: ROUTES.${key}`), `portal navigation is missing Feature ${feature.feature}`);
+    assert.ok(app.includes(`<${featureComponentNames[feature.feature - 1]} />`), `wrong page for Feature ${feature.feature}`);
+  });
+  assert.ok(routeKeys(app).includes('featureDemos'), 'Feature Demo Center route is registered');
 });
 
-test('each static sidebar destination has a route and appears only once', async () => {
+test('every flat sidebar target resolves and no sidebar target is duplicated', async () => {
   const app = await readFile(new URL('../src/App.jsx', import.meta.url), 'utf8');
   const shell = await readFile(new URL('../src/components/AppShell.jsx', import.meta.url), 'utf8');
   const navSource = shell.match(/const navItems = \[([\s\S]*?)\n\];/)?.[1];
-  assert.ok(navSource, 'original flat navItems list is present');
-  const destinations = [...navSource.matchAll(/to: '([^']+)'/g)].map((match) => match[1]);
-  const registered = new Set([...app.matchAll(/path: '([^']+)'/g)].map((match) => match[1]));
-  for (const path of destinations) assert.ok(registered.has(path), `navigation link has no route: ${path}`);
-  assert.equal(new Set(destinations).size, destinations.length, 'sidebar destinations must not be duplicated');
-  assert.equal((navSource.match(/roleRoute: 'dashboard'/g) || []).length, 1, 'role-specific dashboards share one dashboard nav item');
+  assert.ok(navSource, 'flat navItems list is present');
+  const literalTargets = [...navSource.matchAll(/to: '([^']+)'/g)].map((match) => match[1]);
+  const constantKeys = [...navSource.matchAll(/to: ROUTES\.([A-Za-z0-9_]+)/g)].map((match) => match[1]);
+  const targets = [...literalTargets, ...constantKeys.map((key) => ROUTES[key])];
+  const registered = new Set([
+    ...literalRoutePaths(app),
+    ...routeKeys(app).map((key) => ROUTES[key]),
+  ]);
+  for (const path of targets) assert.ok(registered.has(path), `sidebar target has no route: ${path}`);
+  assert.equal(new Set(targets).size, targets.length, 'sidebar destinations must not be duplicated');
+  assert.equal((navSource.match(/roleRoute: 'dashboard'/g) || []).length, 1, 'dashboard nav remains role-specific');
+  assert.match(shell, /overflow-x-auto lg:hidden/);
+  assert.doesNotMatch(shell, /visibleNavItems\.slice\(0,\s*5\)/, 'compact navigation must not hide routes after the first five');
+  assert.match(shell, /disabled=\{!moduleRouteFor\(module\.module, dashboardPath\)\}/);
+  assert.match(shell, /No route is registered for/);
 });
 
-test('administrator-only operations and analyst-only pages are filtered by current role', async () => {
+test('administrator-only operations and analyst-only pages retain role protection', async () => {
   const app = await readFile(new URL('../src/App.jsx', import.meta.url), 'utf8');
   const shell = await readFile(new URL('../src/components/AppShell.jsx', import.meta.url), 'utf8');
   const dashboard = await readFile(new URL('../src/pages/Dashboard.jsx', import.meta.url), 'utf8');
   const voice = await readFile(new URL('../src/pages/VoiceAssistant.jsx', import.meta.url), 'utf8');
   const recommendations = await readFile(new URL('../src/pages/AIRecommendations.jsx', import.meta.url), 'utf8');
   const adminOnlyPaths = [
-    '/attack-simulator', '/unidirectional-defense', '/lockdown-mode', '/terminal-console',
+    '/attack-simulator', '/lockdown-mode', '/terminal-console',
     '/admin/users', '/admin/network-management', '/admin/detection-management', '/admin/audit-logs',
   ];
   for (const path of adminOnlyPaths) {
-    assert.match(shell, new RegExp(`to: '${path.replaceAll('/', '\\/')}'.*adminOnly: true`), `${path} must be marked administrator-only`);
+    assert.match(shell, new RegExp(`to: '${path.replaceAll('/', '\\/')}'.*adminOnly: true`), `${path} is administrator-only`);
   }
+  assert.match(shell, /to: ROUTES\.unidirectionalConsole, label: 'Unidirectional Defense'.*adminOnly: true/);
   for (const path of ['/analyst/live-monitoring', '/analyst/security-alerts']) {
-    assert.match(shell, new RegExp(`to: '${path.replaceAll('/', '\\/')}'.*analystOnly: true`), `${path} must be marked analyst-only`);
+    assert.match(shell, new RegExp(`to: '${path.replaceAll('/', '\\/')}'.*analystOnly: true`));
     assert.match(app, new RegExp(`path: '${path.replaceAll('/', '\\/')}'[^\\n]*requiredRole="analyst"`));
   }
   assert.match(shell, /\(!item\.adminOnly \|\| isAdmin\)/);
   assert.match(shell, /\(!item\.analystOnly \|\| user\?\.role === 'analyst'\)/);
-  assert.match(shell, /\{isAdmin && \(/, 'emergency lockdown action must be hidden from analysts');
+  assert.match(shell, /\{isAdmin && \(/, 'lockdown action remains hidden from analysts');
   assert.match(dashboard, /const isAdmin = user\?\.role === 'admin'/);
   assert.match(voice, /ANALYST_COMMANDS = COMMANDS\.filter\(\(command\) => command\.action !== 'lockdown'\)/);
   assert.match(recommendations, /Administrator access is required to change security mode\./);
+});
+
+test('feature routes are direct router entries and are not dashboard redirects', async () => {
+  const app = await readFile(new URL('../src/App.jsx', import.meta.url), 'utf8');
+  assert.match(app, /createBrowserRouter\(/);
+  for (const feature of FEATURE_ROUTES) {
+    const key = `feature${feature.feature}`;
+    const line = app.split('\n').find((item) => item.includes(`path: ROUTES.${key}`));
+    assert.ok(line?.includes('<ProtectedRoute'), `${key} keeps route-level authentication`);
+    assert.ok(!line.includes('<Navigate'), `${key} does not redirect to a dashboard`);
+  }
 });

@@ -4,6 +4,7 @@ import { Link } from 'react-router-dom';
 import AppShell from '../components/AppShell';
 import { useAuth } from '../context/AuthContext';
 import { api } from '../lib/api';
+import { ROUTES } from '../lib/routes';
 
 const number = (value, digits = 2) => value === null || value === undefined ? '-' : Number(value).toLocaleString(undefined, { maximumFractionDigits: digits });
 const bytes = (value) => {
@@ -292,11 +293,11 @@ export default function NetworkFeatures() {
         {sourceType === 'LIVE_CAPTURE' ? <>
           <p>No saved live capture sessions are available for Feature 2.</p>
           <p>Start an approved passive session from the existing live sensor controls. Offline PCAP replay is never labeled as live.</p>
-          <Link to="/unidirectional-defense" className="inline-flex rounded border border-cyan/30 px-3 py-2 text-cyan hover:bg-cyan/10">Open live sensor controls</Link>
+          <Link to={ROUTES.unidirectionalConsole} className="inline-flex rounded border border-cyan/30 px-3 py-2 text-cyan hover:bg-cyan/10">Open live sensor controls</Link>
         </> : <>
         <p>No successfully completed captures are available for Feature 2.</p>
         {latestCapture && <p>Latest retained capture: {latestCapture.file_name} — {latestCapture.status} ({number(latestCapture.packet_count, 0)} packets). Cancelled, failed, and in-progress captures cannot be selected.</p>}
-        <Link to="/unidirectional-defense/traffic-ingestion" className="inline-flex rounded border border-cyan/30 px-3 py-2 text-cyan hover:bg-cyan/10">Upload and complete a capture</Link>
+        <Link to={ROUTES.feature1} className="inline-flex rounded border border-cyan/30 px-3 py-2 text-cyan hover:bg-cyan/10">Upload and complete a capture</Link>
         </>}
       </section>}
 

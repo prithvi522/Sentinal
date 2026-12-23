@@ -3,10 +3,12 @@ import { Link, NavLink, useLocation, useNavigate } from 'react-router-dom';
 import { Shield, Radar, FlaskConical, Siren, Bot, LogOut, Mic, CircleCheckBig, TriangleAlert, CircleSlash2, RefreshCw, ArrowUpRight, Database, ShieldAlert, ScrollText, Biohazard, Globe2, Bell, Zap, Radio, ScanLine, Waypoints, FileUp, Activity, UploadCloud, BrainCircuit, Gauge, Cable } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { api } from '../lib/api';
-import { useState, useEffect, useRef } from 'react';
+import { useState, useEffect, useRef, useLayoutEffect } from 'react';
 import { createAlertsSocket } from '../lib/socket';
 import { getEnterpriseDashboard } from '../lib/dashboard';
 import { dashboardPathForRole, loginPathForRole } from '../lib/authPortals';
+import { MODULE_ROUTES, ROUTES, moduleRouteFor } from '../lib/routes';
+import { restoreRouteScrollPosition, saveRouteScrollPosition } from '../lib/routeScrollRestoration';
 import AnimatedDataBackground from './AnimatedDataBackground';
 
 const navItems = [
@@ -18,20 +20,20 @@ const navItems = [
   { to: '/prompt-firewall', label: 'Prompt Firewall', icon: Radar },
   { to: '/threat-hunter', label: 'Threat Hunter', icon: Siren },
   { to: '/attack-simulator', label: 'Attack Simulator', icon: TriangleAlert, adminOnly: true },
-  { to: '/unidirectional-defense', label: 'Unidirectional Defense', icon: Waypoints, adminOnly: true },
-  { to: '/unidirectional-defense/traffic-ingestion', label: 'Traffic Ingestion', icon: FileUp },
-  { to: '/unidirectional-defense/network-features', label: 'Network Features', icon: Activity },
-  { to: '/unidirectional-defense/ddos-detection', label: 'DDoS Detection', icon: ShieldAlert },
-  { to: '/unidirectional-defense/recon-detection', label: 'Recon Detection', icon: Radar },
-  { to: '/unidirectional-defense/botnet-detection', label: 'Botnet Detection', icon: Bot },
-  { to: '/unidirectional-defense/dns-detection', label: 'DGA & DNS Detection', icon: Globe2 },
-  { to: '/unidirectional-defense/encrypted-traffic', label: 'Encrypted Traffic', icon: Activity },
-  { to: '/unidirectional-defense/exfiltration-detection', label: 'Data Exfiltration', icon: UploadCloud },
-  { to: '/unidirectional-defense/ai-ml-engine', label: 'Hybrid AI/ML Engine', icon: BrainCircuit },
-  { to: '/unidirectional-defense/threat-intelligence', label: 'Threat Intelligence', icon: Database },
-  { to: '/unidirectional-defense/incident-management', label: 'Incident Management', icon: ScrollText },
-  { to: '/unidirectional-defense/performance-evaluation', label: 'Performance Evaluation', icon: Gauge },
-  { to: '/unidirectional-defense/one-way-safety', label: 'One-Way Safety Verification', icon: Cable },
+  { to: ROUTES.unidirectionalConsole, label: 'Unidirectional Defense', icon: Waypoints, adminOnly: true },
+  { to: ROUTES.feature1, label: 'Traffic Ingestion', icon: FileUp },
+  { to: ROUTES.feature2, label: 'Network Features', icon: Activity },
+  { to: ROUTES.feature3, label: 'DDoS Detection', icon: ShieldAlert },
+  { to: ROUTES.feature4, label: 'Recon Detection', icon: Radar },
+  { to: ROUTES.feature5, label: 'Botnet Detection', icon: Bot },
+  { to: ROUTES.feature6, label: 'DGA & DNS Detection', icon: Globe2 },
+  { to: ROUTES.feature7, label: 'Encrypted Traffic', icon: Activity },
+  { to: ROUTES.feature8, label: 'Data Exfiltration', icon: UploadCloud },
+  { to: ROUTES.feature9, label: 'Hybrid AI/ML Engine', icon: BrainCircuit },
+  { to: ROUTES.feature10, label: 'Threat Intelligence', icon: Database },
+  { to: ROUTES.feature11, label: 'Incident Management', icon: ScrollText },
+  { to: ROUTES.feature12, label: 'Performance Evaluation', icon: Gauge },
+  { to: ROUTES.feature13, label: 'One-Way Safety Verification', icon: Cable },
   { to: '/admin/users', label: 'User Management', icon: Shield, adminOnly: true },
   { to: '/admin/network-management', label: 'Network Management', icon: Waypoints, adminOnly: true },
   { to: '/admin/detection-management', label: 'Detection Management', icon: ShieldAlert, adminOnly: true },
@@ -72,6 +74,7 @@ export default function AppShell({ children }) {
   const [alertsSocketStatus, setAlertsSocketStatus] = useState('DISCONNECTED');
   const [securityMode, setSecurityMode] = useState('MONITORING');
   const [clock, setClock] = useState(new Date());
+  const mainScrollRef = useRef(null);
   const isAdmin = user?.role === 'admin';
   const dashboardPath = dashboardPathForRole(user?.role) || '/dashboard';
   const visibleNavItems = navItems
@@ -79,6 +82,12 @@ export default function AppShell({ children }) {
     .map((item) => item.roleRoute === 'dashboard' ? { ...item, to: dashboardPath } : item);
   const moduleRefreshHandle = useRef(0);
   const moduleRefreshQueued = useRef(false);
+
+  useLayoutEffect(() => {
+    const element = mainScrollRef.current;
+    restoreRouteScrollPosition(element, location.key);
+    return () => saveRouteScrollPosition(element, location.key);
+  }, [location.key]);
 
   function pushToast(toast) {
     const id = `${Date.now()}-${Math.random().toString(16).slice(2)}`;
@@ -273,24 +282,7 @@ export default function AppShell({ children }) {
     return date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
   };
 
-  const moduleRoutes = {
-    vulnerability_intelligence: '/vulnerability-intelligence',
-    ai_analyst: '/analyst',
-    prompt_firewall: '/prompt-firewall',
-    threat_hunter: '/threat-hunter',
-    attack_simulator: '/attack-simulator',
-    phishing_detector: '/phishing-detector',
-    log_analyzer: '/log-analyzer',
-    malware_analyzer: '/malware-analyzer',
-    threat_map: '/threat-map',
-    command_center: '/command-center',
-    lockdown_mode: '/lockdown-mode',
-    voice_assistant: '/voice-assistant',
-    incident_response: '/incident-response',
-    ai_copilot: '/copilot',
-    threat_intel: '/threat-intel',
-    reporting: dashboardPath,
-  };
+  const moduleRoutes = { ...MODULE_ROUTES, reporting: dashboardPath };
   const visibleModuleStatuses = moduleStatuses.filter((module) =>
     isAdmin || !['attack_simulator', 'lockdown_mode'].includes(module.module)
   );
@@ -307,13 +299,14 @@ export default function AppShell({ children }) {
   return (
     <div className={`h-screen overflow-hidden flex app-shell mode-${String(securityMode || 'monitoring').toLowerCase()}`}>
       <AnimatedDataBackground />
-      <div className="fixed bottom-3 left-3 right-3 z-50 lg:hidden glass-card p-2 flex items-center justify-between gap-1">
-        {visibleNavItems.slice(0, 5).map((item) => (
+      <div className="fixed bottom-3 left-3 right-3 z-50 overflow-x-auto lg:hidden glass-card p-2 overscroll-contain">
+        <nav aria-label="Module navigation" className="flex min-w-max items-center gap-1">
+        {visibleNavItems.map((item) => (
           <NavLink
             key={item.to}
             to={item.to}
             className={({ isActive }) =>
-              `flex-1 text-center text-xs rounded p-2 border ${
+              `shrink-0 text-center text-xs rounded p-2 border ${
                 isActive ? 'border-cyan text-cyan bg-cyan/10' : 'border-cyan/20 text-white/80'
               }`
             }
@@ -321,6 +314,7 @@ export default function AppShell({ children }) {
             {item.label.split(' ')[0]}
           </NavLink>
         ))}
+        </nav>
       </div>
 
       <aside className={`relative z-10 hidden lg:flex h-screen min-h-0 overflow-y-auto overscroll-contain flex-col gap-4 p-4 border-r border-cyan/20 bg-black/25 backdrop-blur-xl transition-all duration-300 ${sidebarCollapsed ? 'w-24' : 'w-72'}`}>
@@ -364,7 +358,7 @@ export default function AppShell({ children }) {
         </button>
       </aside>
 
-      <main className="relative z-10 h-screen flex-1 min-w-0 overflow-y-auto overflow-x-hidden overscroll-contain p-4 md:p-6 lg:p-8 pb-24 lg:pb-8 isolate">
+      <main ref={mainScrollRef} className="relative z-10 h-screen flex-1 min-w-0 overflow-y-auto overflow-x-hidden overscroll-contain p-4 md:p-6 lg:p-8 pb-24 lg:pb-8 isolate">
         <div className="absolute inset-0 pointer-events-none cyber-scan-overlay" />
         <div className="absolute inset-0 pointer-events-none cyber-noise-overlay" />
         <div className="absolute inset-0 pointer-events-none floating-particles" />
@@ -439,9 +433,13 @@ export default function AppShell({ children }) {
               <button
                 key={module.module}
                 type="button"
-                onClick={() => navigate(moduleRoutes[module.module] || dashboardPath)}
-                title={`Open ${module.label}`}
-                className={`rounded-xl border px-3 py-2 backdrop-blur-sm text-left transition hover:-translate-y-0.5 hover:shadow-lg ${statusTone(module.state)} ${activeModule === module.module ? 'ring-2 ring-cyan/60 shadow-neon scale-[1.01]' : ''}`}
+                onClick={() => {
+                  const target = moduleRouteFor(module.module, dashboardPath);
+                  if (target) navigate(target);
+                }}
+                disabled={!moduleRouteFor(module.module, dashboardPath)}
+                title={moduleRouteFor(module.module, dashboardPath) ? `Open ${module.label}` : `No route is registered for ${module.label}`}
+                className={`rounded-xl border px-3 py-2 backdrop-blur-sm text-left transition ${moduleRouteFor(module.module, dashboardPath) ? 'hover:-translate-y-0.5 hover:shadow-lg' : 'cursor-not-allowed opacity-60'} ${statusTone(module.state)} ${activeModule === module.module ? 'ring-2 ring-cyan/60 shadow-neon scale-[1.01]' : ''}`}
               >
                 <div className="flex items-center justify-between gap-2">
                   <div className="flex items-center gap-2 min-w-0">

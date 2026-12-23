@@ -15,16 +15,26 @@ const CONFIG_FIELDS = [
   ['invalid_ioc_retention_days', 'Invalid record retention (days)'],
   ['expired_ioc_retention_days', 'Expired IOC retention (days)'],
 ];
-const TYPES = ['IPV4', 'IPV6', 'DOMAIN', 'URL', 'MD5', 'SHA1', 'SHA256', 'JA3', 'JA3S', 'JA4'];
+const TYPES = ['IPV4', 'IPV6', 'CIDR', 'DOMAIN', 'URL', 'MD5', 'SHA1', 'SHA256', 'JA3', 'JA3S', 'JA4'];
+const PROVIDERS = ['threatfox', 'virustotal', 'abuseipdb', 'shodan'];
 const box = 'rounded-xl border border-white/10 bg-[#091426]/80 p-4';
 const input = 'rounded-lg border border-white/15 bg-black/30 px-3 py-2 text-sm text-white outline-none focus:border-cyan/60';
 const button = 'rounded-lg border border-cyan/30 bg-cyan/10 px-3 py-2 text-xs font-semibold text-cyan hover:bg-cyan/20 disabled:cursor-not-allowed disabled:opacity-40';
 const value = (item) => item === null || item === undefined || item === '' ? 'Unavailable' : String(item);
 const errorText = (error) => {
   const detail = error?.response?.data?.detail;
+  if (detail && typeof detail === 'object' && !Array.isArray(detail)) return [detail.state, detail.code, detail.message].filter(Boolean).join(' | ') || 'Request failed.';
   if (Array.isArray(detail)) return detail.map((item) => `${(item.loc || []).filter((part) => part !== 'body').join('.') || 'request'}: ${item.msg}`).join(' · ');
+  if (detail && typeof detail === 'object') return [detail.state, detail.code, detail.message].filter(Boolean).join(' · ') || 'Request failed.';
   return typeof detail === 'string' ? detail : error?.message || 'Request failed.';
 };
+const makeDraft = (config) => ({
+  ...Object.fromEntries(CONFIG_FIELDS.map(([key]) => [key, String(config?.[key] ?? '')])),
+  external_enrichment_enabled: config?.external_enrichment_enabled === true,
+  external_provider_allowlist: Array.isArray(config?.external_provider_allowlist) ? config.external_provider_allowlist : [],
+  external_ioc_allowlist: Array.isArray(config?.external_ioc_allowlist) ? config.external_ioc_allowlist : [],
+  external_requests_per_minute: String(config?.external_requests_per_minute ?? ''),
+});
 
 function Metric({ label, value: metric, note }) {
   return <div className="rounded-lg border border-white/10 bg-black/20 p-3">
@@ -46,7 +56,7 @@ export default function SihThreatIntelligence() {
   const admin = String(user?.role || '').toLowerCase() === 'admin';
   const [status, setStatus] = useState(null);
   const [configuration, setConfiguration] = useState(null);
-  const [draft, setDraft] = useState(Object.fromEntries(CONFIG_FIELDS.map(([key]) => [key, ''])));
+  const [draft, setDraft] = useState(() => makeDraft(null));
   const [draftReady, setDraftReady] = useState(false);
   const [feeds, setFeeds] = useState([]);
   const [imports, setImports] = useState([]);
@@ -55,6 +65,9 @@ export default function SihThreatIntelligence() {
   const [jobs, setJobs] = useState([]);
   const [captures, setCaptures] = useState([]);
   const [captureId, setCaptureId] = useState('');
+  const [analysisMode, setAnalysisMode] = useState('PCAP_REPLAY');
+  const [startAt, setStartAt] = useState('');
+  const [endAt, setEndAt] = useState('');
   const [iocType, setIocType] = useState('');
   const [iocSearch, setIocSearch] = useState('');
   const [iocOffset, setIocOffset] = useState(0);
@@ -67,6 +80,9 @@ export default function SihThreatIntelligence() {
   const [busy, setBusy] = useState(false);
   const [loading, setLoading] = useState(true);
   const [message, setMessage] = useState('');
+  const [providerLookups, setProviderLookups] = useState([]);
+  const [providerResults, setProviderResults] = useState({});
+  const [providerPolicyStatus, setProviderPolicyStatus] = useState(null);
 
   const load = useCallback(async (quiet = false) => {
     if (!quiet) setLoading(true);
@@ -82,6 +98,8 @@ export default function SihThreatIntelligence() {
         api.get(`${PREFIX}/imports/history`, { params: { limit: 50, offset: 0 } }),
         api.get(`${PREFIX}/correlations/jobs`, { params: { limit: 50, offset: 0 } }),
         api.get('/unidirectional/captures', { params: { limit: 100 } }),
+        api.get(`${PREFIX}/providers/lookups`, { params: { limit: 50 } }),
+        api.get(`${PREFIX}/providers/status`),
       );
       const results = await Promise.all(requests);
       setStatus(results[0].data);
@@ -94,8 +112,10 @@ export default function SihThreatIntelligence() {
         setImports(results[5].data.items || []);
         setJobs(results[6].data.items || []);
         setCaptures((results[7].data.items || []).filter((item) => item.status === 'COMPLETED'));
+        setProviderLookups(results[8].data.items || []);
+        setProviderPolicyStatus(results[9].data);
         if (!draftReady && configResponse.configuration) {
-          setDraft(Object.fromEntries(CONFIG_FIELDS.map(([key]) => [key, String(configResponse.configuration[key] ?? '')])));
+          setDraft(makeDraft(configResponse.configuration));
           setDraftReady(true);
         } else if (!draftReady) setDraftReady(true);
       }
@@ -123,6 +143,17 @@ export default function SihThreatIntelligence() {
       else if (Number(text) <= 0) errors.push(`${label} must be greater than zero.`);
       else payload[key] = Number(text);
     }
+    const rateText = String(draft.external_requests_per_minute ?? '').trim();
+    if (rateText && !/^\d+$/.test(rateText)) errors.push('External provider requests per minute must be a whole number.');
+    const requestRate = rateText ? Number(rateText) : 0;
+    if (requestRate > 60) errors.push('External provider requests per minute cannot exceed 60.');
+    if (draft.external_enrichment_enabled && requestRate < 1) errors.push('Set a positive provider request limit before enabling external enrichment.');
+    if (draft.external_enrichment_enabled && !draft.external_provider_allowlist.length) errors.push('Select at least one external provider.');
+    if (draft.external_enrichment_enabled && !draft.external_ioc_allowlist.length) errors.push('Select at least one explicit IOC allowlist entry.');
+    payload.external_enrichment_enabled = draft.external_enrichment_enabled;
+    payload.external_provider_allowlist = draft.external_provider_allowlist;
+    payload.external_ioc_allowlist = draft.external_ioc_allowlist;
+    payload.external_requests_per_minute = requestRate;
     if (errors.length) { setMessage(errors.join(' ')); return; }
     setBusy(true);
     try {
@@ -190,10 +221,18 @@ export default function SihThreatIntelligence() {
   const runCorrelation = async (event) => {
     event.preventDefault();
     if (!captureId) { setMessage('Select a completed capture before running correlation.'); return; }
+    if (analysisMode === 'HISTORICAL_ANALYSIS' && (!startAt || !endAt || new Date(endAt) <= new Date(startAt))) {
+      setMessage('Historical analysis requires an end time after its start time.'); return;
+    }
     setBusy(true);
     try {
-      const result = await api.post(`${PREFIX}/correlations/run`, { capture_id: captureId });
-      setMessage(`Correlation job ${result.data.job_id} queued. It reads retained metadata and does not contact monitored hosts.`);
+      const body = { capture_id: captureId, analysis_mode: analysisMode };
+      if (analysisMode === 'HISTORICAL_ANALYSIS') {
+        body.start_at = new Date(startAt).toISOString();
+        body.end_at = new Date(endAt).toISOString();
+      }
+      const result = await api.post(`${PREFIX}/correlations/run`, body);
+      setMessage(`Correlation job ${result.data.job_id} queued in ${result.data.source_mode} mode. It reads retained metadata and does not contact monitored hosts.`);
       await load(true);
     } catch (error) { setMessage(errorText(error)); }
     finally { setBusy(false); }
@@ -210,6 +249,31 @@ export default function SihThreatIntelligence() {
     setBusy(true);
     try { const result = await api.post(`${PREFIX}/retention/prune`); setMessage(`Retention cleanup completed: ${JSON.stringify(result.data)}`); await load(true); }
     catch (error) { setMessage(errorText(error)); }
+    finally { setBusy(false); }
+  };
+
+  const toggleAllowedIoc = (iocId) => setDraft((current) => ({
+    ...current,
+    external_ioc_allowlist: current.external_ioc_allowlist.includes(iocId)
+      ? current.external_ioc_allowlist.filter((item) => item !== iocId)
+      : [...current.external_ioc_allowlist, iocId],
+  }));
+
+  const toggleProvider = (provider) => setDraft((current) => ({
+    ...current,
+    external_provider_allowlist: current.external_provider_allowlist.includes(provider)
+      ? current.external_provider_allowlist.filter((item) => item !== provider)
+      : [...current.external_provider_allowlist, provider],
+  }));
+
+  const requestProviderLookup = async (provider, iocId) => {
+    setBusy(true);
+    try {
+      const result = await api.post(`${PREFIX}/providers/${encodeURIComponent(provider)}/lookup`, { ioc_id: iocId });
+      setProviderResults((current) => ({ ...current, [iocId]: result.data }));
+      setMessage(`${provider} response saved as source metadata. It is not a SentinelAI detection.`);
+      await load(true);
+    } catch (error) { setMessage(errorText(error)); }
     finally { setBusy(false); }
   };
 
@@ -239,8 +303,9 @@ export default function SihThreatIntelligence() {
         </div>
         {status?.state === 'NO_INTELLIGENCE_IMPORTED' && <p className="text-sm text-amber-200">NO_INTELLIGENCE_IMPORTED · upload and review an offline source to begin.</p>}
         {status?.state === 'INTELLIGENCE_UNAVAILABLE' && <p className="text-sm text-amber-200">INTELLIGENCE_UNAVAILABLE · no approved, enabled, unexpired IOC source is available.</p>}
-        <p className="text-xs text-white/40">Outbound feed requests: {status?.outbound_feed_requests_enabled === false ? 'disabled' : 'unavailable'} · missing reputation is not a malicious verdict.</p>
+        <p className="text-xs text-white/40">Automatic feed synchronization: disabled · external lookups: explicit administrator action only · missing reputation is not a malicious verdict.</p>
         <div className="flex flex-wrap gap-2">{Object.entries(status?.ioc_counts_by_type || {}).map(([type, count]) => <span key={type} className="rounded-full border border-white/10 px-2 py-1 text-xs text-white/60">{type}: {count}</span>)}</div>
+        <div className="grid gap-2 sm:grid-cols-2 xl:grid-cols-4">{Object.entries((admin ? providerPolicyStatus : status?.provider_status)?.providers || {}).map(([provider, item]) => <div key={provider} className="rounded border border-white/10 px-3 py-2 text-xs"><span className="font-semibold text-white">{provider}</span><span className="ml-2 text-cyan">{item.state}</span><p className="mt-1 text-white/40">{item.last_verified_at ? `Last verified ${item.last_verified_at}` : item.credential_configured ? 'Credentials are present; provider access is not confirmed until a response is received.' : 'No verified provider response is available.'}</p></div>)}</div>
       </Section>
 
       <Section title="2. Imported Feeds">
@@ -278,17 +343,23 @@ export default function SihThreatIntelligence() {
         <input className={input} value={iocSearch} onChange={(event) => setIocSearch(event.target.value)} placeholder="Search indicator" maxLength={255} />
         <button className={button}><Search size={14} className="inline" /> Search</button>
       </form>}>
-        <div className="overflow-x-auto"><table className="w-full min-w-[650px] text-left text-xs"><thead className="text-white/45"><tr><th className="p-2">Type</th><th className="p-2">Normalized IOC</th><th className="p-2">Sources</th><th className="p-2">Provenance</th></tr></thead><tbody>
-          {(iocs.items || []).map((item) => <tr key={item.ioc_id} className="border-t border-white/5"><td className="p-2">{item.ioc_type}</td><td className="break-all p-2 font-mono">{item.normalized_value}</td><td className="p-2">{item.source_count}</td><td className="p-2"><details><summary className="cursor-pointer text-cyan">View source records</summary><pre className="mt-2 max-w-xl overflow-auto whitespace-pre-wrap text-[10px] text-white/55">{JSON.stringify(item.sources, null, 2)}</pre></details></td></tr>)}
-          {!iocs.items?.length && <tr><td className="p-3 text-white/45" colSpan="4">No IOC records match this view.</td></tr>}
+        <div className="overflow-x-auto"><table className="w-full min-w-[760px] text-left text-xs"><thead className="text-white/45"><tr><th className="p-2">Type</th><th className="p-2">Normalized IOC</th><th className="p-2">Sources</th><th className="p-2">Provenance</th>{admin && <th className="p-2">External action</th>}</tr></thead><tbody>
+          {(iocs.items || []).map((item) => <tr key={item.ioc_id} className="border-t border-white/5 align-top"><td className="p-2">{item.ioc_type}</td><td className="break-all p-2 font-mono">{item.normalized_value}<span className="mt-1 block text-[9px] text-white/35">IOC {item.ioc_id}</span></td><td className="p-2">{item.source_count}</td><td className="p-2"><details><summary className="cursor-pointer text-cyan">View source records</summary><pre className="mt-2 max-w-xl overflow-auto whitespace-pre-wrap text-[10px] text-white/55">{JSON.stringify(item.sources, null, 2)}</pre></details></td>{admin && <td className="min-w-56 p-2"><label className="flex gap-2 text-[10px] text-white/55"><input type="checkbox" checked={draft.external_ioc_allowlist.includes(item.ioc_id)} onChange={() => toggleAllowedIoc(item.ioc_id)} />Allow this exact IOC for external lookup</label>{configuration?.configuration?.external_enrichment_enabled && configuration.configuration.external_ioc_allowlist?.includes(item.ioc_id) && <div className="mt-2 flex flex-wrap gap-1">{(configuration.configuration.external_provider_allowlist || []).map((provider) => <button key={provider} className={button} disabled={busy} onClick={() => requestProviderLookup(provider, item.ioc_id)}>Query {provider}</button>)}</div>}{providerResults[item.ioc_id] && <pre className="mt-2 max-w-sm overflow-auto whitespace-pre-wrap text-[9px] text-white/55">{JSON.stringify(providerResults[item.ioc_id], null, 2)}</pre>}</td>}</tr>)}
+          {!iocs.items?.length && <tr><td className="p-3 text-white/45" colSpan={admin ? 5 : 4}>No IOC records match this view.</td></tr>}
         </tbody></table></div>
         <div className="flex items-center justify-between text-xs text-white/50"><span>{iocs.total || 0} indicators · page offset {iocOffset}</span><div className="flex gap-2"><button className={button} disabled={iocOffset === 0} onClick={() => setIocOffset(Math.max(0, iocOffset - 50))}>Previous</button><button className={button} disabled={iocOffset + 50 >= (iocs.total || 0)} onClick={() => setIocOffset(iocOffset + 50)}>Next</button></div></div>
       </Section>
 
       {admin && <Section title="5. Configuration">
-        <p className="text-xs text-white/50">{configuration?.state || 'UNCONFIGURED'} · limits are administrator supplied. No feed schedule or outbound integration is created.</p>
+        <p className="text-xs text-white/50">{configuration?.state || 'UNCONFIGURED'} · limits and any external sharing policy are administrator supplied. No feed schedule is created.</p>
         <form onSubmit={updateConfig} className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
           {CONFIG_FIELDS.map(([key, label]) => <label key={key} className="space-y-1 text-xs text-white/60">{label}<input className={`${input} block w-full`} type="number" min="1" step="1" required value={draft[key]} onChange={(event) => setDraft((current) => ({ ...current, [key]: event.target.value }))} /></label>)}
+          <fieldset className="space-y-2 rounded border border-amber-300/20 p-3 sm:col-span-2 lg:col-span-4"><legend className="px-1 text-xs text-amber-100">Optional external enrichment policy · disabled by default</legend>
+            <label className="flex items-center gap-2 text-xs text-white/65"><input type="checkbox" checked={draft.external_enrichment_enabled} onChange={(event) => setDraft((current) => ({ ...current, external_enrichment_enabled: event.target.checked }))} />Enable explicit external provider requests</label>
+            <p className="text-[10px] text-white/45">Only selected exact IOC IDs may be sent. Private or non-global IPs, internal domains, URLs and CIDRs are blocked by the backend. A lookup occurs only after the administrator clicks a provider button.</p>
+            <label className="block max-w-xs space-y-1 text-xs text-white/60">Maximum provider requests per minute<input className={`${input} block w-full`} type="number" min="0" max="60" step="1" value={draft.external_requests_per_minute} onChange={(event) => setDraft((current) => ({ ...current, external_requests_per_minute: event.target.value }))} /></label>
+            <div className="flex flex-wrap gap-3">{PROVIDERS.map((provider) => <label key={provider} className="flex items-center gap-2 text-xs text-white/65"><input type="checkbox" checked={draft.external_provider_allowlist.includes(provider)} onChange={() => toggleProvider(provider)} />{provider}</label>)}</div>
+          </fieldset>
           <button className={button} disabled={busy}>Save limits</button>
         </form>
       </Section>}
@@ -297,13 +368,20 @@ export default function SihThreatIntelligence() {
         <p className="text-xs text-white/50">Correlation runs only after an explicit administrator action against retained capture metadata. It does not make network connections or read packet payloads.</p>
         <form className="flex flex-wrap gap-2" onSubmit={runCorrelation}>
           <select className={input} value={captureId} onChange={(event) => setCaptureId(event.target.value)} required><option value="">Select completed capture</option>{captures.map((capture) => <option key={capture.capture_id} value={capture.capture_id}>{capture.file_name} · {capture.capture_id} · {capture.flow_count} flows</option>)}</select>
+          <select className={input} value={analysisMode} onChange={(event) => setAnalysisMode(event.target.value)}><option value="PCAP_REPLAY">PCAP_REPLAY</option><option value="HISTORICAL_ANALYSIS">HISTORICAL_ANALYSIS</option></select>
+          {analysisMode === 'HISTORICAL_ANALYSIS' && <><label className="text-xs text-white/50">Start<input className={`${input} ml-2`} type="datetime-local" required value={startAt} onChange={(event) => setStartAt(event.target.value)} /></label><label className="text-xs text-white/50">End<input className={`${input} ml-2`} type="datetime-local" required value={endAt} onChange={(event) => setEndAt(event.target.value)} /></label></>}
           <button className={button} disabled={busy || !captures.length}><Activity size={14} className="mr-1 inline" />Run IOC correlation</button>
           <button type="button" className={button} disabled={busy || !configuration?.configuration} onClick={pruneRetention}>Run retention cleanup</button>
         </form>
         {jobs.map((job) => <article key={job.job_id} className="flex flex-wrap items-center justify-between gap-2 border-t border-white/5 pt-2 text-xs">
-          <span>{job.job_id} · {job.state} · {job.observations_evaluated} fields · {job.matches} matches · {job.no_matches} no match · {job.expired_matches} expired · {job.insufficient_data} insufficient{job.records_truncated ? ' · RECORD CAP REACHED' : ''}</span>
+          <span>{job.job_id} · {job.source_mode || 'SOURCE_UNAVAILABLE'} · {job.state} · {job.observations_evaluated} fields · {job.matches} matches · {job.no_matches} no match · {job.expired_matches} expired · {job.insufficient_data} insufficient{job.records_truncated ? ' · RECORD CAP REACHED' : ''}</span>
           {['QUEUED', 'RUNNING'].includes(job.state) && <button className={button} disabled={busy} onClick={() => cancelJob(job.job_id)}>Cancel</button>}
         </article>)}
+      </Section>}
+
+      {admin && <Section title="9. External Provider Request Audit">
+        <p className="text-xs text-white/45">Audit rows contain provider, IOC ID, request state, timestamps and a response digest. Provider secrets, raw requests and full provider responses are not stored.</p>
+        {providerLookups.length ? <div className="space-y-2">{providerLookups.map((item) => <article key={item.lookup_id} className="grid gap-1 border-t border-white/5 py-2 text-xs sm:grid-cols-[1fr_auto]"><span>{item.provider} · {item.state} · IOC {item.ioc_id || 'removed'}{item.from_cache ? ' · cache' : ''} · {item.error_code || 'response stored'}</span><span className="text-white/40">{item.requested_at}</span></article>)}</div> : <p className="text-xs text-white/45">No external provider lookup has been requested.</p>}
       </Section>}
 
       <Section title="7. Correlation Results" action={<button className={button} onClick={() => setCorrOffset(0)}>Latest results</button>}>

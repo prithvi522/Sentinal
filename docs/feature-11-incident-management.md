@@ -10,7 +10,8 @@ No incidents or background jobs are created at startup. Correlation runs only af
 
 - Features 3–8 are loaded from their existing alert tables. Feature 1 capture rows and Feature 2 flow summaries are attached as contextual evidence only; they do not create incidents by themselves.
 - Feature 9 assessment results are eligible only when their stored result says `alert_published: true`.
-- Feature 10 records are eligible only for `MATCH_CONFIRMED` or `IOC_EXPIRED`.
+- Feature 10 records are eligible only for `MATCH_CONFIRMED`; expired or otherwise invalid IOC matches are retained for review but do not become incident candidates.
+- Feature 10 provider enrichment is included only as sanitized source context from an already completed administrator-requested lookup. It supplies no incident severity or confidence and cannot increase the detector's severity.
 - Records marked as simulated/demo/Attack Simulator data are excluded.
 - Feature 11 stores a source snapshot and SHA-256 content digest. A later version of a source record creates another evidence snapshot; original detection rows are not edited or removed. This is an application integrity check, not a cryptographic chain-of-custody claim.
 - Missing timestamps, addresses, flow identifiers, confidence, and severities remain unavailable. Feature 11 does not assign an incident confidence score.
@@ -33,6 +34,8 @@ Capture ID, time proximity, or severity by itself never joins records. Shared ad
 ## Severity and lifecycle
 
 Incident severity is the highest recognized severity among retained supporting source records (`CRITICAL > HIGH > MEDIUM > LOW`). It is `UNAVAILABLE` when source severity is unavailable. Original source severity and confidence remain on each evidence snapshot; no confidence is inferred for an incident.
+
+Feature 10 correlation job mode, capture reference, configuration version, result state and progress are persisted independently of correlation evidence rows. Incident enrichment continues to use only persisted confirmed IOC matches; job lifecycle recovery never repeats provider requests or creates replacement correlations.
 
 Statuses are `NEW`, `OPEN`, `INVESTIGATING`, `CONTAINMENT_RECOMMENDED`, `RESOLVED`, `CLOSED`, and `REOPENED`. Status changes require a reason, and resolution/closure requires a longer explanation. `CONTAINMENT_RECOMMENDED` is a case label only: this module does not send packets, scan, block traffic, or execute mitigation.
 

@@ -1,15 +1,16 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
+import { ROUTES } from '../src/lib/routes.js';
 
 const app = await readFile(new URL('../src/App.jsx', import.meta.url), 'utf8');
 const shell = await readFile(new URL('../src/components/AppShell.jsx', import.meta.url), 'utf8');
 const page = await readFile(new URL('../src/pages/OneWaySafety.jsx', import.meta.url), 'utf8');
 
 test('Feature 13 is registered at its dedicated protected route and navigation entry', () => {
-  assert.match(app, /\/unidirectional-defense\/one-way-safety/);
+  assert.ok(app.includes(`path: ROUTES.feature13`));
   assert.match(app, /<OneWaySafety\s*\/>/);
-  assert.match(shell, /to: '\/unidirectional-defense\/one-way-safety', label: 'One-Way Safety Verification'/);
+  assert.ok(shell.includes(`to: ROUTES.feature13, label: 'One-Way Safety Verification'`));
   assert.match(app, /path: '\/admin\/dashboard', element: <ProtectedRoute requiredRole="admin"><Dashboard \/><\/ProtectedRoute>/);
   assert.match(app, /path: '\/dashboard', element: <ProtectedRoute requiredRole="analyst"><Dashboard \/><\/ProtectedRoute>/);
   assert.doesNotMatch(shell, /Breadcrumb|NAV_GROUPS|RoleNavigation/);

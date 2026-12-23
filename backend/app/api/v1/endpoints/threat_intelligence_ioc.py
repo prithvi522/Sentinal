@@ -12,10 +12,11 @@ from app.models.traffic_capture import TrafficCapture
 from app.models.user import User
 from app.schemas.threat_intelligence_ioc import (
     CancelCorrelationRequest, CorrelationRunRequest, CsvColumnMapping,
-    FeedStatePayload, ThreatIntelConfigurationPayload,
+    FeedStatePayload, ProviderLookupRequest, ThreatIntelConfigurationPayload, ThreatIntelProvider,
 )
 from app.services.sih_threat_intelligence import SihThreatIntelligence, sih_threat_intelligence
 from app.services.threat_intel_ioc_parsing import ThreatIntelImportError
+from app.services.threat_intel_providers import threat_intel_providers
 
 
 router = APIRouter()
@@ -66,6 +67,41 @@ def get_configuration(_: User = Depends(require_admin)):
         state = "UNAVAILABLE"
     return {"state": state, "configuration_version": version,
             "configuration": payload.model_dump(mode="json") if payload else None, "errors": errors}
+
+
+@router.get("/providers/status")
+def provider_status(_: User = Depends(require_admin), db: Session = Depends(get_db)):
+    configuration, _, errors = sih_threat_intelligence.load_configuration()
+    status = threat_intel_providers.status(db, configuration, include_policy=True)
+    return {"configuration_state": "CONFIGURED" if configuration else "UNCONFIGURED",
+            "configuration_errors": errors, **status}
+
+
+@router.get("/providers/lookups")
+def provider_lookup_history(limit: int = Query(50, ge=1, le=200),
+                            _: User = Depends(require_admin), db: Session = Depends(get_db)):
+    return {"items": threat_intel_providers.history(db, limit=limit)}
+
+
+@router.post("/providers/{provider}/lookup")
+async def provider_lookup(provider: ThreatIntelProvider, payload: ProviderLookupRequest,
+                          user: User = Depends(require_admin), db: Session = Depends(get_db)):
+    configuration, _, errors = sih_threat_intelligence.load_configuration()
+    if configuration is None:
+        raise HTTPException(status_code=409, detail="Valid Feature 10 configuration is required: " + "; ".join(errors))
+    try:
+        return await threat_intel_providers.lookup(
+            db, provider=provider, ioc_id=payload.ioc_id, requested_by=user.email,
+            configuration=configuration,
+        )
+    except Exception as exc:
+        from app.services.threat_intel_providers import ProviderLookupError
+        if isinstance(exc, ProviderLookupError):
+            status_code = (429 if exc.state == "RATE_LIMITED" else
+                           422 if exc.code in {"INDICATOR_NOT_PUBLIC", "IOC_TYPE_UNSUPPORTED"} else
+                           503 if exc.state in {"TEMPORARILY_UNAVAILABLE", "ERROR", "AUTHENTICATION_FAILED", "RESPONSE_INVALID"} else 409)
+            raise HTTPException(status_code=status_code, detail={"state": exc.state, "code": exc.code, "message": str(exc)}) from exc
+        raise
 
 
 @router.put("/configuration")
@@ -152,7 +188,7 @@ def delete_feed(feed_id: str, _: User = Depends(require_admin), db: Session = De
 
 @router.get("/iocs")
 def iocs(limit: int = Query(50, ge=1, le=200), offset: int = Query(0, ge=0),
-         ioc_type: str | None = Query(None, pattern="^(IPV4|IPV6|DOMAIN|URL|MD5|SHA1|SHA256|JA3|JA3S|JA4)$"),
+         ioc_type: str | None = Query(None, pattern="^(IPV4|IPV6|CIDR|DOMAIN|URL|MD5|SHA1|SHA256|JA3|JA3S|JA4)$"),
          search: str | None = Query(None, min_length=1, max_length=255),
          user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     return SihThreatIntelligence.list_iocs(db, limit=limit, offset=offset, ioc_type=ioc_type,
@@ -183,6 +219,9 @@ def ioc_detail(ioc_id: str, user: User = Depends(get_current_user), db: Session 
                                 "last_seen": row.last_seen.isoformat() + "Z" if row.last_seen else None,
                                 "expires_at": row.expires_at.isoformat() + "Z" if row.expires_at else None,
                                 "confidence": row.source_confidence, "severity": row.source_severity,
+                                "threat_classification": (row.original_record or {}).get("_sentinelai_provenance", {}).get("threat_classification"),
+                                "metadata_sha256": (row.original_record or {}).get("_sentinelai_provenance", {}).get("metadata_sha256"),
+                                "metadata_version": (row.original_record or {}).get("_sentinelai_provenance", {}).get("metadata_version"),
                                 "original_record": row.original_record, "parsing_status": row.parsing_status,
                                 "validity_status": row.validity_status, "parsing_error": row.parsing_error}
                                for row, feed in sources]}
@@ -199,8 +238,8 @@ def delete_ioc(ioc_id: str, _: User = Depends(require_admin), db: Session = Depe
 @router.get("/correlations")
 def correlations(limit: int = Query(50, ge=1, le=200), offset: int = Query(0, ge=0),
                  capture_id: str | None = Query(None, min_length=1, max_length=64),
-                 match_status: str | None = Query(None, pattern="^(MATCH_CONFIRMED|NO_MATCH|INSUFFICIENT_DATA|INTELLIGENCE_UNAVAILABLE|IOC_EXPIRED|IOC_INVALID)$"),
-                 ioc_type: str | None = Query(None, pattern="^(IPV4|IPV6|DOMAIN|URL|MD5|SHA1|SHA256|JA3|JA3S|JA4)$"),
+                 match_status: str | None = Query(None, pattern="^(MATCH_CONFIRMED|NO_MATCH|INSUFFICIENT_DATA|INTELLIGENCE_UNAVAILABLE|IOC_EXPIRED|IOC_INVALID|IOC_NOT_VALID_AT_EVENT_TIME)$"),
+                 ioc_type: str | None = Query(None, pattern="^(IPV4|IPV6|CIDR|DOMAIN|URL|MD5|SHA1|SHA256|JA3|JA3S|JA4)$"),
                  _: User = Depends(get_current_user), db: Session = Depends(get_db)):
     return SihThreatIntelligence.list_correlations(db, limit=limit, offset=offset, capture_id=capture_id,
                                                    status=match_status, ioc_type=ioc_type)
@@ -222,7 +261,10 @@ async def run_correlations(payload: CorrelationRunRequest, user: User = Depends(
     if capture.status != "COMPLETED":
         raise HTTPException(status_code=409, detail="IOC correlation requires a COMPLETED capture")
     try:
-        return await sih_threat_intelligence.create_correlation_job(capture_id=payload.capture_id, requested_by=user.email)
+        return await sih_threat_intelligence.create_correlation_job(
+            capture_id=payload.capture_id, requested_by=user.email, source_mode=payload.analysis_mode,
+            start_at=payload.start_at, end_at=payload.end_at,
+        )
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except (RuntimeError, ValueError) as exc:
@@ -232,7 +274,16 @@ async def run_correlations(payload: CorrelationRunRequest, user: User = Depends(
 @router.get("/correlations/jobs")
 def correlation_jobs(limit: int = Query(50, ge=1, le=200), offset: int = Query(0, ge=0),
                      _: User = Depends(require_admin), db: Session = Depends(get_db)):
-    return SihThreatIntelligence.list_jobs(db, limit=limit, offset=offset)
+    return sih_threat_intelligence.list_jobs(db, limit=limit, offset=offset)
+
+
+@router.get("/correlations/jobs/{job_id}/events")
+def correlation_job_events(job_id: str, limit: int = Query(100, ge=1, le=500),
+                           _: User = Depends(require_admin), db: Session = Depends(get_db)):
+    try:
+        return {"items": sih_threat_intelligence.list_job_events(db, job_id, limit=limit)}
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
 @router.post("/correlations/jobs/{job_id}/cancel")

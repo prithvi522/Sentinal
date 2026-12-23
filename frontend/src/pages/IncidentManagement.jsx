@@ -5,6 +5,7 @@ import AppShell from '../components/AppShell';
 import { useAuth } from '../context/AuthContext';
 import { api } from '../lib/api';
 import { createAlertsSocket } from '../lib/socket';
+import { ROUTES } from '../lib/routes';
 
 const PREFIX = '/unidirectional/incidents';
 const RULES = [
@@ -18,16 +19,16 @@ const RULES = [
 const STATUSES = ['NEW', 'OPEN', 'INVESTIGATING', 'CONTAINMENT_RECOMMENDED', 'RESOLVED', 'CLOSED', 'REOPENED'];
 const MODULES = ['FEATURE1', 'FEATURE2', 'FEATURE3', 'FEATURE4', 'FEATURE5', 'FEATURE6', 'FEATURE7', 'FEATURE8', 'FEATURE9', 'FEATURE10'];
 const MODULE_PATHS = {
-  FEATURE1: '/unidirectional-defense/traffic-ingestion',
-  FEATURE2: '/unidirectional-defense/network-features',
-  FEATURE3: '/unidirectional-defense/ddos-detection',
-  FEATURE4: '/unidirectional-defense/recon-detection',
-  FEATURE5: '/unidirectional-defense/botnet-detection',
-  FEATURE6: '/unidirectional-defense/dns-detection',
-  FEATURE7: '/unidirectional-defense/encrypted-traffic',
-  FEATURE8: '/unidirectional-defense/exfiltration-detection',
-  FEATURE9: '/unidirectional-defense/ai-ml-engine',
-  FEATURE10: '/unidirectional-defense/threat-intelligence',
+  FEATURE1: ROUTES.feature1,
+  FEATURE2: ROUTES.feature2,
+  FEATURE3: ROUTES.feature3,
+  FEATURE4: ROUTES.feature4,
+  FEATURE5: ROUTES.feature5,
+  FEATURE6: ROUTES.feature6,
+  FEATURE7: ROUTES.feature7,
+  FEATURE8: ROUTES.feature8,
+  FEATURE9: ROUTES.feature9,
+  FEATURE10: ROUTES.feature10,
 };
 const box = 'rounded-xl border border-white/10 bg-[#091426]/80 p-4';
 const input = 'rounded-lg border border-white/15 bg-black/30 px-3 py-2 text-sm text-white outline-none focus:border-cyan/60';

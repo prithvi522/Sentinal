@@ -16,7 +16,7 @@ from app.models.ai_ml import AiMlAssessment
 from app.models.ddos_detection import DdosDetectionAlert
 from app.models.incident_management import IncidentAudit, IncidentEvidence, ManagedIncident
 from app.models.recon_detection import ReconDetectionAlert
-from app.models.threat_intelligence_ioc import ThreatIntelIoc, ThreatIntelCorrelation
+from app.models.threat_intelligence_ioc import ThreatIntelIoc, ThreatIntelCorrelation, ThreatIntelProviderLookup
 from app.models.traffic_capture import TrafficCapture
 from app.models.user import User
 from app.schemas.incident_management import IncidentCorrelationPolicyPayload
@@ -308,6 +308,12 @@ def test_shared_ioc_identifier_correlates_and_duplicate_runs_are_idempotent(inci
             intelligence_confidence=None, evidence={"field": "source_ip", "observed_value": "192.0.2.40"}, provenance=[],
         )
         db.add(correlation)
+        db.add(ThreatIntelProviderLookup(
+            lookup_id="provider-incident-evidence", ioc_id="ioc-shared", provider="virustotal",
+            state="AVAILABLE", requested_by="admin@example.test", requested_at=datetime(2026, 4, 1),
+            completed_at=datetime(2026, 4, 1), from_cache=False,
+            response_summary={"last_analysis_stats": {"malicious": 2}}, response_sha256="a" * 64,
+        ))
         db.commit()
     finally:
         db.close()
@@ -318,7 +324,10 @@ def test_shared_ioc_identifier_correlates_and_duplicate_runs_are_idempotent(inci
     assert second["incidents_updated"] == 0
     assert client.get("/api/v1/unidirectional/incidents").json()["total"] == 1
     detail = client.get(f"/api/v1/unidirectional/incidents/{client.get('/api/v1/unidirectional/incidents').json()['items'][0]['incident_id']}").json()
-    assert {row["source_module"] for row in detail["related_alerts"]} == {"FEATURE3", "FEATURE10"}
+    assert {row["source_module"] for row in detail["related_alerts"]} == {"FEATURE3"}
+    intel_evidence = next(row for row in detail["related_iocs"] if row["source_module"] == "FEATURE10")
+    assert intel_evidence["source_payload"]["provider_enrichment_evidence"][0]["lookup_id"] == "provider-incident-evidence"
+    assert detail["severity"] == "HIGH"  # Feature 10 source enrichment does not inflate detector severity.
 
 
 def test_simulated_source_records_are_excluded_from_operational_incidents(incident_env):

@@ -1,6 +1,6 @@
 # SIH26145 known limitations and external verification
 
-**Updated:** 2026-12-22. These limits are evidence boundaries, not claims of completion. Check the live deployment before a demonstration because database records and host availability can change.
+**Updated:** 2026-12-23. These limits are evidence boundaries, not claims of completion. Check the live deployment before a demonstration because database records and host availability can change.
 
 ## Live capture and passive hardware
 
@@ -24,8 +24,10 @@
 
 ## Feature 10 threat intelligence
 
-- The SIH IOC workflow provides local import and explicit historical correlation. Automatic live-feed refresh and continuous correlation of newly observed operational records are not established by this audit.
-- VirusTotal, ThreatFox, AbuseIPDB and Shodan integrations are optional, credential-dependent external services. Credentials, quotas, account permissions, data-disclosure approval and live provider availability were not tested. No indicator/provider request was made for this work.
+- Local import, exact/CIDR correlation, explicit replay/historical jobs and a guarded `LIVE_SENSOR` subscriber are implemented. The subscriber requires the authorized active capture ID and `LIVE_CAPTURE` source markers; a genuine live interface was not available for end-to-end validation in this work.
+- VirusTotal, ThreatFox, AbuseIPDB and Shodan lookups require saved administrator policy, an exact provider and IOC allowlist, server-side credentials, an approved/enabled/unexpired source, a public eligible indicator, and an explicit administrator click. No real provider request was made. Mocked provider tests do not verify credentials, quotas, account permission or provider availability.
+- Provider request limits now use one atomic database bucket per provider account, shared across backend workers. Circuit-breaker state remains process-local. Tests establish SQLite behavior only; PostgreSQL locking semantics still need a disposable PostgreSQL concurrency test. The administrator configuration currently supplies a single requests-per-minute cap applied separately to each provider. Actual provider-specific contractual quotas and external provider access were not verified.
+- Correlation jobs created after the additive Phase 8.1 migration persist source mode, capture reference, configuration version, processing progress, result state and lifecycle events independently of result rows. Startup marks queued/running jobs `INTERRUPTED` without restarting them or repeating provider requests. Legacy jobs predating the migration remain `LEGACY_UNKNOWN` when no source evidence was retained; their original mode cannot be reconstructed.
 - A local IOC equality match is not proof of compromise or an independent reputation verdict. Provider and source confidence is only available when supplied by that source.
 - Protected IP/domain indicators must not be transmitted externally without explicit authorization and a data-disclosure review.
 
@@ -49,11 +51,11 @@
 
 ## Copilot
 
-- The 19 registered capabilities added in this phase are deterministic, read-only local-record actions tested with temporary SQLite fixtures. They return evidence and provenance and use `NO_DATA` when records are absent.
-- IOC capabilities search the local Feature 10 store only. They do not call VirusTotal/ThreatFox/AbuseIPDB/Shodan or calculate an external reputation score.
+- The 20 registered capabilities are deterministic, read-only local-record actions tested with temporary SQLite fixtures. They return evidence and provenance and use `NO_DATA` when records are absent.
+- IOC capabilities search only approved, enabled local Feature 10 sources and can display previously stored provider summaries. They never initiate provider requests or calculate an external reputation score.
 - MITRE mapping is a small explicit mapping table; unmatched categories return `NO_MAPPING`. It is not a complete ATT&CK technique catalogue.
 - Passive recommendations are advisory text from local rules. They cannot execute containment, scan, shell commands, or firewall changes.
-- General free-form chat is separate from the 19 actions. Optional AI providers may be unavailable and can transmit user-supplied prompt/context when configured. AI prose is not measured traffic evidence.
+- General free-form chat is separate from the 20 actions. Optional AI providers may be unavailable and can transmit user-supplied prompt/context when configured. AI prose is not measured traffic evidence.
 
 ## Database and deployment
 

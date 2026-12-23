@@ -2,6 +2,10 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import ipaddress
+import json
+import queue
 import threading
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -15,7 +19,9 @@ from app.db.session import SessionLocal
 from app.models.ai_ml import AiMlAssessment
 from app.models.threat_intelligence_ioc import (
     ThreatIntelConfiguration, ThreatIntelCorrelation, ThreatIntelCorrelationJob,
+    ThreatIntelCorrelationJobEvent, ThreatIntelCorrelationJobMetadata,
     ThreatIntelFeed, ThreatIntelImportHistory, ThreatIntelIoc, ThreatIntelIocProvenance,
+    ThreatIntelProviderLookup,
 )
 from app.models.traffic_capture import TrafficCapture
 from app.schemas.threat_intelligence_ioc import CsvColumnMapping, ThreatIntelConfigurationPayload
@@ -63,6 +69,28 @@ def _record_ref(record: dict[str, Any], fallback: str) -> str:
     return fallback[:255]
 
 
+def _source_classification(record: dict[str, Any]) -> str | None:
+    for key in ("threat_classification", "classification", "threat_type", "malware_family", "malware"):
+        value = record.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()[:128]
+    return None
+
+
+def _record_metadata_hash(record: dict[str, Any]) -> str:
+    canonical = json.dumps(_json_safe(record), sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _is_synthetic_source(record: dict[str, Any]) -> bool:
+    source_values = [record.get(key) for key in ("source_type", "source_mode", "source_provenance", "origin")]
+    normalized = {str(value).strip().upper().replace("-", "_") for value in source_values if value is not None}
+    return record.get("simulated") is True or any(
+        value.startswith(("SYNTHETIC", "DEMO", "ATTACK_SIMULATOR")) or value in {"SIMULATED", "SAMPLE_FIXTURE"}
+        for value in normalized
+    )
+
+
 def _domain_candidates(value: str) -> list[str]:
     normalized = normalize_ioc("DOMAIN", value)[1]
     labels = normalized.split(".")
@@ -75,6 +103,115 @@ class SihThreatIntelligence:
         self._cancel_events: dict[str, threading.Event] = {}
         self._active_job_id: str | None = None
         self._job_lock = asyncio.Lock()
+        self._live_lock = threading.RLock()
+        self._live_queue: queue.Queue[dict[str, Any]] | None = None
+        self._live_thread: threading.Thread | None = None
+        self._live_stop_event: threading.Event | None = None
+        self._live_job_id: str | None = None
+        self._live_capture_id: str | None = None
+        self._live_metrics: dict[str, Any] = self._empty_live_metrics("NOT_CONFIGURED")
+
+    @staticmethod
+    def _empty_live_metrics(state: str, reason: str | None = None) -> dict[str, Any]:
+        return {"state": state, "capture_id": None, "worker_count": 0, "records_queued": 0,
+                "records_processed": 0, "matches": 0, "queue_drops": 0,
+                "last_processed_at": None, "last_error": reason}
+
+    @staticmethod
+    def _append_job_event(db: Session, job_id: str, event_type: str, state: str,
+                          processing_stage: str, *, actor: str | None = None,
+                          details: dict[str, Any] | None = None) -> None:
+        db.add(ThreatIntelCorrelationJobEvent(
+            event_id=uuid.uuid4().hex, job_id=job_id, event_type=event_type,
+            state=state, processing_stage=processing_stage, actor=actor,
+            details=_json_safe(details or {}),
+        ))
+
+    @classmethod
+    def _create_job_metadata(cls, db: Session, *, job_id: str, source_mode: str,
+                             capture_id: str, requested_by: str,
+                             configuration_version: int | None,
+                             start_at: datetime | None = None,
+                             end_at: datetime | None = None,
+                             state: str = "QUEUED", stage: str = "QUEUED") -> None:
+        now = _utcnow_naive()
+        db.add(ThreatIntelCorrelationJobMetadata(
+            job_id=job_id, source_mode=source_mode, capture_reference=capture_id,
+            analysis_start_at=start_at, analysis_end_at=end_at,
+            configuration_version=configuration_version, created_at=now,
+            processing_started_at=now if state == "RUNNING" else None,
+            processing_stage=stage, result_state="RECOVERING", updated_at=now,
+            dropped_records=0,
+        ))
+        cls._append_job_event(db, job_id, "JOB_CREATED", state, stage,
+                              actor=requested_by, details={"source_mode": source_mode, "capture_reference": capture_id})
+
+    @staticmethod
+    def _job_result_state(*, matches: int, records_received: int,
+                          no_matches: int, unavailable_count: int,
+                          insufficient_data: int, state: str) -> str:
+        if state == "FAILED":
+            return "FAILED"
+        if state == "INTERRUPTED":
+            return "INTERRUPTED"
+        if state == "CANCELLED":
+            return "CANCELLED"
+        if matches:
+            return "MATCHES_FOUND"
+        if records_received == 0:
+            return "NO_DATA"
+        if unavailable_count and no_matches == 0:
+            return "UNAVAILABLE"
+        if insufficient_data and no_matches == 0:
+            return "UNAVAILABLE"
+        return "NO_MATCHES"
+
+    @classmethod
+    def _finish_job(cls, db: Session, job: ThreatIntelCorrelationJob, *, state: str,
+                    result_state: str, stage: str, reason: str | None = None,
+                    error_count: int | None = None, actor: str | None = None) -> None:
+        now = _utcnow_naive()
+        job.state = state
+        job.completed_at = now
+        metadata = db.get(ThreatIntelCorrelationJobMetadata, job.job_id)
+        if metadata:
+            metadata.processing_completed_at = now
+            metadata.processing_stage = stage
+            metadata.result_state = result_state
+            metadata.completion_reason = (reason or "")[:1000] or None
+            metadata.updated_at = now
+            if error_count is not None:
+                metadata.error_count = error_count
+        cls._append_job_event(db, job.job_id, "JOB_" + stage, state, stage,
+                              actor=actor, details={"result_state": result_state, "reason": reason})
+
+    @staticmethod
+    def reconcile_interrupted_jobs(db: Session) -> int:
+        """Mark queued/running jobs left by process death; never restart work."""
+        rows = db.query(ThreatIntelCorrelationJob).filter(
+            ThreatIntelCorrelationJob.state.in_(("QUEUED", "RUNNING")),
+        ).all()
+        reconciled = 0
+        now = _utcnow_naive()
+        for job in rows:
+            metadata = db.get(ThreatIntelCorrelationJobMetadata, job.job_id)
+            job.state = "INTERRUPTED"
+            job.completed_at = now
+            job.error = "Backend process stopped before completion; this job was not restarted."
+            if metadata:
+                metadata.processing_completed_at = now
+                metadata.processing_stage = "INTERRUPTED"
+                metadata.result_state = "INTERRUPTED"
+                metadata.completion_reason = job.error
+                metadata.updated_at = now
+            SihThreatIntelligence._append_job_event(
+                db, job.job_id, "JOB_INTERRUPTED", "INTERRUPTED", "INTERRUPTED",
+                details={"reason": "Backend process stopped; no external requests or correlation work were replayed."},
+            )
+            reconciled += 1
+        if reconciled:
+            db.commit()
+        return reconciled
 
     @staticmethod
     def load_configuration() -> tuple[ThreatIntelConfigurationPayload | None, int | None, list[str]]:
@@ -149,6 +286,8 @@ class SihThreatIntelligence:
             last_import = db.query(func.max(ThreatIntelImportHistory.imported_at)).filter(
                 ThreatIntelImportHistory.state.in_(("PENDING_REVIEW", "APPROVED")),
             ).scalar()
+            from app.services.threat_intel_providers import threat_intel_providers
+            provider_status = threat_intel_providers.status(db, configuration)
             correlation_count = db.query(func.count(ThreatIntelCorrelation.correlation_id)).scalar() or 0
             matched_count = db.query(func.count(ThreatIntelCorrelation.correlation_id)).filter(
                 ThreatIntelCorrelation.match_status == "MATCH_CONFIRMED",
@@ -169,8 +308,11 @@ class SihThreatIntelligence:
                 "correlation_count": int(correlation_count), "matched_ioc_count": int(matched_count),
                 "last_successful_import_at": last_import.isoformat() + "Z" if last_import else None,
                 "last_import_is_successful": bool(last_import),
-                "active_correlation_job_count": int(bool(self._active_job_id)),
+                "active_correlation_job_count": int(bool(self._active_job_id) or self._live_thread is not None),
                 "outbound_feed_requests_enabled": False,
+                "provider_status": provider_status,
+                "live_worker": dict(self._live_metrics),
+                "source_modes": ["LIVE_SENSOR", "PCAP_REPLAY", "HISTORICAL_ANALYSIS", "SYNTHETIC_DEMO"],
                 "status_semantics": "No reputation, score, malicious verdict, or freshness timestamp is generated without an imported source record.",
             }
         except Exception as exc:
@@ -181,8 +323,9 @@ class SihThreatIntelligence:
                     "ioc_counts_by_type": {}, "feed_count": None, "enabled_approved_feed_count": None,
                     "expired_ioc_count": None, "invalid_ioc_count": None, "correlation_count": None,
                     "matched_ioc_count": None, "last_successful_import_at": None,
-                    "active_correlation_job_count": int(bool(self._active_job_id)),
-                    "outbound_feed_requests_enabled": False}
+                    "active_correlation_job_count": int(bool(self._active_job_id) or self._live_thread is not None),
+                    "outbound_feed_requests_enabled": False, "provider_status": {"state": "UNAVAILABLE"},
+                    "live_worker": dict(self._live_metrics)}
         finally:
             db.close()
 
@@ -269,6 +412,12 @@ class SihThreatIntelligence:
             provenance_rows = []
             for item in records:
                 indicator = identity_map.get((item.ioc_type, item.normalized_value)) if item.ioc_type else None
+                original_record = _json_safe(item.original_record)
+                original_record["_sentinelai_provenance"] = {
+                    "metadata_sha256": _record_metadata_hash(item.original_record),
+                    "metadata_version": 1,
+                    "threat_classification": _source_classification(item.original_record),
+                }
                 provenance_rows.append(ThreatIntelIocProvenance(
                     provenance_id=uuid.uuid4().hex, ioc_id=indicator.ioc_id if indicator else None,
                     feed_id=feed_id, import_id=import_id, record_index=item.record_index,
@@ -276,7 +425,7 @@ class SihThreatIntelligence:
                     source_reference=item.source_reference, first_seen=item.first_seen, last_seen=item.last_seen,
                     expires_at=item.expires_at, source_confidence=item.confidence, source_severity=item.severity,
                     validity_status=item.validity_status, parsing_status=item.parsing_status,
-                    parsing_error=item.parsing_error, original_record=_json_safe(item.original_record),
+                    parsing_error=item.parsing_error, original_record=original_record,
                 ))
             for start in range(0, len(provenance_rows), 500):
                 db.add_all(provenance_rows[start:start + 500])
@@ -359,7 +508,10 @@ class SihThreatIntelligence:
                                         "first_seen": item.first_seen.isoformat() + "Z" if item.first_seen else None,
                                         "last_seen": item.last_seen.isoformat() + "Z" if item.last_seen else None,
                                         "expires_at": item.expires_at.isoformat() + "Z" if item.expires_at else None,
-                                        "confidence": item.source_confidence, "severity": item.source_severity}
+                                        "confidence": item.source_confidence, "severity": item.source_severity,
+                                        "threat_classification": (item.original_record or {}).get("_sentinelai_provenance", {}).get("threat_classification"),
+                                        "metadata_sha256": (item.original_record or {}).get("_sentinelai_provenance", {}).get("metadata_sha256"),
+                                        "metadata_version": (item.original_record or {}).get("_sentinelai_provenance", {}).get("metadata_version")}
                                        for item, feed in provenance]})
         return {"items": output, "total": total, "limit": limit, "offset": offset}
 
@@ -457,13 +609,26 @@ class SihThreatIntelligence:
                 "expired_provenance_removed": expired_count,
                 "orphan_indicators_removed": len(orphan_ids)}
 
-    async def create_correlation_job(self, *, capture_id: str, requested_by: str) -> dict[str, Any]:
+    async def create_correlation_job(self, *, capture_id: str, requested_by: str,
+                                    source_mode: str = "PCAP_REPLAY",
+                                    start_at: datetime | None = None,
+                                    end_at: datetime | None = None) -> dict[str, Any]:
+        if source_mode not in {"PCAP_REPLAY", "HISTORICAL_ANALYSIS"}:
+            raise ValueError("Capture correlation supports PCAP_REPLAY or HISTORICAL_ANALYSIS only.")
+        start_at = _parse_datetime(start_at)
+        end_at = _parse_datetime(end_at)
+        if source_mode == "HISTORICAL_ANALYSIS" and (start_at is None or end_at is None or end_at <= start_at):
+            raise ValueError("Historical analysis requires a valid start_at/end_at range.")
+        if source_mode == "PCAP_REPLAY" and (start_at is not None or end_at is not None):
+            raise ValueError("PCAP_REPLAY does not accept a historical time range.")
         async with self._job_lock:
+            if self._live_thread is not None:
+                raise RuntimeError("Stop the active Feature 10 LIVE_SENSOR worker before starting capture correlation.")
             if self._active_job_id:
                 task = self._jobs.get(self._active_job_id)
                 if task and not task.done():
                     raise RuntimeError("A Feature 10 correlation job is already active.")
-            configuration, _, errors = self.load_configuration()
+            configuration, configuration_version, errors = self.load_configuration()
             if configuration is None:
                 raise ValueError("Valid administrator Feature 10 configuration is required: " + "; ".join(errors))
             db = SessionLocal()
@@ -475,6 +640,12 @@ class SihThreatIntelligence:
                     raise ValueError("IOC correlation requires a COMPLETED capture.")
                 job_id = uuid.uuid4().hex
                 db.add(ThreatIntelCorrelationJob(job_id=job_id, capture_id=capture_id, state="QUEUED", requested_by=requested_by))
+                db.flush()
+                self._create_job_metadata(
+                    db, job_id=job_id, source_mode=source_mode, capture_id=capture_id,
+                    requested_by=requested_by, configuration_version=configuration_version,
+                    start_at=start_at, end_at=end_at,
+                )
                 db.commit()
             except Exception:
                 db.rollback()
@@ -484,13 +655,207 @@ class SihThreatIntelligence:
             cancel_event = threading.Event()
             self._cancel_events[job_id] = cancel_event
             self._active_job_id = job_id
-            task = asyncio.create_task(self._run_correlation_job(job_id, cancel_event), name=f"sih-threat-intel-{job_id}")
+            task = asyncio.create_task(
+                self._run_correlation_job(job_id, cancel_event, source_mode, start_at, end_at),
+                name=f"sih-threat-intel-{job_id}",
+            )
             self._jobs[job_id] = task
-            return {"job_id": job_id, "capture_id": capture_id, "state": "QUEUED"}
+            return {"job_id": job_id, "capture_id": capture_id, "state": "QUEUED", "source_mode": source_mode,
+                    "analysis_window": {"start_at": start_at.isoformat() + "Z", "end_at": end_at.isoformat() + "Z"}
+                    if start_at and end_at else None}
 
-    async def _run_correlation_job(self, job_id: str, cancel_event: threading.Event) -> None:
+    def start_live_capture(self, capture_id: str, requested_by: str) -> dict[str, Any]:
+        """Start bounded, local-only IOC matching for an authorized live capture."""
+        with self._live_lock:
+            if self._live_thread is not None:
+                return {**self._live_metrics, "reason": "A Feature 10 live worker is already running."}
+            if self._active_job_id:
+                return {**self._empty_live_metrics("NOT_CONFIGURED", "A historical/replay correlation job is active."),
+                        "capture_id": capture_id}
+            configuration, configuration_version, errors = self.load_configuration()
+            if configuration is None:
+                self._live_metrics = self._empty_live_metrics("NOT_CONFIGURED", "; ".join(errors))
+                self._live_metrics["capture_id"] = capture_id
+                return dict(self._live_metrics)
+            db = SessionLocal()
+            try:
+                now = _utcnow_naive()
+                active = db.query(ThreatIntelIoc.ioc_id).join(
+                    ThreatIntelIocProvenance, ThreatIntelIocProvenance.ioc_id == ThreatIntelIoc.ioc_id,
+                ).join(ThreatIntelFeed, ThreatIntelFeed.feed_id == ThreatIntelIocProvenance.feed_id).filter(
+                    ThreatIntelFeed.state == "APPROVED", ThreatIntelFeed.enabled.is_(True),
+                    ThreatIntelIocProvenance.validity_status == "VALID",
+                    or_(ThreatIntelIocProvenance.expires_at.is_(None), ThreatIntelIocProvenance.expires_at > now),
+                ).first()
+                if active is None:
+                    self._live_metrics = self._empty_live_metrics(
+                        "NOT_CONFIGURED", "No approved, enabled, unexpired local IOC source is available.",
+                    )
+                    self._live_metrics["capture_id"] = capture_id
+                    return dict(self._live_metrics)
+                job_id = uuid.uuid4().hex
+                db.add(ThreatIntelCorrelationJob(job_id=job_id, capture_id=capture_id, state="RUNNING",
+                                                 requested_by=requested_by, started_at=now))
+                db.flush()
+                self._create_job_metadata(
+                    db, job_id=job_id, source_mode="LIVE_SENSOR", capture_id=capture_id,
+                    requested_by=requested_by, configuration_version=configuration_version,
+                    state="RUNNING", stage="WAITING_FOR_TRAFFIC",
+                )
+                db.commit()
+            except Exception:
+                db.rollback()
+                raise
+            finally:
+                db.close()
+            self._live_queue = queue.Queue(maxsize=min(5000, max(16, configuration.correlation_batch_size * 4)))
+            self._live_stop_event = threading.Event()
+            self._live_job_id = job_id
+            self._live_capture_id = capture_id
+            self._live_metrics = {**self._empty_live_metrics("WAITING_FOR_TRAFFIC"), "capture_id": capture_id,
+                                  "worker_count": 1, "job_id": job_id, "source_mode": "LIVE_SENSOR"}
+            worker = threading.Thread(target=self._live_worker_loop, args=(job_id, capture_id, configuration),
+                                      name=f"sih-feature10-live-{capture_id[:12]}", daemon=True)
+            self._live_thread = worker
+            worker.start()
+            return dict(self._live_metrics)
+
+    def submit_live_record_threadsafe(self, packet: dict[str, Any], feature: dict[str, Any]) -> bool:
+        with self._live_lock:
+            capture_id = str(packet.get("capture_id") or "")
+            observation_id = str(packet.get("live_observation_id") or "")
+            valid = (self._live_thread is not None and capture_id == self._live_capture_id
+                     and packet.get("source_provenance") == "LIVE_CAPTURE"
+                     and feature.get("source_provenance") == "LIVE_CAPTURE"
+                     and feature.get("observation_classification") == "LIVE_CAPTURE"
+                     and str(feature.get("capture_id") or "") == capture_id
+                     and observation_id.startswith(f"{capture_id}:")
+                     and packet.get("simulated") is not True)
+            if not valid or self._live_queue is None:
+                return False
+            try:
+                self._live_queue.put_nowait({"packet": dict(packet), "feature": dict(feature)})
+            except queue.Full:
+                self._live_metrics["queue_drops"] += 1
+                self._live_metrics["state"] = "DEGRADED"
+                self._live_metrics["last_error"] = "Feature 10 live correlation queue reached its configured bound."
+                return False
+            self._live_metrics["records_queued"] += 1
+            if self._live_metrics["state"] == "WAITING_FOR_TRAFFIC":
+                self._live_metrics["state"] = "ACTIVE"
+            return True
+
+    def _live_worker_loop(self, job_id: str, capture_id: str,
+                          configuration: ThreatIntelConfigurationPayload) -> None:
+        stop_event = self._live_stop_event
+        source_index = self._load_cidr_index("LIVE_SENSOR")
+        counts = {"observations_evaluated": 0, "records_created": 0, "matches": 0,
+                  "no_matches": 0, "expired_matches": 0, "insufficient_data": 0,
+                  "unavailable_count": 0, "invalid_count": 0, "records_received": 0,
+                  "records_processed": 0}
+        signatures: set[tuple[Any, ...]] = set()
         try:
-            await asyncio.to_thread(self._run_correlation_job_sync, job_id, cancel_event)
+            db = SessionLocal()
+            try:
+                metadata = db.get(ThreatIntelCorrelationJobMetadata, job_id)
+                if metadata and metadata.processing_stage == "WAITING_FOR_TRAFFIC":
+                    metadata.processing_stage = "CORRELATING"
+                    metadata.updated_at = _utcnow_naive()
+                    self._append_job_event(db, job_id, "PROCESSING_STARTED", "RUNNING", "CORRELATING")
+                    db.commit()
+            finally:
+                db.close()
+            while stop_event is not None and (not stop_event.is_set() or (self._live_queue and not self._live_queue.empty())):
+                try:
+                    item = self._live_queue.get(timeout=0.2) if self._live_queue is not None else None
+                except queue.Empty:
+                    continue
+                if item is None:
+                    continue
+                packet = item["packet"]
+                feature = item["feature"]
+                record = dict(feature)
+                record["timestamp"] = feature.get("last_observation") or feature.get("timestamp") or feature.get("first_observation")
+                reference = str(feature.get("flow_id") or packet.get("live_observation_id") or "live-flow")
+                observation = self._record_observation("FEATURE2", capture_id, record, reference)
+                observation["source_mode"] = "LIVE_SENSOR"
+                self._process_correlation_batch(job_id, [observation], configuration, counts, signatures,
+                                                source_mode="LIVE_SENSOR", cidr_index=source_index)
+                with self._live_lock:
+                    self._live_metrics["records_processed"] += 1
+                    self._live_metrics["matches"] = counts["matches"]
+                    self._live_metrics["last_processed_at"] = _utcnow_naive().isoformat() + "Z"
+                    if self._live_metrics["state"] != "DEGRADED":
+                        self._live_metrics["state"] = "ACTIVE"
+        except Exception as exc:
+            with self._live_lock:
+                self._live_metrics["state"] = "DEGRADED"
+                self._live_metrics["last_error"] = f"{type(exc).__name__}: local IOC correlation failed."[:512]
+            db = SessionLocal()
+            try:
+                job = db.get(ThreatIntelCorrelationJob, job_id)
+                if job:
+                    job.error = f"{type(exc).__name__}: local live correlation failed."[:1000]
+                    self._finish_job(db, job, state="FAILED", result_state="FAILED", stage="FAILED",
+                                     reason="Local live correlation failed.", error_count=1)
+                    db.commit()
+            finally:
+                db.close()
+        else:
+            db = SessionLocal()
+            try:
+                job = db.get(ThreatIntelCorrelationJob, job_id)
+                if job:
+                    job.observations_evaluated = counts["observations_evaluated"]
+                    job.matches = counts["matches"]
+                    job.no_matches = counts["no_matches"]
+                    job.expired_matches = counts["expired_matches"]
+                    job.insufficient_data = counts["insufficient_data"]
+                    metadata = db.get(ThreatIntelCorrelationJobMetadata, job_id)
+                    result_state = self._job_result_state(
+                        matches=counts["matches"], records_received=metadata.records_received if metadata else 0,
+                        no_matches=counts["no_matches"], unavailable_count=counts["unavailable_count"],
+                        insufficient_data=counts["insufficient_data"], state="COMPLETED",
+                    )
+                    if metadata:
+                        metadata.dropped_records = self._live_metrics["queue_drops"]
+                    self._finish_job(db, job, state="COMPLETED", result_state=result_state,
+                                     stage="COMPLETED", reason="Live processing stopped and queued records were drained.")
+                    db.commit()
+            finally:
+                db.close()
+        finally:
+            with self._live_lock:
+                self._live_metrics["worker_count"] = 0
+                if self._live_metrics["state"] != "DEGRADED":
+                    self._live_metrics["state"] = "STOPPED"
+                if self._live_thread is threading.current_thread():
+                    self._live_thread = None
+
+    def stop_live_capture(self, capture_id: str | None) -> dict[str, Any]:
+        with self._live_lock:
+            if self._live_thread is None or (capture_id and capture_id != self._live_capture_id):
+                return dict(self._live_metrics)
+            stop_event, worker = self._live_stop_event, self._live_thread
+            if stop_event:
+                stop_event.set()
+        if worker is not threading.current_thread():
+            worker.join(timeout=10)
+        with self._live_lock:
+            if worker.is_alive():
+                self._live_metrics["state"] = "DEGRADED"
+                self._live_metrics["last_error"] = "Feature 10 worker did not terminate within the shutdown bound."
+            elif self._live_metrics["state"] != "DEGRADED":
+                self._live_metrics["state"] = "STOPPED"
+                self._live_metrics["worker_count"] = 0
+            return dict(self._live_metrics)
+
+    async def _run_correlation_job(self, job_id: str, cancel_event: threading.Event,
+                                   source_mode: str = "PCAP_REPLAY",
+                                   start_at: datetime | None = None,
+                                   end_at: datetime | None = None) -> None:
+        try:
+            await asyncio.to_thread(self._run_correlation_job_sync, job_id, cancel_event, source_mode, start_at, end_at)
             await self._publish_map_refresh_if_confirmed(job_id)
         finally:
             self._jobs.pop(job_id, None)
@@ -519,24 +884,43 @@ class SihThreatIntelligence:
         finally:
             db.close()
 
-    def _run_correlation_job_sync(self, job_id: str, cancel_event: threading.Event) -> None:
+    def _run_correlation_job_sync(self, job_id: str, cancel_event: threading.Event,
+                                  source_mode: str = "PCAP_REPLAY",
+                                  start_at: datetime | None = None,
+                                  end_at: datetime | None = None) -> None:
         configuration, _, errors = self.load_configuration()
         db = SessionLocal()
         try:
             job = db.get(ThreatIntelCorrelationJob, job_id)
-            if job is None or configuration is None:
+            if job is None:
+                return
+            if configuration is None:
+                job.error = "Feature 10 configuration was unavailable before processing."
+                self._finish_job(db, job, state="FAILED", result_state="UNAVAILABLE", stage="FAILED",
+                                 reason="Configuration unavailable before processing.", error_count=1)
+                db.commit()
                 return
             job.state = "RUNNING"
             job.started_at = _utcnow_naive()
+            metadata = db.get(ThreatIntelCorrelationJobMetadata, job_id)
+            if metadata:
+                metadata.processing_started_at = job.started_at
+                metadata.processing_stage = "LOAD_CAPTURE"
+                metadata.updated_at = job.started_at
+                self._append_job_event(db, job_id, "PROCESSING_STARTED", "RUNNING", "LOAD_CAPTURE")
             db.commit()
             capture = db.get(TrafficCapture, job.capture_id)
             if capture is None:
-                raise RuntimeError("Capture disappeared before correlation began.")
+                job.error = "Capture disappeared before correlation began."
+                self._finish_job(db, job, state="FAILED", result_state="FAILED", stage="FAILED",
+                                 reason="Authorized capture reference was missing before processing.", error_count=1)
+                db.commit()
+                return
             if not capture.packet_metadata_count and not capture.flow_summaries:
-                job.state = "INSUFFICIENT_DATA"
                 job.error = "Capture has no retained Feature 1 packet metadata or Feature 2 flow records."
                 job.insufficient_data = 1
-                job.completed_at = _utcnow_naive()
+                self._finish_job(db, job, state="INSUFFICIENT_DATA", result_state="NO_DATA",
+                                 stage="COMPLETED", reason=job.error)
                 db.commit()
                 return
             db.expunge(capture)
@@ -546,16 +930,27 @@ class SihThreatIntelligence:
         pending: list[dict[str, Any]] = []
         signatures: set[tuple[Any, ...]] = set()
         counts = {"observations_evaluated": 0, "records_created": 0, "matches": 0,
-                  "no_matches": 0, "expired_matches": 0, "insufficient_data": 0}
+                  "no_matches": 0, "expired_matches": 0, "insufficient_data": 0,
+                  "unavailable_count": 0, "invalid_count": 0, "records_received": 0,
+                  "records_processed": 0}
         truncated = False
         try:
+            cidr_index = self._load_cidr_index(source_mode)
             observation_iter = iter(self._iter_capture_observations(job.capture_id, capture))
             for observation in observation_iter:
                 if cancel_event.is_set():
                     break
+                observation["source_mode"] = source_mode
+                if source_mode == "HISTORICAL_ANALYSIS":
+                    event_time = _parse_datetime(observation.get("timestamp"))
+                    if event_time is None or event_time < start_at or event_time > end_at:
+                        continue
+                    observation["analysis_window"] = {"start_at": start_at.isoformat() + "Z", "end_at": end_at.isoformat() + "Z"}
                 pending.append(observation)
+                counts["records_received"] += 1
                 if len(pending) >= configuration.correlation_batch_size:
-                    truncated = self._process_correlation_batch(job_id, pending, configuration, counts, signatures) or truncated
+                    truncated = self._process_correlation_batch(job_id, pending, configuration, counts, signatures,
+                                                                source_mode=source_mode, cidr_index=cidr_index) or truncated
                     pending.clear()
                     if counts["records_created"] >= configuration.max_correlations_per_run:
                         try:
@@ -566,7 +961,8 @@ class SihThreatIntelligence:
                             truncated = True
                         break
             if pending and not cancel_event.is_set() and counts["records_created"] < configuration.max_correlations_per_run:
-                truncated = self._process_correlation_batch(job_id, pending, configuration, counts, signatures) or truncated
+                truncated = self._process_correlation_batch(job_id, pending, configuration, counts, signatures,
+                                                            source_mode=source_mode, cidr_index=cidr_index) or truncated
             elif pending:
                 truncated = True
         except Exception as exc:
@@ -574,9 +970,14 @@ class SihThreatIntelligence:
             try:
                 row = db.get(ThreatIntelCorrelationJob, job_id)
                 if row:
-                    row.state = "FAILED"
                     row.error = f"{type(exc).__name__}: {exc}"[:1000]
-                    row.completed_at = _utcnow_naive()
+                    metadata = db.get(ThreatIntelCorrelationJobMetadata, job_id)
+                    if metadata:
+                        metadata.records_received = counts["records_received"]
+                        metadata.records_processed = counts["records_processed"]
+                        metadata.error_count += 1
+                    self._finish_job(db, row, state="FAILED", result_state="FAILED", stage="FAILED",
+                                     reason=f"{type(exc).__name__}: correlation processing failed.", error_count=1)
                     db.commit()
             finally:
                 db.close()
@@ -585,14 +986,31 @@ class SihThreatIntelligence:
         try:
             row = db.get(ThreatIntelCorrelationJob, job_id)
             if row:
-                row.state = "CANCELLED" if cancel_event.is_set() else "COMPLETED"
-                row.completed_at = _utcnow_naive()
+                final_state = "CANCELLED" if cancel_event.is_set() else "COMPLETED"
                 row.observations_evaluated = counts["observations_evaluated"]
                 row.matches = counts["matches"]
                 row.no_matches = counts["no_matches"]
                 row.expired_matches = counts["expired_matches"]
                 row.insufficient_data = counts["insufficient_data"]
                 row.records_truncated = truncated
+                metadata = db.get(ThreatIntelCorrelationJobMetadata, job_id)
+                if metadata:
+                    metadata.records_received = counts["records_received"]
+                    metadata.records_processed = counts["records_processed"]
+                    metadata.unavailable_count = counts["unavailable_count"]
+                    metadata.invalid_count = counts["invalid_count"]
+                    metadata.dropped_records = 0
+                result_state = self._job_result_state(
+                    matches=counts["matches"], records_received=counts["records_received"],
+                    no_matches=counts["no_matches"], unavailable_count=counts["unavailable_count"],
+                    insufficient_data=counts["insufficient_data"], state=final_state,
+                )
+                self._finish_job(
+                    db, row, state=final_state, result_state=result_state,
+                    stage="CANCELLED" if cancel_event.is_set() else "COMPLETED",
+                    reason="Correlation cancelled by administrator." if cancel_event.is_set()
+                    else "Capture observation processing completed.",
+                )
                 db.commit()
         finally:
             db.close()
@@ -602,15 +1020,16 @@ class SihThreatIntelligence:
 
         if capture.packet_metadata_count > 0:
             for packet in ingestion.iter_packet_metadata(capture_id, capture.packet_metadata_count):
-                yield self._packet_observation(capture_id, packet)
+                if not _is_synthetic_source(packet):
+                    yield self._packet_observation(capture_id, packet)
         for item in capture.flow_summaries or []:
             record = item.get("feature_record") if isinstance(item, dict) else None
-            if isinstance(record, dict):
+            if isinstance(record, dict) and not _is_synthetic_source(record):
                 yield self._record_observation("FEATURE2", capture_id, record, _record_ref(record, "feature2-flow"))
 
         for source_module, records in self._detector_history(capture_id):
             for index, record in enumerate(records):
-                if isinstance(record, dict):
+                if isinstance(record, dict) and not _is_synthetic_source(record):
                     yield self._record_observation(source_module, capture_id, record, _record_ref(record, f"{source_module.lower()}-{index}"))
 
         db = SessionLocal()
@@ -618,7 +1037,8 @@ class SihThreatIntelligence:
             rows = db.query(AiMlAssessment).filter(AiMlAssessment.capture_id == capture_id).order_by(AiMlAssessment.created_at.asc()).yield_per(500)
             for row in rows:
                 result = row.result_json or {}
-                yield self._record_observation("FEATURE9", capture_id, result, row.assessment_id)
+                if not _is_synthetic_source(result) and not _is_synthetic_source({"source_type": row.source_type}):
+                    yield self._record_observation("FEATURE9", capture_id, result, row.assessment_id)
         finally:
             db.close()
 
@@ -725,11 +1145,77 @@ class SihThreatIntelligence:
                 "source_module": source_module, "source_reference": reference,
                 "fields": fields, "source_record": _json_safe(record)}
 
+    @staticmethod
+    def _load_cidr_index(source_mode: str) -> dict[tuple[int, int, int], list[tuple[ThreatIntelIoc, ThreatIntelIocProvenance, ThreatIntelFeed]]]:
+        db = SessionLocal()
+        try:
+            query = db.query(ThreatIntelIoc, ThreatIntelIocProvenance, ThreatIntelFeed).join(
+                ThreatIntelIocProvenance, ThreatIntelIocProvenance.ioc_id == ThreatIntelIoc.ioc_id,
+            ).join(ThreatIntelFeed, ThreatIntelFeed.feed_id == ThreatIntelIocProvenance.feed_id).filter(
+                ThreatIntelIoc.ioc_type == "CIDR",
+                ThreatIntelIocProvenance.validity_status == "VALID",
+                ThreatIntelFeed.state == "APPROVED",
+            )
+            if source_mode != "HISTORICAL_ANALYSIS":
+                query = query.filter(ThreatIntelFeed.enabled.is_(True))
+            index: dict[tuple[int, int, int], list[tuple[ThreatIntelIoc, ThreatIntelIocProvenance, ThreatIntelFeed]]] = {}
+            for indicator, provenance, feed in query.yield_per(500):
+                try:
+                    network = ipaddress.ip_network(indicator.normalized_value, strict=False)
+                except ValueError:
+                    continue
+                key = (network.version, network.prefixlen, int(network.network_address))
+                index.setdefault(key, []).append((indicator, provenance, feed))
+            return index
+        finally:
+            db.close()
+
+    @staticmethod
+    def _cidr_matches(value: str, index: dict[tuple[int, int, int], list[tuple[ThreatIntelIoc, ThreatIntelIocProvenance, ThreatIntelFeed]]]) -> list[tuple[ThreatIntelIoc, ThreatIntelIocProvenance, ThreatIntelFeed]]:
+        try:
+            address = ipaddress.ip_address(value)
+        except ValueError:
+            return []
+        maximum = address.max_prefixlen
+        integer = int(address)
+        found = []
+        for prefix in range(maximum + 1):
+            mask = ((1 << prefix) - 1) << (maximum - prefix) if prefix else 0
+            found.extend(index.get((address.version, prefix, integer & mask), ()))
+        return found
+
+    @staticmethod
+    def _provenance_time_status(provenance: ThreatIntelIocProvenance, observed_at: datetime | None,
+                                source_mode: str, now: datetime) -> str:
+        if source_mode == "HISTORICAL_ANALYSIS":
+            if observed_at is None:
+                return "INSUFFICIENT_TIME"
+            valid_from = provenance.first_seen or provenance.imported_at
+            if observed_at < valid_from:
+                return "NOT_VALID_AT_EVENT_TIME"
+            if provenance.expires_at is not None and observed_at >= provenance.expires_at:
+                return "EXPIRED"
+            return "VALID"
+        if provenance.expires_at is not None and provenance.expires_at <= now:
+            return "EXPIRED"
+        if provenance.first_seen is not None and provenance.first_seen > now:
+            return "NOT_VALID_AT_EVENT_TIME"
+        return "VALID"
+
     def _process_correlation_batch(self, job_id: str, batch: list[dict[str, Any]],
                                    configuration: ThreatIntelConfigurationPayload,
-                                   counts: dict[str, int], signatures: set[tuple[Any, ...]]) -> bool:
+                                   counts: dict[str, int], signatures: set[tuple[Any, ...]],
+                                   *, source_mode: str = "PCAP_REPLAY",
+                                   cidr_index: dict[tuple[int, int, int], list[tuple[ThreatIntelIoc, ThreatIntelIocProvenance, ThreatIntelFeed]]] | None = None) -> bool:
         now = _utcnow_naive()
         counts.setdefault("records_created", 0)
+        counts.setdefault("records_received", 0)
+        counts.setdefault("records_processed", 0)
+        counts.setdefault("unavailable_count", 0)
+        counts.setdefault("invalid_count", 0)
+        if source_mode == "LIVE_SENSOR":
+            counts["records_received"] += len(batch)
+        cidr_index = cidr_index if cidr_index is not None else self._load_cidr_index(source_mode)
         prepared: list[tuple[dict[str, Any], dict[str, Any] | None, str | None, list[str]]] = []
         lookup: dict[str, set[str]] = {}
         for observation in batch:
@@ -753,10 +1239,11 @@ class SihThreatIntelligence:
             current_intelligence_available = db.query(ThreatIntelIoc.ioc_id).join(
                 ThreatIntelIocProvenance, ThreatIntelIocProvenance.ioc_id == ThreatIntelIoc.ioc_id,
             ).join(ThreatIntelFeed, ThreatIntelFeed.feed_id == ThreatIntelIocProvenance.feed_id).filter(
-                ThreatIntelFeed.state == "APPROVED", ThreatIntelFeed.enabled.is_(True),
+                ThreatIntelFeed.state == "APPROVED",
                 ThreatIntelIocProvenance.validity_status == "VALID",
-                or_(ThreatIntelIocProvenance.expires_at.is_(None), ThreatIntelIocProvenance.expires_at > now),
-            ).first() is not None
+            ).filter(*([ThreatIntelFeed.enabled.is_(True),
+                        or_(ThreatIntelIocProvenance.expires_at.is_(None), ThreatIntelIocProvenance.expires_at > now)]
+                       if source_mode != "HISTORICAL_ANALYSIS" else [])).first() is not None
             for ioc_type, values in lookup.items():
                 candidates = list(values)
                 for start in range(0, len(candidates), 400):
@@ -766,17 +1253,19 @@ class SihThreatIntelligence:
                         ThreatIntelIoc.ioc_type == ioc_type,
                         ThreatIntelIoc.normalized_value.in_(candidates[start:start + 400]),
                         ThreatIntelIocProvenance.validity_status == "VALID",
-                        ThreatIntelFeed.state == "APPROVED", ThreatIntelFeed.enabled.is_(True),
-                    ).all()
+                        ThreatIntelFeed.state == "APPROVED",
+                    ).filter(*([ThreatIntelFeed.enabled.is_(True)] if source_mode != "HISTORICAL_ANALYSIS" else [])).all()
                     for ioc, provenance, feed in rows:
                         matched.setdefault((ioc.ioc_type, ioc.normalized_value), []).append((ioc, provenance, feed))
 
             records: list[ThreatIntelCorrelation] = []
             is_truncated = False
+            processed_references: set[tuple[str, str]] = set()
             for observation, field, ioc_type, candidates in prepared:
                 if counts["records_created"] >= configuration.max_correlations_per_run:
                     is_truncated = True
                     break
+                processed_references.add((observation["source_module"], observation["source_reference"]))
                 counts["observations_evaluated"] += 1
                 if field is None:
                     normalized = None
@@ -810,6 +1299,8 @@ class SihThreatIntelligence:
                     rows_found = []
                     for candidate in candidates:
                         rows_found.extend(matched.get((ioc_type, candidate), []))
+                    if ioc_type in {"IPV4", "IPV6"}:
+                        rows_found.extend(self._cidr_matches(normalized, cidr_index))
                     if not rows_found:
                         outcome_status = "NO_MATCH" if current_intelligence_available else "INTELLIGENCE_UNAVAILABLE"
                         explanation = (
@@ -826,16 +1317,30 @@ class SihThreatIntelligence:
                         for item in rows_found:
                             grouped_rows.setdefault(item[0].ioc_id, []).append(item)
                         outcomes = []
+                        observed_at = _parse_datetime(observation.get("timestamp"))
                         for group in grouped_rows.values():
-                            live_rows = [item for item in group if item[1].expires_at is None or item[1].expires_at > now]
-                            status = "MATCH_CONFIRMED" if live_rows else "IOC_EXPIRED"
-                            eligible_rows = live_rows if live_rows else group
+                            validity = [(item, self._provenance_time_status(item[1], observed_at, source_mode, now))
+                                        for item in group]
+                            valid_rows = [item for item, time_state in validity if time_state == "VALID"]
+                            expired_rows = [item for item, time_state in validity if time_state == "EXPIRED"]
+                            unknown_time = any(time_state == "INSUFFICIENT_TIME" for _, time_state in validity)
+                            status = ("MATCH_CONFIRMED" if valid_rows else "IOC_EXPIRED" if expired_rows else
+                                      "INSUFFICIENT_DATA" if unknown_time else "IOC_NOT_VALID_AT_EVENT_TIME")
+                            eligible_rows = valid_rows or expired_rows or group
                             indicator = eligible_rows[0][0]
                             source_rows = [(provenance, feed) for _, provenance, feed in eligible_rows]
+                            method = "CIDR_CONTAINS" if indicator.ioc_type == "CIDR" else "EXACT"
                             evidence = {"field": field.get("field"), "observed_value": field.get("value"),
                                         "normalized_value": normalized,
                                         "indicator_value": indicator.normalized_value,
-                                        "explanation": "Observed value matched an imported IOC." if live_rows else "Observed value matched only expired imported IOC records."}
+                                        "matching_method": method, "source_mode": source_mode,
+                                        "validity_basis": "event_time" if source_mode == "HISTORICAL_ANALYSIS" else "correlation_time",
+                                        "analysis_window": observation.get("analysis_window"),
+                                        "explanation": ("Observed metadata matched an imported IOC valid at the event time."
+                                                        if valid_rows and source_mode == "HISTORICAL_ANALYSIS" else
+                                                        "Observed value matched an active imported IOC." if valid_rows else
+                                                        "Observed value matched an IOC that had expired at correlation time." if expired_rows else
+                                                        "Observed value matched an IOC, but its source validity did not cover the event time.")}
                             outcomes.append((status, indicator, indicator.ioc_type, source_rows, evidence))
                 for status, ioc, outcome_type, provenance_rows, evidence in outcomes:
                     if counts["records_created"] >= configuration.max_correlations_per_run:
@@ -846,6 +1351,10 @@ class SihThreatIntelligence:
                         counts["matches"] += 1
                     elif status == "NO_MATCH":
                         counts["no_matches"] += 1
+                    elif status == "INTELLIGENCE_UNAVAILABLE":
+                        counts["unavailable_count"] += 1
+                    elif status == "IOC_INVALID":
+                        counts["invalid_count"] += 1
                     elif status == "IOC_EXPIRED":
                         counts["expired_matches"] += 1
                     elif status == "INSUFFICIENT_DATA":
@@ -872,11 +1381,13 @@ class SihThreatIntelligence:
                         evidence={**evidence, "capture_id": observation["capture_id"],
                                   "flow_id": observation.get("flow_id"), "source_module": observation["source_module"],
                                   "source_reference": observation.get("source_reference"),
+                                  "source_mode": source_mode,
                                   "observed_at": observed_at.isoformat() + "Z" if observed_at else None},
                         provenance=provenance,
                     ))
                 if is_truncated:
                     break
+            counts["records_processed"] += len(processed_references)
             db.add_all(records)
             job = db.get(ThreatIntelCorrelationJob, job_id)
             if job:
@@ -885,6 +1396,22 @@ class SihThreatIntelligence:
                 job.no_matches = counts["no_matches"]
                 job.expired_matches = counts["expired_matches"]
                 job.insufficient_data = counts["insufficient_data"]
+            metadata = db.get(ThreatIntelCorrelationJobMetadata, job_id)
+            if metadata:
+                metadata.records_received = counts["records_received"]
+                metadata.records_processed = counts["records_processed"]
+                metadata.unavailable_count = counts["unavailable_count"]
+                metadata.invalid_count = counts["invalid_count"]
+                if metadata.processing_stage != "CORRELATING":
+                    self._append_job_event(
+                        db, job_id, "PROCESSING_STAGE_CHANGED", "RUNNING", "CORRELATING",
+                        details={"previous_stage": metadata.processing_stage},
+                    )
+                metadata.processing_stage = "CORRELATING"
+                metadata.updated_at = now
+                if metadata.processing_started_at is None:
+                    metadata.processing_started_at = now
+                    self._append_job_event(db, job_id, "PROCESSING_STARTED", "RUNNING", "CORRELATING")
             db.commit()
             return is_truncated
         except Exception:
@@ -954,19 +1481,57 @@ class SihThreatIntelligence:
     def get_correlation(db: Session, correlation_id: str) -> ThreatIntelCorrelation | None:
         return db.get(ThreatIntelCorrelation, correlation_id)
 
-    @staticmethod
-    def list_jobs(db: Session, *, limit: int, offset: int) -> dict[str, Any]:
+    def list_jobs(self, db: Session, *, limit: int, offset: int) -> dict[str, Any]:
         query = db.query(ThreatIntelCorrelationJob)
         total = query.count()
         rows = query.order_by(ThreatIntelCorrelationJob.started_at.desc(), ThreatIntelCorrelationJob.job_id).offset(offset).limit(limit).all()
-        return {"items": [{"job_id": row.job_id, "capture_id": row.capture_id, "state": row.state,
+        items = []
+        for row in rows:
+            metadata = db.get(ThreatIntelCorrelationJobMetadata, row.job_id)
+            analysis_window = None
+            if metadata and (metadata.analysis_start_at or metadata.analysis_end_at):
+                analysis_window = {
+                    "start_at": metadata.analysis_start_at.isoformat() + "Z" if metadata.analysis_start_at else None,
+                    "end_at": metadata.analysis_end_at.isoformat() + "Z" if metadata.analysis_end_at else None,
+                }
+            items.append({"job_id": row.job_id, "capture_id": row.capture_id, "state": row.state,
                            "requested_by": row.requested_by,
+                           "source_mode": metadata.source_mode if metadata else "LEGACY_UNKNOWN",
+                           "capture_reference": metadata.capture_reference if metadata else row.capture_id,
+                           "analysis_window": analysis_window,
+                           "configuration_version": metadata.configuration_version if metadata else None,
+                           "created_at": metadata.created_at.isoformat() + "Z" if metadata else None,
                            "started_at": row.started_at.isoformat() + "Z" if row.started_at else None,
                            "completed_at": row.completed_at.isoformat() + "Z" if row.completed_at else None,
+                           "processing_started_at": metadata.processing_started_at.isoformat() + "Z" if metadata and metadata.processing_started_at else None,
+                           "processing_completed_at": metadata.processing_completed_at.isoformat() + "Z" if metadata and metadata.processing_completed_at else None,
+                           "processing_stage": metadata.processing_stage if metadata else "LEGACY_UNKNOWN",
+                           "result_state": metadata.result_state if metadata else "UNAVAILABLE",
+                           "completion_reason": metadata.completion_reason if metadata else "Job predates durable source and result metadata.",
+                           "records_received": metadata.records_received if metadata else None,
+                           "records_processed": metadata.records_processed if metadata else None,
+                           "unavailable_count": metadata.unavailable_count if metadata else None,
+                           "invalid_count": metadata.invalid_count if metadata else None,
+                           "error_count": metadata.error_count if metadata else None,
+                           "dropped_records": metadata.dropped_records if metadata else None,
                            "observations_evaluated": row.observations_evaluated, "matches": row.matches,
                            "no_matches": row.no_matches, "expired_matches": row.expired_matches,
                            "insufficient_data": row.insufficient_data, "records_truncated": row.records_truncated,
-                           "error": row.error} for row in rows], "total": total, "limit": limit, "offset": offset}
+                           "error": row.error})
+        return {"items": items, "total": total, "limit": limit, "offset": offset}
+
+    @staticmethod
+    def list_job_events(db: Session, job_id: str, *, limit: int = 100) -> list[dict[str, Any]]:
+        if db.get(ThreatIntelCorrelationJob, job_id) is None:
+            raise KeyError("Correlation job was not found")
+        rows = db.query(ThreatIntelCorrelationJobEvent).filter(
+            ThreatIntelCorrelationJobEvent.job_id == job_id,
+        ).order_by(ThreatIntelCorrelationJobEvent.created_at.asc(),
+                   ThreatIntelCorrelationJobEvent.event_id.asc()).limit(limit).all()
+        return [{"event_id": row.event_id, "job_id": row.job_id, "event_type": row.event_type,
+                 "state": row.state, "processing_stage": row.processing_stage,
+                 "actor": row.actor, "created_at": row.created_at.isoformat() + "Z",
+                 "details": row.details or {}} for row in rows]
 
 
 sih_threat_intelligence = SihThreatIntelligence()

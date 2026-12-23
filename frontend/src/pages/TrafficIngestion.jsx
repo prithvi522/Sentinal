@@ -3,6 +3,7 @@ import { Activity, ArrowLeft, ChevronLeft, ChevronRight, FileUp, RefreshCw, Shie
 import { Link } from 'react-router-dom';
 import AppShell from '../components/AppShell';
 import { api } from '../lib/api';
+import { ROUTES } from '../lib/routes';
 
 const ACTIVE_STATES = new Set(['QUEUED', 'PROCESSING']);
 const formatBytes = (value) => {
@@ -191,7 +192,7 @@ export default function TrafficIngestion() {
     <AppShell>
       <main className="space-y-5 pb-6">
         <header className="glass-card content-surface border border-cyan/25 p-5">
-          <Link to="/unidirectional-defense" className="inline-flex items-center gap-2 text-xs text-white/55 hover:text-cyan">
+          <Link to={ROUTES.unidirectionalConsole} className="inline-flex items-center gap-2 text-xs text-white/55 hover:text-cyan">
             <ArrowLeft size={14} /> Unidirectional Defense
           </Link>
           <div className="mt-3 flex flex-col gap-4 lg:flex-row lg:items-end lg:justify-between">

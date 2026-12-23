@@ -15,15 +15,18 @@ from sqlalchemy.orm import sessionmaker
 from app.api.deps import get_current_user
 from app.api.v1.endpoints import threat_intelligence_ioc as ti_api
 from app.db.session import Base, get_db
+from app.db.migrations import ensure_threat_intelligence_reliability_persistence
 from app.models.ai_ml import AiMlAssessment
 from app.models.threat_intelligence_ioc import (
-    ThreatIntelCorrelation, ThreatIntelCorrelationJob, ThreatIntelFeed, ThreatIntelImportHistory,
-    ThreatIntelIoc, ThreatIntelIocProvenance,
+    ThreatIntelCorrelation, ThreatIntelCorrelationJob, ThreatIntelCorrelationJobEvent,
+    ThreatIntelCorrelationJobMetadata, ThreatIntelFeed, ThreatIntelImportHistory,
+    ThreatIntelIoc, ThreatIntelIocProvenance, ThreatIntelProviderLookup, ThreatIntelProviderRateWindow,
 )
 from app.models.traffic_capture import TrafficCapture
 from app.models.user import User
 from app.schemas.threat_intelligence_ioc import CsvColumnMapping, ThreatIntelConfigurationPayload
 from app.services import sih_threat_intelligence as ti_service_module
+from app.services import threat_intel_providers as provider_module
 from app.services.sih_threat_intelligence import SihThreatIntelligence
 from app.services.threat_intel_ioc_parsing import ThreatIntelImportError, normalize_ioc, parse_import
 from app.services.unidirectional import ai_ml_engine
@@ -53,6 +56,7 @@ def _json_records(*records):
 def ti_db(tmp_path, monkeypatch):
     database_engine = create_engine("sqlite:///" + str(tmp_path / "feature10.sqlite"), connect_args={"check_same_thread": False})
     Base.metadata.create_all(database_engine)
+    ensure_threat_intelligence_reliability_persistence(database_engine)
     factory = sessionmaker(autocommit=False, autoflush=False, bind=database_engine)
     monkeypatch.setattr(ti_service_module, "SessionLocal", factory)
     monkeypatch.setattr(ti_api, "get_db", get_db)
@@ -110,6 +114,8 @@ def _completed_capture(factory, capture_id="capture-test", records=None, packet_
 def test_ioc_normalization_ipv4_ipv6_domain_urls_hashes_and_tls_fingerprints():
     assert normalize_ioc("ipv4", "198.51.100.7")[1] == "198.51.100.7"
     assert normalize_ioc("ipv6", "2001:0DB8::7") == ("IPV6", "2001:db8::7")
+    assert normalize_ioc("ipv4_cidr", "198.51.100.9/24") == ("CIDR", "198.51.100.0/24")
+    assert normalize_ioc("ipv6_cidr", "2001:db8:abcd::7/48") == ("CIDR", "2001:db8:abcd::/48")
     assert normalize_ioc("domain", "Sub.Example.Test.") == ("DOMAIN", "sub.example.test")
     assert normalize_ioc("url", "HTTPS://Example.Test/path#fragment") == ("URL", "https://example.test/path")
     assert normalize_ioc("MD5", "A" * 32) == ("MD5", "a" * 32)
@@ -259,8 +265,263 @@ def test_feature2_correlation_matches_observed_exact_ip_domain_tls_and_keeps_pro
         assert domain_match.matched_observed_value == "sub.example.test"
         assert any(row.match_status == "NO_MATCH" and row.matched_observed_value == "198.51.100.19" for row in rows)
         assert not any(row.match_status == "MATCH_CONFIRMED" and row.matched_observed_value == "198.51.100.19" for row in rows)
+        job = SihThreatIntelligence().list_jobs(db, limit=10, offset=0)["items"][0]
+        assert job["source_mode"] == "PCAP_REPLAY" and job["result_state"] == "MATCHES_FOUND"
+        assert job["records_received"] == job["records_processed"] == 1
     finally:
         db.close()
+
+
+def test_cidr_correlation_matches_ipv4_and_ipv6_with_actual_observed_addresses(ti_db, monkeypatch):
+    _, factory, _ = ti_db
+    service = SihThreatIntelligence()
+    _save_config(service)
+    _import_approve_enable(service, factory, "cidr-source", [
+        {"type": "CIDR", "value": "198.51.100.0/24", "reference": "v4-network"},
+        {"type": "CIDR", "value": "2001:db8:abcd::/48", "reference": "v6-network"},
+    ])
+    _completed_capture(factory, capture_id="capture-cidr", records=[
+        {"flow_id": "flow-v4", "timestamp": "2026-06-01T00:00:00Z", "source_ip": "198.51.100.21", "destination_ip": "203.0.113.8"},
+        {"flow_id": "flow-v6", "timestamp": "2026-06-01T00:00:01Z", "source_ip": "2001:db8:abcd::21", "destination_ip": "2001:db8:ffff::1"},
+    ])
+    monkeypatch.setattr(SihThreatIntelligence, "_detector_history", staticmethod(lambda capture_id: []))
+
+    async def run():
+        job = await service.create_correlation_job(capture_id="capture-cidr", requested_by="admin@example.test")
+        await service._jobs[job["job_id"]]
+        return job["job_id"]
+
+    job_id = asyncio.run(run())
+    db = factory()
+    try:
+        matches = db.query(ThreatIntelCorrelation).filter(
+            ThreatIntelCorrelation.job_id == job_id,
+            ThreatIntelCorrelation.match_status == "MATCH_CONFIRMED",
+        ).all()
+        assert {row.matched_observed_value for row in matches} == {"198.51.100.21", "2001:db8:abcd::21"}
+        assert all(row.ioc_type == "CIDR" and row.evidence["matching_method"] == "CIDR_CONTAINS" for row in matches)
+        assert {row.evidence["indicator_value"] for row in matches} == {"198.51.100.0/24", "2001:db8:abcd::/48"}
+    finally:
+        db.close()
+
+
+def test_historical_correlation_uses_event_time_for_ioc_expiry(ti_db, monkeypatch):
+    _, factory, _ = ti_db
+    service = SihThreatIntelligence()
+    _save_config(service)
+    _import_approve_enable(service, factory, "historical-source", [{
+        "type": "IPV4", "value": "203.0.113.77", "first_seen": "2024-01-01T00:00:00Z",
+        "expires_at": "2025-01-01T00:00:00Z", "reference": "historical-ioc",
+    }])
+    _completed_capture(factory, capture_id="capture-historical", records=[{
+        "flow_id": "flow-historical", "timestamp": "2024-06-01T00:00:00Z", "destination_ip": "203.0.113.77",
+    }])
+    monkeypatch.setattr(SihThreatIntelligence, "_detector_history", staticmethod(lambda capture_id: []))
+
+    async def run(mode, capture_id):
+        job = await service.create_correlation_job(
+            capture_id=capture_id, requested_by="admin@example.test", source_mode=mode,
+            start_at=datetime(2024, 1, 1) if mode == "HISTORICAL_ANALYSIS" else None,
+            end_at=datetime(2024, 12, 31) if mode == "HISTORICAL_ANALYSIS" else None,
+        )
+        await service._jobs[job["job_id"]]
+        return job["job_id"]
+
+    replay_id = asyncio.run(run("PCAP_REPLAY", "capture-historical"))
+    historical_id = asyncio.run(run("HISTORICAL_ANALYSIS", "capture-historical"))
+    db = factory()
+    try:
+        replay = db.query(ThreatIntelCorrelation).filter(ThreatIntelCorrelation.job_id == replay_id,
+                                                         ThreatIntelCorrelation.matched_observed_value == "203.0.113.77").one()
+        historical = db.query(ThreatIntelCorrelation).filter(ThreatIntelCorrelation.job_id == historical_id,
+                                                              ThreatIntelCorrelation.matched_observed_value == "203.0.113.77").one()
+        assert replay.match_status == "IOC_EXPIRED"
+        assert historical.match_status == "MATCH_CONFIRMED"
+        assert historical.evidence["source_mode"] == "HISTORICAL_ANALYSIS"
+        assert historical.evidence["validity_basis"] == "event_time"
+    finally:
+        db.close()
+
+
+def test_explicit_provider_lookup_requires_admin_allowlist_and_stores_redacted_audit(ti_db, monkeypatch):
+    client, factory, current = ti_db
+    monkeypatch.setattr(provider_module.settings, "virustotal_api_key", "mocked-provider-key")
+    service = SihThreatIntelligence()
+    _save_config(service)
+    imported = _import_approve_enable(service, factory, "provider-source", [
+        {"type": "IPV4", "value": "8.8.8.8", "reference": "explicit-lookup-test"},
+    ])
+    db = factory()
+    try:
+        ioc_id = db.query(ThreatIntelIoc.ioc_id).join(
+            ThreatIntelIocProvenance, ThreatIntelIocProvenance.ioc_id == ThreatIntelIoc.ioc_id,
+        ).filter(ThreatIntelIocProvenance.feed_id == imported["feed_id"]).one()[0]
+    finally:
+        db.close()
+    service.save_configuration(ThreatIntelConfigurationPayload.model_validate(_config(
+        external_enrichment_enabled=True, external_provider_allowlist=["virustotal"],
+        external_ioc_allowlist=[ioc_id], external_requests_per_minute=2,
+    )), "admin@example.test")
+    calls = []
+
+    async def fake_request(provider, ioc_type, value, api_key):
+        calls.append((provider, ioc_type, value, api_key))
+        return {"data": {"attributes": {"last_analysis_stats": {"malicious": 2, "undetected": 8}, "reputation": -2}}}
+
+    monkeypatch.setattr(provider_module.threat_intel_providers, "_request", fake_request)
+    response = client.post("/api/v1/unidirectional/threat-intelligence/providers/virustotal/lookup", json={"ioc_id": ioc_id})
+    assert response.status_code == 200
+    assert response.json()["state"] == "AVAILABLE"
+    assert response.json()["response"]["last_analysis_stats"] == {"malicious": 2, "undetected": 8}
+    assert calls == [("virustotal", "IPV4", "8.8.8.8", "mocked-provider-key")]
+    history = client.get("/api/v1/unidirectional/threat-intelligence/providers/lookups").json()["items"]
+    assert history[0]["lookup_id"] == response.json()["lookup_id"]
+    assert "mocked-provider-key" not in str(history[0])
+    current["user"] = User(id=2, email="analyst@example.test", full_name="Analyst", password_hash="unused", role="analyst", is_active=True)
+    assert client.get("/api/v1/unidirectional/threat-intelligence/providers/status").status_code == 403
+    assert client.post("/api/v1/unidirectional/threat-intelligence/providers/virustotal/lookup", json={"ioc_id": ioc_id}).status_code == 403
+
+
+def test_provider_lookup_rejects_non_global_ioc_before_request(ti_db, monkeypatch):
+    _, factory, _ = ti_db
+    monkeypatch.setattr(provider_module.settings, "virustotal_api_key", "mocked-provider-key")
+    service = SihThreatIntelligence()
+    _save_config(service)
+    imported = _import_approve_enable(service, factory, "non-global-provider-source", [
+        {"type": "IPV4", "value": "198.51.100.17", "reference": "must-stay-local"},
+    ])
+    db = factory()
+    try:
+        ioc_id = db.query(ThreatIntelIoc.ioc_id).join(
+            ThreatIntelIocProvenance, ThreatIntelIocProvenance.ioc_id == ThreatIntelIoc.ioc_id,
+        ).filter(ThreatIntelIocProvenance.feed_id == imported["feed_id"]).one()[0]
+    finally:
+        db.close()
+    config = ThreatIntelConfigurationPayload.model_validate(_config(
+        external_enrichment_enabled=True, external_provider_allowlist=["virustotal"],
+        external_ioc_allowlist=[ioc_id], external_requests_per_minute=2,
+    ))
+    calls = []
+
+    async def unexpected_request(*args, **kwargs):
+        calls.append((args, kwargs))
+        raise AssertionError("non-global IOC must be blocked before provider request")
+
+    monkeypatch.setattr(provider_module.threat_intel_providers, "_request", unexpected_request)
+    from app.services.threat_intel_providers import ProviderLookupError
+    db = factory()
+    try:
+        with pytest.raises(ProviderLookupError, match="Only explicitly allowlisted public") as error:
+            asyncio.run(provider_module.threat_intel_providers.lookup(
+                db=db, provider="virustotal", ioc_id=ioc_id, requested_by="admin@example.test", configuration=config,
+            ))
+    finally:
+        db.close()
+    assert error.value.code == "INDICATOR_NOT_PUBLIC"
+    assert calls == []
+
+
+def test_provider_retry_claims_another_shared_slot_before_second_attempt(ti_db, monkeypatch):
+    client, factory, _ = ti_db
+    monkeypatch.setattr(provider_module.settings, "virustotal_api_key", "mocked-provider-key")
+    service = SihThreatIntelligence()
+    _save_config(service)
+    imported = _import_approve_enable(service, factory, "retry-source", [
+        {"type": "IPV4", "value": "8.8.4.4", "reference": "explicit-retry-test"},
+    ])
+    db = factory()
+    try:
+        ioc_id = db.query(ThreatIntelIoc.ioc_id).join(
+            ThreatIntelIocProvenance, ThreatIntelIocProvenance.ioc_id == ThreatIntelIoc.ioc_id,
+        ).filter(ThreatIntelIocProvenance.feed_id == imported["feed_id"]).one()[0]
+    finally:
+        db.close()
+    client.put("/api/v1/unidirectional/threat-intelligence/configuration", json=_config(
+        external_enrichment_enabled=True, external_provider_allowlist=["virustotal"],
+        external_ioc_allowlist=[ioc_id], external_requests_per_minute=1,
+    ))
+    calls = []
+
+    async def one_timed_out_attempt(*_args, **_kwargs):
+        calls.append("attempt")
+        raise provider_module.ProviderRequestError("connection failed or timed out")
+
+    monkeypatch.setattr(provider_module.threat_intel_providers, "_request", one_timed_out_attempt)
+    response = client.post(
+        "/api/v1/unidirectional/threat-intelligence/providers/virustotal/lookup", json={"ioc_id": ioc_id},
+    )
+    assert response.status_code == 429
+    assert response.json()["detail"]["code"] == "PROVIDER_RATE_LIMIT"
+    assert calls == ["attempt"], "a retry must claim its own shared slot before another provider request"
+
+
+def test_provider_lookup_fails_closed_when_shared_rate_storage_is_missing(ti_db, monkeypatch):
+    client, factory, _ = ti_db
+    monkeypatch.setattr(provider_module.settings, "virustotal_api_key", "mocked-provider-key")
+    service = SihThreatIntelligence()
+    _save_config(service)
+    imported = _import_approve_enable(service, factory, "missing-rate-state-source", [
+        {"type": "IPV4", "value": "1.1.1.1", "reference": "rate-state-failure"},
+    ])
+    db = factory()
+    try:
+        ioc_id = db.query(ThreatIntelIoc.ioc_id).join(
+            ThreatIntelIocProvenance, ThreatIntelIocProvenance.ioc_id == ThreatIntelIoc.ioc_id,
+        ).filter(ThreatIntelIocProvenance.feed_id == imported["feed_id"]).one()[0]
+    finally:
+        db.close()
+    client.put("/api/v1/unidirectional/threat-intelligence/configuration", json=_config(
+        external_enrichment_enabled=True, external_provider_allowlist=["virustotal"],
+        external_ioc_allowlist=[ioc_id], external_requests_per_minute=1,
+    ))
+    calls = []
+
+    async def should_not_request(*args, **kwargs):
+        calls.append((args, kwargs))
+        raise AssertionError("shared rate state failure must stop provider egress")
+
+    monkeypatch.setattr(provider_module.threat_intel_providers, "_request", should_not_request)
+    engine = factory.kw["bind"]
+    with engine.begin() as connection:
+        ThreatIntelProviderRateWindow.__table__.drop(connection)
+    response = client.post(
+        "/api/v1/unidirectional/threat-intelligence/providers/virustotal/lookup", json={"ioc_id": ioc_id},
+    )
+    assert response.status_code == 503
+    assert response.json()["detail"]["code"] == "RATE_STATE_UNAVAILABLE"
+    assert calls == []
+
+
+@pytest.mark.parametrize(("provider", "ioc_type", "value", "expected_url", "expected_method", "expected_params", "expected_body"), [
+    ("virustotal", "IPV4", "8.8.8.8", "https://www.virustotal.com/api/v3/ip_addresses/8.8.8.8", "GET", None, None),
+    ("threatfox", "DOMAIN", "example.org", "https://threatfox-api.abuse.ch/api/v1/", "POST", None,
+     {"query": "search_ioc", "search_term": "example.org"}),
+    ("abuseipdb", "IPV4", "8.8.8.8", "https://api.abuseipdb.com/api/v2/check", "GET",
+     {"ipAddress": "8.8.8.8", "maxAgeInDays": 90}, None),
+    ("shodan", "IPV6", "2001:4860:4860::8888", "https://api.shodan.io/shodan/host/2001:4860:4860::8888", "GET", None, None),
+])
+def test_provider_adapters_use_only_fixed_endpoints_and_expected_request_shape(
+    monkeypatch, provider, ioc_type, value, expected_url, expected_method, expected_params, expected_body,
+):
+    calls = []
+
+    async def fake_request(*args, **kwargs):
+        calls.append((args, kwargs))
+        return {"mock": "response"}
+
+    monkeypatch.setattr(provider_module, "safe_reputation_request", fake_request)
+    result = asyncio.run(provider_module.ThreatIntelProviderService()._request(
+        provider, ioc_type, value, "server-side-test-key",
+    ))
+
+    assert result == {"mock": "response"}
+    assert len(calls) == 1
+    args, kwargs = calls[0]
+    assert args == (provider, expected_url)
+    assert kwargs.get("method", "GET") == expected_method
+    assert kwargs.get("params") == expected_params
+    assert kwargs.get("json_body") == expected_body
+    assert kwargs.get("api_key") == "server-side-test-key"
 
 
 def test_feature1_packet_metadata_sidecar_is_correlated_incrementally(ti_db, monkeypatch, tmp_path):
@@ -457,6 +718,67 @@ def test_explicit_correlation_job_cancellation(ti_db, monkeypatch):
 
     result = asyncio.run(run())
     assert result["state"] == "CANCELLED" and result["cancelled"] is True
+
+
+def test_zero_result_job_keeps_source_mode_progress_and_audit_after_service_restart(ti_db, monkeypatch):
+    _, factory, _ = ti_db
+    service = SihThreatIntelligence()
+    _save_config(service)
+    _completed_capture(factory, capture_id="capture-empty-results", packet_metadata_count=1)
+    monkeypatch.setattr(service, "_iter_capture_observations", lambda capture_id, capture: iter(()))
+
+    async def run():
+        created = await service.create_correlation_job(
+            capture_id="capture-empty-results", requested_by="admin@example.test", source_mode="PCAP_REPLAY",
+        )
+        await service._jobs[created["job_id"]]
+        return created["job_id"]
+
+    job_id = asyncio.run(run())
+    db = factory()
+    try:
+        assert db.query(ThreatIntelCorrelation).filter_by(job_id=job_id).count() == 0
+        listing = SihThreatIntelligence().list_jobs(db, limit=10, offset=0)["items"][0]
+        assert listing["job_id"] == job_id
+        assert listing["source_mode"] == "PCAP_REPLAY"
+        assert listing["capture_reference"] == "capture-empty-results"
+        assert listing["configuration_version"] == 1
+        assert listing["result_state"] == "NO_DATA"
+        assert listing["records_received"] == listing["records_processed"] == 0
+        events = SihThreatIntelligence.list_job_events(db, job_id)
+        assert [event["event_type"] for event in events] == ["JOB_CREATED", "PROCESSING_STARTED", "JOB_COMPLETED"]
+        assert all("secret" not in str(event).lower() for event in events)
+    finally:
+        db.close()
+
+
+def test_restart_reconciliation_is_idempotent_and_preserves_live_source(ti_db):
+    _, factory, _ = ti_db
+    db = factory()
+    try:
+        db.add(ThreatIntelCorrelationJob(
+            job_id="live-interrupted-job", capture_id="capture-live", state="RUNNING",
+            requested_by="admin@example.test", started_at=datetime.now(timezone.utc).replace(tzinfo=None),
+        ))
+        db.flush()
+        db.add(ThreatIntelCorrelationJobMetadata(
+            job_id="live-interrupted-job", source_mode="LIVE_SENSOR", capture_reference="capture-live",
+            processing_stage="CORRELATING", result_state="RECOVERING", records_received=2,
+            records_processed=1, dropped_records=1,
+        ))
+        db.commit()
+        assert SihThreatIntelligence.reconcile_interrupted_jobs(db) == 1
+        assert SihThreatIntelligence.reconcile_interrupted_jobs(db) == 0
+        listing = SihThreatIntelligence().list_jobs(db, limit=10, offset=0)["items"][0]
+        assert listing["source_mode"] == "LIVE_SENSOR"
+        assert listing["state"] == "INTERRUPTED"
+        assert listing["result_state"] == "INTERRUPTED"
+        assert listing["records_received"] == 2 and listing["records_processed"] == 1
+        events = db.query(ThreatIntelCorrelationJobEvent).filter_by(job_id="live-interrupted-job").all()
+        assert len(events) == 1 and events[0].event_type == "JOB_INTERRUPTED"
+        assert db.query(ThreatIntelCorrelation).filter_by(job_id="live-interrupted-job").count() == 0
+    finally:
+        db.close()
 
 
 def test_feature10_routes_are_registered_in_the_existing_api_router():

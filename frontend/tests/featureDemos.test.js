@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
+import { ROUTES } from '../src/lib/routes.js';
 
 test('Feature Demonstration Center exposes all thirteen examples and persistent demo provenance', async () => {
   const source = await readFile(new URL('../src/pages/FeatureDemos.jsx', import.meta.url), 'utf8');
@@ -19,8 +20,8 @@ test('Feature Demonstration Center exposes all thirteen examples and persistent 
 test('Feature Demonstration Center route and portal navigation entries are additive', async () => {
   const app = await readFile(new URL('../src/App.jsx', import.meta.url), 'utf8');
   const nav = await readFile(new URL('../src/lib/portalNavigation.js', import.meta.url), 'utf8');
-  assert.match(app, /path: '\/unidirectional-defense\/feature-demos'/);
-  assert.match(nav, /to: '\/unidirectional-defense\/feature-demos'/);
-  assert.equal((nav.match(/to: '\/unidirectional-defense\/feature-demos'/g) || []).length, 2,
+  assert.ok(app.includes(`path: ROUTES.featureDemos`));
+  assert.ok(nav.includes(`to: ROUTES.featureDemos`));
+  assert.equal((nav.match(/to: ROUTES\.featureDemos/g) || []).length, 2,
     'Both administrator and analyst portals can navigate to the read-only/results page');
 });
