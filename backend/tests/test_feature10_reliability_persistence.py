@@ -37,7 +37,8 @@ def test_additive_upgrade_is_idempotent_and_reconciles_legacy_jobs(tmp_path):
         with factory() as db:
             db.add(ThreatIntelCorrelationJob(
                 job_id="legacy-running", capture_id="capture-legacy", state="RUNNING",
-                requested_by="admin@example.test", started_at=datetime.now(timezone.utc).replace(tzinfo=None),
+                requested_by="admin@example.test",
+                started_at=datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(minutes=10),
             ))
             db.commit()
 
@@ -47,6 +48,9 @@ def test_additive_upgrade_is_idempotent_and_reconciles_legacy_jobs(tmp_path):
         assert schema.has_table("sih_threat_intel_provider_rate_windows")
         assert schema.has_table("sih_threat_intel_correlation_job_metadata")
         assert schema.has_table("sih_threat_intel_correlation_job_events")
+        assert {"worker_id", "worker_heartbeat_at"}.issubset(
+            {item["name"] for item in schema.get_columns("sih_threat_intel_correlation_job_metadata")}
+        )
         assert schema.get_foreign_keys("sih_threat_intel_correlation_job_metadata")[0]["referred_table"] == "sih_threat_intel_correlation_jobs"
         assert "ix_sih_ti_job_meta_source_state" in {item["name"] for item in schema.get_indexes("sih_threat_intel_correlation_job_metadata")}
         assert schema.get_pk_constraint("sih_threat_intel_provider_rate_windows")["constrained_columns"] == ["provider"]
@@ -57,11 +61,60 @@ def test_additive_upgrade_is_idempotent_and_reconciles_legacy_jobs(tmp_path):
             assert db.query(ThreatIntelCorrelationJobMetadata).count() == 0
             listing = SihThreatIntelligence().list_jobs(db, limit=10, offset=0)["items"][0]
             assert listing["source_mode"] == "LEGACY_UNKNOWN"
-            assert SihThreatIntelligence.reconcile_interrupted_jobs(db) == 1
+            assert listing["state"] == "INTERRUPTED"
             assert SihThreatIntelligence.reconcile_interrupted_jobs(db) == 0
             assert db.get(ThreatIntelCorrelationJob, "legacy-running").state == "INTERRUPTED"
             events = db.query(ThreatIntelCorrelationJobEvent).filter_by(job_id="legacy-running").all()
             assert len(events) == 1 and events[0].event_type == "JOB_INTERRUPTED"
+    finally:
+        engine.dispose()
+
+
+def test_migration_adds_worker_lease_columns_to_existing_metadata_table(tmp_path):
+    engine = _engine(tmp_path)
+    try:
+        ensure_threat_intelligence_reliability_persistence(engine)
+        # Simulate a database created by the first Phase 8.1 migration. SQLite
+        # column drops are supported by the SQLite versions used by the app.
+        with engine.begin() as connection:
+            connection.exec_driver_sql(
+                'ALTER TABLE "sih_threat_intel_correlation_job_metadata" DROP COLUMN "worker_heartbeat_at"'
+            )
+            connection.exec_driver_sql(
+                'ALTER TABLE "sih_threat_intel_correlation_job_metadata" DROP COLUMN "worker_id"'
+            )
+        ensure_threat_intelligence_reliability_persistence(engine)
+        columns = {item["name"] for item in inspect(engine).get_columns("sih_threat_intel_correlation_job_metadata")}
+        assert {"worker_id", "worker_heartbeat_at"}.issubset(columns)
+    finally:
+        engine.dispose()
+
+
+def test_reconciliation_skips_fresh_peer_worker_and_interrupts_stale_job(tmp_path):
+    engine = _engine(tmp_path)
+    factory = sessionmaker(bind=engine)
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    try:
+        ensure_threat_intelligence_reliability_persistence(engine)
+        with factory() as db:
+            for job_id, heartbeat in (
+                ("fresh-peer", now), ("stale-peer", now - timedelta(minutes=10)),
+            ):
+                db.add(ThreatIntelCorrelationJob(
+                    job_id=job_id, capture_id="capture-shared", state="RUNNING",
+                    requested_by="admin@example.test", started_at=heartbeat,
+                ))
+                db.flush()
+                db.add(ThreatIntelCorrelationJobMetadata(
+                    job_id=job_id, source_mode="PCAP_REPLAY", capture_reference="capture-shared",
+                    worker_id="other-api-process", worker_heartbeat_at=heartbeat,
+                    created_at=heartbeat, updated_at=heartbeat,
+                    processing_stage="CORRELATING", result_state="RECOVERING",
+                ))
+            db.commit()
+            assert SihThreatIntelligence.reconcile_interrupted_jobs(db) == 1
+            assert db.get(ThreatIntelCorrelationJob, "fresh-peer").state == "RUNNING"
+            assert db.get(ThreatIntelCorrelationJob, "stale-peer").state == "INTERRUPTED"
     finally:
         engine.dispose()
 

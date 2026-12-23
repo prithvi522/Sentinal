@@ -75,6 +75,8 @@ export default function AppShell({ children }) {
   const [securityMode, setSecurityMode] = useState('MONITORING');
   const [clock, setClock] = useState(new Date());
   const mainScrollRef = useRef(null);
+  const mainHeaderRef = useRef(null);
+  const routeContentRef = useRef(null);
   const isAdmin = user?.role === 'admin';
   const dashboardPath = dashboardPathForRole(user?.role) || '/dashboard';
   const visibleNavItems = navItems
@@ -85,9 +87,15 @@ export default function AppShell({ children }) {
 
   useLayoutEffect(() => {
     const element = mainScrollRef.current;
-    restoreRouteScrollPosition(element, location.key);
+    const dashboardRoute = location.pathname.endsWith('/dashboard') || location.pathname === '/legacy-dashboard';
+    const contentOffset = routeContentRef.current?.offsetTop ?? 0;
+    const fixedHeaderHeight = mainHeaderRef.current?.offsetHeight ?? 0;
+    const initialContentPosition = dashboardRoute
+      ? 0
+      : Math.max(0, contentOffset - fixedHeaderHeight - 16);
+    restoreRouteScrollPosition(element, location.key, initialContentPosition);
     return () => saveRouteScrollPosition(element, location.key);
-  }, [location.key]);
+  }, [location.key, location.pathname]);
 
   function pushToast(toast) {
     const id = `${Date.now()}-${Math.random().toString(16).slice(2)}`;
@@ -377,7 +385,7 @@ export default function AppShell({ children }) {
             </motion.div>
           ))}
         </div>
-        <div className="mb-4 glass-card border border-cyan/15 px-4 py-3 backdrop-blur-2xl">
+        <div ref={mainHeaderRef} className="sticky top-0 z-30 mb-4 glass-card border border-cyan/15 px-4 py-3 backdrop-blur-2xl">
           <div className="flex flex-col xl:flex-row xl:items-center xl:justify-between gap-3">
             <div className="flex flex-wrap items-center gap-3">
               <div className={`inline-flex items-center gap-2 rounded-full border px-3 py-1 text-xs uppercase tracking-[0.24em] ${securityMode === 'LOCKDOWN' ? 'border-rose-500/40 bg-rose-500/15 text-rose-100' : securityMode === 'DEFENSE' ? 'border-orange-500/40 bg-orange-500/15 text-orange-100' : 'border-cyan/25 bg-cyan/10 text-cyan'}`}>
@@ -468,9 +476,11 @@ export default function AppShell({ children }) {
             )}
           </div>
         </div>
-        <motion.div initial={{ opacity: 0, y: 10 }} animate={{ opacity: 1, y: 0 }}>
-          {children}
-        </motion.div>
+        <div ref={routeContentRef}>
+          <motion.div initial={{ opacity: 0, y: 10 }} animate={{ opacity: 1, y: 0 }}>
+            {children}
+          </motion.div>
+        </div>
       </main>
     </div>
   );

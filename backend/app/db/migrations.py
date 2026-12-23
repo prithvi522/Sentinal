@@ -265,6 +265,36 @@ def ensure_threat_intelligence_reliability_persistence(engine: Engine) -> None:
         else:
             raise
 
+    # The first Phase 8.1 deployment may already have created the durable
+    # metadata table. Add worker lease columns in place so that upgrade does
+    # not replace the table or discard stored job progress.
+    metadata_table = next(table for table in tables
+                          if table.name == "sih_threat_intel_correlation_job_metadata")
+    preparer = engine.dialect.identifier_preparer
+    quoted_table = preparer.quote(metadata_table.name)
+    for column_name in ("worker_id", "worker_heartbeat_at"):
+        with engine.begin() as connection:
+            existing_columns = {item["name"] for item in inspect(connection).get_columns(metadata_table.name)}
+            if column_name in existing_columns:
+                continue
+            column = metadata_table.c[column_name]
+            quoted_column = preparer.quote(column_name)
+            sql_type = column.type.compile(dialect=engine.dialect)
+            if engine.dialect.name == "postgresql":
+                connection.exec_driver_sql(
+                    f"ALTER TABLE {quoted_table} ADD COLUMN IF NOT EXISTS {quoted_column} {sql_type}"
+                )
+            else:
+                try:
+                    connection.exec_driver_sql(
+                        f"ALTER TABLE {quoted_table} ADD COLUMN {quoted_column} {sql_type}"
+                    )
+                except SQLAlchemyError:
+                    # SQLite startup can race with another migration worker.
+                    actual = {item["name"] for item in inspect(connection).get_columns(metadata_table.name)}
+                    if column_name not in actual:
+                        raise
+
     # A missing bucket is a startup/migration error at lookup time, so create
     # one durable provider-account scope for each supported provider.
     from app.models.threat_intelligence_ioc import ThreatIntelProviderRateWindow

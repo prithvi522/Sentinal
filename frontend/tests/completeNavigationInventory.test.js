@@ -81,6 +81,9 @@ test('every flat sidebar target resolves and no sidebar target is duplicated', a
   assert.doesNotMatch(shell, /visibleNavItems\.slice\(0,\s*5\)/, 'compact navigation must not hide routes after the first five');
   assert.match(shell, /disabled=\{!moduleRouteFor\(module\.module, dashboardPath\)\}/);
   assert.match(shell, /No route is registered for/);
+  assert.match(shell, /ref=\{mainHeaderRef\} className="sticky top-0/);
+  assert.match(shell, /initialContentPosition/);
+  assert.match(shell, /ref=\{routeContentRef\}/);
 });
 
 test('administrator-only operations and analyst-only pages retain role protection', async () => {

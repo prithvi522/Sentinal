@@ -200,6 +200,8 @@ class ThreatIntelCorrelationJobMetadata(Base):
     analysis_start_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     analysis_end_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     configuration_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    worker_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    worker_heartbeat_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow_naive, nullable=False)
     processing_started_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     processing_completed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)

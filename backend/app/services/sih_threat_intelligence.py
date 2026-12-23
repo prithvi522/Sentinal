@@ -7,6 +7,7 @@ import ipaddress
 import json
 import queue
 import threading
+import time
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any, Iterable
@@ -99,6 +100,7 @@ def _domain_candidates(value: str) -> list[str]:
 
 class SihThreatIntelligence:
     def __init__(self) -> None:
+        self._instance_id = uuid.uuid4().hex
         self._jobs: dict[str, asyncio.Task] = {}
         self._cancel_events: dict[str, threading.Event] = {}
         self._active_job_id: str | None = None
@@ -131,6 +133,7 @@ class SihThreatIntelligence:
     def _create_job_metadata(cls, db: Session, *, job_id: str, source_mode: str,
                              capture_id: str, requested_by: str,
                              configuration_version: int | None,
+                             worker_id: str,
                              start_at: datetime | None = None,
                              end_at: datetime | None = None,
                              state: str = "QUEUED", stage: str = "QUEUED") -> None:
@@ -138,7 +141,8 @@ class SihThreatIntelligence:
         db.add(ThreatIntelCorrelationJobMetadata(
             job_id=job_id, source_mode=source_mode, capture_reference=capture_id,
             analysis_start_at=start_at, analysis_end_at=end_at,
-            configuration_version=configuration_version, created_at=now,
+            configuration_version=configuration_version, worker_id=worker_id,
+            worker_heartbeat_at=now, created_at=now,
             processing_started_at=now if state == "RUNNING" else None,
             processing_stage=stage, result_state="RECOVERING", updated_at=now,
             dropped_records=0,
@@ -185,9 +189,30 @@ class SihThreatIntelligence:
         cls._append_job_event(db, job.job_id, "JOB_" + stage, state, stage,
                               actor=actor, details={"result_state": result_state, "reason": reason})
 
+    def _refresh_job_heartbeat(self, job_id: str) -> None:
+        """Refresh this process's active job lease without reviving terminal work."""
+        db = SessionLocal()
+        try:
+            job = db.get(ThreatIntelCorrelationJob, job_id)
+            metadata = db.get(ThreatIntelCorrelationJobMetadata, job_id)
+            if (job is None or metadata is None or job.state not in {"QUEUED", "RUNNING"}
+                    or metadata.worker_id != self._instance_id):
+                return
+            now = _utcnow_naive()
+            metadata.worker_heartbeat_at = now
+            metadata.updated_at = now
+            db.commit()
+        except Exception:
+            db.rollback()
+            # Processing will report failures through its regular database path.
+        finally:
+            db.close()
+
     @staticmethod
-    def reconcile_interrupted_jobs(db: Session) -> int:
-        """Mark queued/running jobs left by process death; never restart work."""
+    def reconcile_interrupted_jobs(db: Session, *, stale_after_seconds: int = 300) -> int:
+        """Mark only stale queued/running jobs; never interrupt a fresh peer worker."""
+        if stale_after_seconds < 0:
+            raise ValueError("stale_after_seconds must not be negative")
         rows = db.query(ThreatIntelCorrelationJob).filter(
             ThreatIntelCorrelationJob.state.in_(("QUEUED", "RUNNING")),
         ).all()
@@ -195,10 +220,14 @@ class SihThreatIntelligence:
         now = _utcnow_naive()
         for job in rows:
             metadata = db.get(ThreatIntelCorrelationJobMetadata, job.job_id)
+            last_seen = (metadata.worker_heartbeat_at or metadata.updated_at or metadata.created_at) if metadata else job.started_at
+            if last_seen is not None and (now - last_seen).total_seconds() < stale_after_seconds:
+                continue
             job.state = "INTERRUPTED"
             job.completed_at = now
             job.error = "Backend process stopped before completion; this job was not restarted."
             if metadata:
+                metadata.worker_heartbeat_at = now
                 metadata.processing_completed_at = now
                 metadata.processing_stage = "INTERRUPTED"
                 metadata.result_state = "INTERRUPTED"
@@ -644,6 +673,7 @@ class SihThreatIntelligence:
                 self._create_job_metadata(
                     db, job_id=job_id, source_mode=source_mode, capture_id=capture_id,
                     requested_by=requested_by, configuration_version=configuration_version,
+                    worker_id=self._instance_id,
                     start_at=start_at, end_at=end_at,
                 )
                 db.commit()
@@ -700,6 +730,7 @@ class SihThreatIntelligence:
                 self._create_job_metadata(
                     db, job_id=job_id, source_mode="LIVE_SENSOR", capture_id=capture_id,
                     requested_by=requested_by, configuration_version=configuration_version,
+                    worker_id=self._instance_id,
                     state="RUNNING", stage="WAITING_FOR_TRAFFIC",
                 )
                 db.commit()
@@ -754,12 +785,14 @@ class SihThreatIntelligence:
                   "unavailable_count": 0, "invalid_count": 0, "records_received": 0,
                   "records_processed": 0}
         signatures: set[tuple[Any, ...]] = set()
+        last_heartbeat = time.monotonic()
         try:
             db = SessionLocal()
             try:
                 metadata = db.get(ThreatIntelCorrelationJobMetadata, job_id)
                 if metadata and metadata.processing_stage == "WAITING_FOR_TRAFFIC":
                     metadata.processing_stage = "CORRELATING"
+                    metadata.worker_heartbeat_at = _utcnow_naive()
                     metadata.updated_at = _utcnow_naive()
                     self._append_job_event(db, job_id, "PROCESSING_STARTED", "RUNNING", "CORRELATING")
                     db.commit()
@@ -769,6 +802,11 @@ class SihThreatIntelligence:
                 try:
                     item = self._live_queue.get(timeout=0.2) if self._live_queue is not None else None
                 except queue.Empty:
+                    # A quiet live sensor is still a healthy worker. Refresh its
+                    # durable lease while waiting without creating traffic.
+                    if time.monotonic() - last_heartbeat >= 60:
+                        self._refresh_job_heartbeat(job_id)
+                        last_heartbeat = time.monotonic()
                     continue
                 if item is None:
                     continue
@@ -906,6 +944,7 @@ class SihThreatIntelligence:
             if metadata:
                 metadata.processing_started_at = job.started_at
                 metadata.processing_stage = "LOAD_CAPTURE"
+                metadata.worker_heartbeat_at = job.started_at
                 metadata.updated_at = job.started_at
                 self._append_job_event(db, job_id, "PROCESSING_STARTED", "RUNNING", "LOAD_CAPTURE")
             db.commit()
@@ -1260,12 +1299,12 @@ class SihThreatIntelligence:
 
             records: list[ThreatIntelCorrelation] = []
             is_truncated = False
-            processed_references: set[tuple[str, str]] = set()
+            processed_references: set[int] = set()
             for observation, field, ioc_type, candidates in prepared:
                 if counts["records_created"] >= configuration.max_correlations_per_run:
                     is_truncated = True
                     break
-                processed_references.add((observation["source_module"], observation["source_reference"]))
+                processed_references.add(id(observation))
                 counts["observations_evaluated"] += 1
                 if field is None:
                     normalized = None
@@ -1408,6 +1447,7 @@ class SihThreatIntelligence:
                         details={"previous_stage": metadata.processing_stage},
                     )
                 metadata.processing_stage = "CORRELATING"
+                metadata.worker_heartbeat_at = now
                 metadata.updated_at = now
                 if metadata.processing_started_at is None:
                     metadata.processing_started_at = now
@@ -1482,6 +1522,10 @@ class SihThreatIntelligence:
         return db.get(ThreatIntelCorrelation, correlation_id)
 
     def list_jobs(self, db: Session, *, limit: int, offset: int) -> dict[str, Any]:
+        # Recovery is also checked on the authenticated history path so a
+        # process that restarted within the stale lease window is reconciled
+        # after that window expires, without interrupting fresh peer workers.
+        self.reconcile_interrupted_jobs(db)
         query = db.query(ThreatIntelCorrelationJob)
         total = query.count()
         rows = query.order_by(ThreatIntelCorrelationJob.started_at.desc(), ThreatIntelCorrelationJob.job_id).offset(offset).limit(limit).all()

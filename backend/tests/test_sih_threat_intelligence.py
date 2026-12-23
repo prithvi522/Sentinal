@@ -756,15 +756,17 @@ def test_restart_reconciliation_is_idempotent_and_preserves_live_source(ti_db):
     _, factory, _ = ti_db
     db = factory()
     try:
+        stale_at = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(minutes=10)
         db.add(ThreatIntelCorrelationJob(
             job_id="live-interrupted-job", capture_id="capture-live", state="RUNNING",
-            requested_by="admin@example.test", started_at=datetime.now(timezone.utc).replace(tzinfo=None),
+            requested_by="admin@example.test", started_at=stale_at,
         ))
         db.flush()
         db.add(ThreatIntelCorrelationJobMetadata(
             job_id="live-interrupted-job", source_mode="LIVE_SENSOR", capture_reference="capture-live",
             processing_stage="CORRELATING", result_state="RECOVERING", records_received=2,
-            records_processed=1, dropped_records=1,
+            records_processed=1, dropped_records=1, worker_id="stopped-worker",
+            worker_heartbeat_at=stale_at, created_at=stale_at, updated_at=stale_at,
         ))
         db.commit()
         assert SihThreatIntelligence.reconcile_interrupted_jobs(db) == 1
@@ -781,6 +783,30 @@ def test_restart_reconciliation_is_idempotent_and_preserves_live_source(ti_db):
         db.close()
 
 
+def test_correlation_job_events_remain_administrator_only(ti_db):
+    client, factory, current = ti_db
+    db = factory()
+    try:
+        db.add(ThreatIntelCorrelationJob(
+            job_id="event-access-job", capture_id="capture-event", state="COMPLETED",
+            requested_by="admin@example.test",
+        ))
+        db.flush()
+        db.add(ThreatIntelCorrelationJobEvent(
+            event_id="event-access-record", job_id="event-access-job", event_type="JOB_COMPLETED",
+            state="COMPLETED", processing_stage="COMPLETED", details={"result_state": "NO_DATA"},
+        ))
+        db.commit()
+    finally:
+        db.close()
+    url = "/api/v1/unidirectional/threat-intelligence/correlations/jobs/event-access-job/events"
+    response = client.get(url)
+    assert response.status_code == 200
+    assert response.json()["items"][0]["event_type"] == "JOB_COMPLETED"
+    current["user"] = User(id=2, email="analyst@example.test", full_name="Analyst", password_hash="unused", role="analyst", is_active=True)
+    assert client.get(url).status_code == 403
+
+
 def test_feature10_routes_are_registered_in_the_existing_api_router():
     from app.api.v1.router import api_router
 
@@ -791,6 +817,7 @@ def test_feature10_routes_are_registered_in_the_existing_api_router():
     }
     assert ("/unidirectional/threat-intelligence/status", "GET") in routes
     assert ("/unidirectional/threat-intelligence/configuration", "GET") in routes
+    assert ("/unidirectional/threat-intelligence/correlations/jobs/{job_id}/events", "GET") in routes
     assert ("/unidirectional/threat-intelligence/configuration", "PUT") in routes
     assert ("/unidirectional/threat-intelligence/correlations/run", "POST") in routes
 

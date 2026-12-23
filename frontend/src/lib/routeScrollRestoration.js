@@ -1,9 +1,9 @@
 const routeScrollPositions = new Map();
 const MAX_SAVED_ROUTES = 100;
 
-export function restoreRouteScrollPosition(element, historyKey) {
+export function restoreRouteScrollPosition(element, historyKey, defaultScrollTop = 0) {
   if (!element || !historyKey) return;
-  element.scrollTop = routeScrollPositions.get(historyKey) ?? 0;
+  element.scrollTop = routeScrollPositions.get(historyKey) ?? defaultScrollTop;
 }
 
 export function saveRouteScrollPosition(element, historyKey) {

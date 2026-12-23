@@ -20,6 +20,8 @@ test('nested route scroll restores per browser history entry', () => {
   assert.equal(page.scrollTop, 428, 'Back restores the previous nested scroll container');
   restoreRouteScrollPosition(page, 'feature-2-entry');
   assert.equal(page.scrollTop, 73, 'Forward restores that entry’s nested position');
+  restoreRouteScrollPosition(page, 'direct-feature-entry', 256);
+  assert.equal(page.scrollTop, 256, 'a new feature route starts at its content anchor beneath the sticky shell header');
   clearSavedRouteScrollPositions();
 });
 
