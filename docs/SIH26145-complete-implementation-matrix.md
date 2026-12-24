@@ -113,3 +113,19 @@ No genuine authorized capture was found in the repository. Genuine-PCAP validati
 
 `docs/SIH26145-feature9-model-validation.md` records the dataset manifest contract, validation checks, capture-group split, evaluation semantics, artifact validation, administrator lifecycle, Feature 2 inference, monitoring limits, and remaining blockers. Dataset manifests hash the canonical persisted Feature 2 vector/label rows. Original PCAPs are not retained by the existing ingestion path; any supplied original-file hash is labeled administrator-attested and unverified. No genuine dataset, production training run, actual independent production metrics, model promotion, or live AI/ML inference was performed. Synthetic records stay in temporary tests and are not represented as SIH evaluation evidence.
 
+## Phase 9 PostgreSQL and deployment readiness
+
+| Capability | Status | Evidence / remaining limitation |
+|---|---|---|
+| Explicit ordered migration runner, revision ledger, retry-safe upgrade and guarded one-step downgrade | TESTED | Focused deployment migration tests pass using isolated SQLite, including data preservation. PostgreSQL DDL and concurrency were not exercised. |
+| API startup leaves schema unchanged and reports pending schema through readiness | IMPLEMENTED | Migration is an explicit CLI/Compose profile action; startup skips database recovery when schema is pending. |
+| Production PostgreSQL URL/driver, trusted-host, HTTPS origin, secret strength and safe health validation | TESTED | Focused tests pass with isolated temporary settings/database. |
+| Docker Compose frontend/API/PostgreSQL configuration | TESTED | `docker compose config --quiet` passed with temporary dummy paths/settings. |
+| Docker images and disposable PostgreSQL integration | BLOCKED | Docker daemon unavailable; no image build, container start or PostgreSQL test was run. |
+| Persistent capture/model/report storage and temporary upload cleanup | TESTED | Source and focused SQLite/temp-directory tests cover configured paths and cleanup. Named-volume ownership and container filesystem behavior remain unverified. |
+| WebSocket proxy, deployed authentication, Admin/Analyst routes and scroll behavior | IMPLEMENTED_NOT_INTEGRATION_TESTED | Same-origin Nginx proxy and SPA fallback are configured; no browser was run against a deployed stack. |
+| Multi-instance API/worker deployment | NOT_IMPLEMENTED | Keep one API process/replica. WebSocket ticket storage and live/replay managers are process-local. |
+| Physical one-way isolation and local enforcement | NOT_VERIFIED / NO-GO | No hardware inspection or enforcement activation was performed. |
+
+See [Phase 9 deployment readiness](SIH26145-phase9-deployment-readiness.md) for migration, configuration, storage, backup/recovery and acceptance procedures. This status is not a claim of deployed production readiness.
+

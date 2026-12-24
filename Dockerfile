@@ -1,16 +1,30 @@
-FROM node:20-alpine AS frontend-build
+FROM node:24-alpine AS frontend-build
 WORKDIR /frontend
 COPY frontend/package.json frontend/package-lock.json ./
 RUN npm ci
 COPY frontend/ ./
 RUN npm run build
 
-FROM python:3.11-slim
+FROM python:3.12-slim
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    XDG_CONFIG_HOME=/tmp/sentinelai-config \
+    DATA_DIRECTORY=/app/data \
+    REPORT_DIRECTORY=/app/data/generated_reports \
+    WEB_DIST_DIR=/app/static
 WORKDIR /app
-COPY backend/requirements.txt ./
-RUN pip install --no-cache-dir -r requirements.txt
-COPY backend/app ./app
-COPY --from=frontend-build /frontend/dist ./static
-ENV WEB_DIST_DIR=/app/static
+COPY backend/requirements.txt ./requirements.txt
+RUN pip install --no-cache-dir -r requirements.txt \
+    && groupadd --system --gid 10001 sentinel \
+    && useradd --system --uid 10001 --gid sentinel --home-dir /app --no-create-home --shell /usr/sbin/nologin sentinel \
+    && mkdir -p /app/data /app/static /tmp/sentinelai-pcap-uploads /tmp/sentinelai-config \
+    && chown -R 10001:10001 /app/data /app/static /tmp/sentinelai-pcap-uploads /tmp/sentinelai-config
+COPY --chown=0:0 backend/app ./app
+COPY --from=frontend-build --chown=0:0 /frontend/dist ./static
+USER 10001:10001
 EXPOSE 8000
-CMD ["sh", "-c", "uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000}"]
+HEALTHCHECK --interval=20s --timeout=5s --start-period=30s --retries=3 \
+  CMD ["python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/readyz', timeout=3).read()"]
+ENTRYPOINT ["python", "-m", "app.container_start"]
+CMD ["api"]

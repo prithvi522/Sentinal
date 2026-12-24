@@ -14,19 +14,20 @@ if not os.environ.get("XDG_CONFIG_HOME"):
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
+from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from app.api.v1.router import api_router
 from app.core.config import settings, validate_jwt_secret
 from app.db.migrations import (
-    ensure_capture_directional_statistics_column,
-    ensure_threat_intelligence_reliability_persistence,
-    ensure_vulnerability_scan_owner_nullable,
     mark_persisted_enforcement_operations_unverified,
 )
+from app.db.deployment_migrations import is_schema_current
 from app.db.session import Base, SessionLocal, engine
 from app.models.traffic_capture import LiveCaptureSession
 from app.middleware.security import (
     SecurityMiddleware,
+    parse_trusted_hosts,
+    validate_deployment_configuration,
     validate_rate_limit_configuration,
     validate_response_security_configuration,
 )
@@ -175,6 +176,8 @@ def _recover_interrupted_live_capture_sessions() -> None:
         db.close()
 
 app = FastAPI(title=settings.app_name)
+if settings.environment.strip().lower() in {"production", "prod"} and settings.trusted_hosts.strip():
+    app.add_middleware(TrustedHostMiddleware, allowed_hosts=list(parse_trusted_hosts(settings.trusted_hosts)))
 
 # Allow the frontend during development. Be restrictive in production.
 if settings.environment == "development":
@@ -217,60 +220,95 @@ app.add_middleware(SecurityMiddleware)
 app.include_router(api_router, prefix="/api/v1")
 
 
-@app.get("/health")
-def health():
+def _readiness_snapshot() -> tuple[bool, dict[str, str]]:
     database_available = True
     try:
         with engine.connect() as connection:
             connection.exec_driver_sql("SELECT 1")
     except Exception:
         database_available = False
+    schema_ready = database_available and is_schema_current(engine)
     try:
-        ingestion_available = ingestion.check_storage_health().get("status") == "healthy"
+        ingestion_status = ingestion.check_storage_health()
+        persistent_storage = ingestion_status.get("metadata_storage") == "writable"
+        temporary_storage = ingestion_status.get("temporary_upload_storage") == "writable"
+        parser_available = ingestion_status.get("parser") == "available"
     except Exception:
-        ingestion_available = False
+        persistent_storage = temporary_storage = parser_available = False
+    try:
+        validate_jwt_secret(settings.jwt_secret, settings.environment)
+        validate_rate_limit_configuration(settings)
+        validate_response_security_configuration(settings)
+        validate_deployment_configuration(settings)
+        configuration_valid = True
+    except Exception:
+        configuration_valid = False
 
-    ready = database_available and ingestion_available
+    checks = {
+        "database": "available" if database_available else "unavailable",
+        "schema": "current" if schema_ready else "pending",
+        "persistent_storage": "writable" if persistent_storage else "unavailable",
+        "temporary_upload_storage": "writable" if temporary_storage else "unavailable",
+        "configuration": "valid" if configuration_valid else "invalid",
+        "pcap_parser": "available" if parser_available else "unavailable",
+    }
+    ready = database_available and schema_ready and persistent_storage and temporary_storage and configuration_valid
+    return ready, checks
+
+
+@app.get("/livez")
+def liveness():
+    return {"status": "alive"}
+
+
+@app.get("/readyz")
+def readiness():
+    ready, checks = _readiness_snapshot()
     return JSONResponse(
         status_code=200 if ready else 503,
         content={
             "status": "ready" if ready else "degraded",
-            "service": settings.app_name,
-            "backend": "responding",
+            "checks": checks,
         },
+    )
+
+
+@app.get("/health")
+def health():
+    ready, _ = _readiness_snapshot()
+    return JSONResponse(
+        status_code=200 if ready else 503,
+        content={"status": "ready" if ready else "degraded", "service": settings.app_name,
+                 "backend": "responding"},
     )
 
 
 @app.on_event("startup")
 async def on_startup():
-    # Reject unsafe security settings before create_all or migrations can touch
-    # the configured database.
+    # Validate security before opening the database. Schema changes are applied
+    # only by the explicit `python -m app.db.migrate upgrade` operation.
     validate_jwt_secret(settings.jwt_secret, settings.environment)
     validate_rate_limit_configuration(settings)
     validate_response_security_configuration(settings)
-    # Feature 10 Phase 8.1 owns an explicit additive schema migration rather
-    # than relying on create_all to create its new persistence tables.
-    reliability_tables = {
-        "sih_threat_intel_provider_rate_windows",
-        "sih_threat_intel_correlation_job_metadata",
-        "sih_threat_intel_correlation_job_events",
-    }
-    Base.metadata.create_all(
-        bind=engine,
-        tables=[table for table in Base.metadata.sorted_tables if table.name not in reliability_tables],
-    )
-    ensure_threat_intelligence_reliability_persistence(engine)
-    ensure_capture_directional_statistics_column(engine)
-    ensure_vulnerability_scan_owner_nullable(engine)
-    # Phase 3 schema installation is a separately executed additive migration.
-    # Do not migrate an operator database implicitly at application startup.
-    mark_persisted_enforcement_operations_unverified(engine, SessionLocal)
-    with SessionLocal() as db:
-        performance_coordinator.recover_interrupted_runs(db)
-        sih_threat_intelligence.reconcile_interrupted_jobs(db)
-    load_database_protected_networks()
-    _refresh_live_interface_approvals()
-    _recover_interrupted_live_capture_sessions()
+    validate_deployment_configuration(settings)
+    try:
+        ingestion.cleanup_stale_upload_files()
+    except OSError:
+        # Readiness reports a storage failure; startup must remain available
+        # for liveness and diagnostics when optional temp storage is read-only.
+        pass
+    if is_schema_current(engine):
+        mark_persisted_enforcement_operations_unverified(engine, SessionLocal)
+        with SessionLocal() as db:
+            performance_coordinator.recover_interrupted_runs(db)
+            sih_threat_intelligence.reconcile_interrupted_jobs(db)
+        load_database_protected_networks()
+        _refresh_live_interface_approvals()
+        _recover_interrupted_live_capture_sessions()
+    else:
+        # Stay available for liveness and explicit readiness diagnostics, but
+        # do not touch tables or start DB-dependent recovery before migration.
+        live_capture.set_approved_interface_ids(set(), set())
     # The existing passive capture manager forwards only aggregate metadata into
     # the detection engine. It never gives the engine a transmit/control capability.
     # Worker tasks are acquired only by an authorized explicit capture, replay, or ingest action.

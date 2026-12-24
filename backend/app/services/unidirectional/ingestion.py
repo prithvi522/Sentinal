@@ -33,10 +33,11 @@ except Exception as exc:
     PARSER_INITIALIZATION_ERROR = f"{type(exc).__name__}: {exc}"[:300]
 
 
-CAPTURE_STORAGE_DIR = Path(__file__).resolve().parents[3] / "data" / "pcap_captures"
+CAPTURE_STORAGE_DIR = Path(settings.data_directory) / "pcap_captures"
 UPLOAD_CHUNK_BYTES = 1024 * 1024
 DATABASE_BATCH_PACKETS = 1000
 ERROR_SAMPLE_LIMIT = 20
+STALE_UPLOAD_SECONDS = 24 * 60 * 60
 PCAP_SIGNATURES = {
     b"\xd4\xc3\xb2\xa1", b"\xa1\xb2\xc3\xd4",
     b"\x4d\x3c\xb2\xa1", b"\xa1\xb2\x3c\x4d",
@@ -62,6 +63,34 @@ def capture_paths(capture_id: str, storage_dir: Path | None = None) -> tuple[Pat
     # callers against the database before it reaches these helpers.
     root = storage_dir or CAPTURE_STORAGE_DIR
     return (root / f"{capture_id}.packets.jsonl", root / f"{capture_id}.offsets.bin")
+
+
+def upload_storage_dir(storage_dir: Path | None = None) -> Path:
+    root = storage_dir or Path(settings.pcap_upload_temp_dir)
+    root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    return root
+
+
+def cleanup_stale_upload_files(
+    storage_dir: Path | None = None, *, now: float | None = None,
+    stale_after_seconds: int = STALE_UPLOAD_SECONDS,
+) -> int:
+    """Remove only old UUID upload temp files left after an interrupted process."""
+    if stale_after_seconds < 0:
+        raise ValueError("stale_after_seconds must not be negative")
+    root = upload_storage_dir(storage_dir)
+    cutoff = (time.time() if now is None else now) - stale_after_seconds
+    removed = 0
+    for path in root.glob("*.upload"):
+        if is_processing(path.stem):
+            continue
+        try:
+            if path.is_file() and path.stat().st_mtime <= cutoff:
+                path.unlink()
+                removed += 1
+        except OSError:
+            continue
+    return removed
 
 
 def processing_active() -> bool:
@@ -687,6 +716,16 @@ def check_storage_health() -> dict[str, Any]:
     except Exception as exc:
         storage_writable = False
         storage_error = f"{type(exc).__name__}: {exc}"[:300]
+    temporary_storage_writable = False
+    temporary_storage_error = None
+    try:
+        upload_root = upload_storage_dir()
+        with tempfile.NamedTemporaryFile(dir=upload_root, prefix="health-", delete=False) as probe:
+            probe_path = Path(probe.name)
+        probe_path.unlink(missing_ok=True)
+        temporary_storage_writable = True
+    except Exception as exc:
+        temporary_storage_error = f"{type(exc).__name__}: {exc}"[:300]
     max_upload_bytes = settings.max_pcap_size_bytes
     upload_configured = max_upload_bytes > 0
     feature_settings = {
@@ -708,16 +747,20 @@ def check_storage_health() -> dict[str, Any]:
         reasons.append(PARSER_INITIALIZATION_ERROR or "Scapy PCAP parser did not initialize")
     if not storage_writable:
         reasons.append(storage_error or "Capture metadata directory is not writable")
+    if not temporary_storage_writable:
+        reasons.append(temporary_storage_error or "Temporary upload directory is not writable")
     if not upload_configured:
         reasons.append("MAX_PCAP_SIZE_BYTES must be greater than zero")
     if not feature_configured:
         reasons.append("PCAP feature window, state, publication, and retention limits must be greater than zero")
     return {
-        "status": "healthy" if scapy_available and storage_writable and upload_configured and feature_configured else "unavailable",
+        "status": "healthy" if scapy_available and storage_writable and temporary_storage_writable and upload_configured and feature_configured else "unavailable",
         "parser": "available" if scapy_available else "unavailable",
         "parser_reason": PARSER_INITIALIZATION_ERROR,
         "metadata_storage": "writable" if storage_writable else "unavailable",
         "metadata_storage_reason": storage_error,
+        "temporary_upload_storage": "writable" if temporary_storage_writable else "unavailable",
+        "temporary_upload_storage_reason": temporary_storage_error,
         "database": "checking",
         "database_reason": None,
         "max_upload_bytes": max_upload_bytes,

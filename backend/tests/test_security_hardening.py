@@ -10,8 +10,10 @@ from app.middleware.security import (
     BoundedRateLimiter,
     build_content_security_policy,
     parse_trusted_proxy_networks,
+    parse_trusted_hosts,
     parse_csp_extra_connect_sources,
     resolve_client_ip,
+    validate_deployment_configuration,
     validate_rate_limit_configuration,
     validate_response_security_configuration,
 )
@@ -115,7 +117,11 @@ def test_public_health_response_contains_only_minimal_status(monkeypatch):
             return None
 
     monkeypatch.setattr(main.engine, "connect", lambda: ReadOnlyConnection())
-    monkeypatch.setattr(main.ingestion, "check_storage_health", lambda: {"status": "healthy"})
+    monkeypatch.setattr(main, "is_schema_current", lambda _engine: True)
+    monkeypatch.setattr(main.ingestion, "check_storage_health", lambda: {
+        "status": "healthy", "metadata_storage": "writable",
+        "temporary_upload_storage": "writable", "parser": "available",
+    })
     response = TestClient(main.app).get("/health")
     assert response.status_code == 200
     assert response.json() == {
@@ -148,13 +154,37 @@ def test_public_health_returns_503_without_internal_failure_details(monkeypatch,
         return ReadOnlyConnection()
 
     monkeypatch.setattr(main.engine, "connect", connect)
-    monkeypatch.setattr(main.ingestion, "check_storage_health", lambda: {"status": parser_status})
+    monkeypatch.setattr(main, "is_schema_current", lambda _engine: True)
+    monkeypatch.setattr(main.ingestion, "check_storage_health", lambda: {
+        "status": parser_status, "metadata_storage": "writable",
+        "temporary_upload_storage": "writable", "parser": parser_status,
+    })
     response = TestClient(main.app).get("/health")
-    assert response.status_code == 503
-    assert response.json()["status"] == "degraded"
+    assert response.status_code == (503 if database_failure else 200)
+    assert response.json()["status"] == ("degraded" if database_failure else "ready")
     assert "database" not in response.json()
     assert "capture" not in response.json()
     assert "sensitive database connection details" not in response.text
+
+
+def test_liveness_is_independent_and_readiness_exposes_only_safe_statuses(monkeypatch):
+    from fastapi.testclient import TestClient
+    from app import main
+
+    def unavailable_database():
+        raise RuntimeError("private connection failure detail")
+
+    monkeypatch.setattr(main.engine, "connect", unavailable_database)
+    monkeypatch.setattr(main.ingestion, "check_storage_health", lambda: {
+        "metadata_storage": "writable", "temporary_upload_storage": "writable", "parser": "available",
+    })
+    client = TestClient(main.app)
+    assert client.get("/livez").json() == {"status": "alive"}
+    response = client.get("/readyz")
+    assert response.status_code == 503
+    assert response.json()["status"] == "degraded"
+    assert "database_url" not in response.text.lower()
+    assert "password" not in response.text.lower()
 
 
 def test_content_security_policy_allows_current_frontend_resources_and_scoped_api_origins():
@@ -184,6 +214,26 @@ def test_csp_extra_origins_reject_credentials_paths_http_and_policy_injection():
         parse_csp_extra_connect_sources("https://api.example/path", "production")
     with pytest.raises(RuntimeError, match="CSP_EXTRA_CONNECT_SRC"):
         parse_csp_extra_connect_sources("https://api.example; script-src *", "production")
+
+
+def test_production_configuration_requires_postgres_and_explicit_host_allowlist():
+    config = Settings(
+        environment="production", jwt_secret="not-a-real-test-secret-012345678901234567890",
+        database_url="sqlite:///./test.db", frontend_origin="https://sentinel.example",
+        trusted_hosts="sentinel.example", _env_file=None,
+    )
+    with pytest.raises(RuntimeError, match="PostgreSQL"):
+        validate_deployment_configuration(config)
+    with pytest.raises(RuntimeError, match="TRUSTED_HOSTS"):
+        validate_response_security_configuration(Settings(
+            environment="production", jwt_secret=config.jwt_secret,
+            frontend_origin="https://sentinel.example", _env_file=None,
+        ))
+    assert parse_trusted_hosts("sentinel.example,*.internal.example") == (
+        "sentinel.example", "*.internal.example",
+    )
+    with pytest.raises(RuntimeError, match="TRUSTED_HOSTS"):
+        parse_trusted_hosts("*")
 
 
 def test_production_http_responses_receive_safe_headers_and_https_only_hsts(monkeypatch):

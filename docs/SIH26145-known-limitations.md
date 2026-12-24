@@ -60,9 +60,15 @@
 ## Database and deployment
 
 - The backend supports SQLAlchemy/PostgreSQL code paths, and migrations/tests exist, but this work did not connect to the configured non-local database or run any migration there.
-- No disposable PostgreSQL instance or Docker container health check was run during this work. SQLite tests are not proof of PostgreSQL concurrency, migration, durability or deployment behavior.
-- Startup currently includes existing schema creation/migration behavior described in `sentinelai-operational-readiness-audit.md`; deployment owners should use the documented controlled migration procedure and backup/rollback plan.
+- The Phase 9 migration runner now makes schema changes explicit and ordinary API startup no longer runs `create_all` or migration helpers. A pending/unknown revision leaves readiness degraded and skips database-backed startup recovery.
+- No disposable PostgreSQL instance, Docker image build, container startup or in-container health check was run during Phase 9 because the local Docker daemon was unavailable. SQLite tests are not proof of PostgreSQL concurrency, migration, durability or deployment behavior.
+- A revision ledger and migration sequence are implemented and tested on isolated SQLite. PostgreSQL advisory-lock behavior, driver connectivity, transactional DDL, existing-schema migration, conditional approval claims and shared provider-rate limits still require disposable PostgreSQL integration tests.
+- The Compose topology uses one API process. WebSocket tickets, live capture/replay and other job managers are process-local; multiple API replicas/workers are not supported. Feature 10 database-coordinated status/rate limits do not make every background task multi-process safe.
+- Capture sidecars, AI/ML artifacts and reports use configured persistent application storage in Compose. Uploads use bounded temporary storage, terminal workers remove their temporary files, and startup removes stale UUID upload files after 24 hours. Cleanup of files held by a dead process is age-based and not cross-instance coordinated.
+- `docker compose config --quiet` passed offline. Compose parsing does not verify image build, named-volume ownership, runtime secret mounts, proxy behavior, PostgreSQL persistence, browser login, WebSockets or direct-route navigation.
 - User accounts, saved configurations, model registry, IOC feeds, incidents, captures and operational metrics in a real database remain unverified.
+
+See [Phase 9 deployment readiness](SIH26145-phase9-deployment-readiness.md) for exact scope, commands and acceptance gates.
 
 ## Immediate verification needed before claiming judge readiness
 

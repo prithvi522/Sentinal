@@ -1,4 +1,5 @@
 import os
+import tempfile
 from pathlib import Path
 from pydantic import model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -65,10 +66,18 @@ class Settings(BaseSettings):
     backend_port: int = 8000
     # Default to a local SQLite DB for easy local development; override with DATABASE_URL for production/docker
     database_url: str = "sqlite:///./dev.db"
+    database_pool_size: int = 5
+    database_max_overflow: int = 10
+    database_pool_timeout_seconds: int = 30
+    database_pool_recycle_seconds: int = 1800
     jwt_secret: str | None = None
     jwt_algorithm: str = "HS256"
     jwt_expire_minutes: int = 60 * 24
     frontend_origin: str = "http://localhost:5173"
+    trusted_hosts: str = ""
+    data_directory: str = str(Path(__file__).resolve().parents[2] / "data")
+    report_directory: str = "generated_reports"
+    pcap_upload_temp_dir: str = str(Path(tempfile.gettempdir()) / "sentinelai-pcap-uploads")
 
     chatgpt_api_key: str | None = None
     openai_api_key: str | None = None

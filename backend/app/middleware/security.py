@@ -14,6 +14,7 @@ from fastapi.responses import JSONResponse
 from jose import JWTError, jwt
 from sqlalchemy.orm import Session
 from starlette.middleware.base import BaseHTTPMiddleware
+from sqlalchemy.engine import make_url
 
 from app.core.config import Settings, settings
 from app.db.session import SessionLocal
@@ -61,6 +62,29 @@ def parse_trusted_proxy_networks(value: str) -> tuple[IPv4Network | IPv6Network,
                 "TRUSTED_PROXY_IPS must be a comma-separated list of valid IP addresses or CIDRs."
             ) from exc
     return tuple(networks)
+
+
+def parse_trusted_hosts(value: str) -> tuple[str, ...]:
+    """Parse explicit HTTP Host allowlist entries; wildcard is subdomain-only."""
+    entries = [item.strip().lower() for item in value.split(",") if item.strip()]
+    if len(entries) > 128:
+        raise RuntimeError("TRUSTED_HOSTS accepts at most 128 host names.")
+    normalized: list[str] = []
+    for entry in entries:
+        candidate = entry[2:] if entry.startswith("*.") else entry
+        try:
+            parsed = urlsplit("//" + candidate)
+            hostname = parsed.hostname
+            has_port = parsed.port is not None
+        except ValueError as exc:
+            raise RuntimeError("TRUSTED_HOSTS must contain valid host names without ports or paths.") from exc
+        if (not hostname or has_port or parsed.path or parsed.username or parsed.password
+                or "*" in candidate or candidate in {".", ".."}):
+            raise RuntimeError("TRUSTED_HOSTS must contain valid host names without ports or paths.")
+        if entry.startswith("*.") and "." not in hostname:
+            raise RuntimeError("TRUSTED_HOSTS wildcards must name a specific parent domain.")
+        normalized.append(entry)
+    return tuple(dict.fromkeys(normalized))
 
 
 def validate_rate_limit_configuration(config: Settings = settings) -> None:
@@ -140,6 +164,41 @@ def build_content_security_policy(config: Settings = settings) -> str:
 
 def validate_response_security_configuration(config: Settings = settings) -> None:
     build_content_security_policy(config)
+    if config.environment.strip().lower() in {"production", "prod"}:
+        trusted_hosts = parse_trusted_hosts(config.trusted_hosts)
+        if not trusted_hosts:
+            raise RuntimeError("Production startup requires an explicit TRUSTED_HOSTS allowlist.")
+        frontend_host = urlsplit(config.frontend_origin).hostname
+        if frontend_host and not any(
+            allowed == frontend_host or (allowed.startswith("*.") and frontend_host.endswith(allowed[1:]))
+            for allowed in trusted_hosts
+        ):
+            raise RuntimeError("FRONTEND_ORIGIN host must be included in TRUSTED_HOSTS.")
+
+    bounds = (
+        config.database_pool_size >= 1,
+        config.database_max_overflow >= 0,
+        config.database_pool_timeout_seconds >= 1,
+        config.database_pool_recycle_seconds >= 0,
+    )
+    if not all(bounds):
+        raise RuntimeError("Database pool settings must use positive bounded values.")
+
+
+def validate_deployment_configuration(config: Settings = settings) -> None:
+    """Reject incomplete production wiring without logging any configured values."""
+    if config.environment.strip().lower() not in {"production", "prod"}:
+        return
+    try:
+        database_url = make_url(config.database_url)
+    except Exception as exc:
+        raise RuntimeError("Production requires a valid database URL.") from exc
+    if database_url.drivername not in {"postgresql+psycopg", "postgresql+psycopg2"}:
+        raise RuntimeError("Production requires PostgreSQL with an installed supported driver.")
+    if not database_url.host or not database_url.database or not database_url.username or not database_url.password:
+        raise RuntimeError("Production database URL must contain host, database, user, and password components.")
+    if config.max_pcap_size_bytes < 1 or config.pcap_capture_retention_count < 1:
+        raise RuntimeError("Production capture size and retention limits must be positive.")
 
 
 @lru_cache(maxsize=16)
@@ -260,7 +319,7 @@ class SecurityMiddleware(BaseHTTPMiddleware):
 
     async def dispatch(self, request: Request, call_next):
         is_api_request = request.url.path.startswith("/api/")
-        is_public_health_request = request.url.path == "/health"
+        is_public_health_request = request.url.path in {"/health", "/livez", "/readyz"}
         if (is_api_request or is_public_health_request) and request.method not in {"OPTIONS"}:
             client_ip = self._client_ip(request)
             if not _request_windows.allow(

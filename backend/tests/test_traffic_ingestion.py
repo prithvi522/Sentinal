@@ -34,6 +34,7 @@ def capture_client(tmp_path, monkeypatch):
     Base.metadata.create_all(bind=database)
     session_factory = sessionmaker(autocommit=False, autoflush=False, bind=database)
     monkeypatch.setattr(ingestion, "CAPTURE_STORAGE_DIR", tmp_path / "capture-files")
+    monkeypatch.setattr(settings, "pcap_upload_temp_dir", str(tmp_path / "upload-temp"))
     monkeypatch.setattr(ingestion, "SessionLocal", session_factory)
 
     app = FastAPI()
@@ -314,6 +315,26 @@ def test_signature_validator_accepts_supported_magic_bytes():
     assert ingestion.is_supported_pcap_signature(b"\xd4\xc3\xb2\xa1")
     assert ingestion.is_supported_pcap_signature(b"\x0a\x0d\x0d\x0a")
     assert not ingestion.is_supported_pcap_signature(b"PK\x03\x04")
+
+
+def test_stale_temp_upload_cleanup_handles_interrupted_runs_and_preserves_recent_files(tmp_path, monkeypatch):
+    old_file = tmp_path / "old-capture.upload"
+    recent_file = tmp_path / "recent-capture.upload"
+    active_file = tmp_path / "active-capture.upload"
+    for path in (old_file, recent_file, active_file):
+        path.write_bytes(b"temporary-test-data")
+    now = time.time()
+    old_timestamp = now - ingestion.STALE_UPLOAD_SECONDS - 60
+    import os
+    os.utime(old_file, (old_timestamp, old_timestamp))
+    monkeypatch.setattr(ingestion, "_active_capture_id", "active-capture")
+
+    removed = ingestion.cleanup_stale_upload_files(tmp_path, now=now)
+
+    assert removed == 1
+    assert not old_file.exists()
+    assert recent_file.exists()
+    assert active_file.exists()
 
 
 def test_health_reports_parser_storage_and_database(capture_client):

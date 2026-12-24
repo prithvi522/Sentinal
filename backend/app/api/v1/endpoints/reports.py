@@ -5,6 +5,7 @@ from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_user
+from app.core.config import settings
 from app.db.session import get_db
 from app.models.report import Report
 from app.models.incident_plan import IncidentPlan
@@ -15,8 +16,8 @@ from app.services.report_service import ReportService
 
 
 router = APIRouter()
-REPORT_DIR = Path("generated_reports")
-REPORT_DIR.mkdir(exist_ok=True)
+REPORT_DIR = Path(settings.report_directory)
+REPORT_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
 
 
 @router.post("/generate/vulnerability")

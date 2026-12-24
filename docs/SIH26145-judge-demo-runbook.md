@@ -115,3 +115,9 @@ Feature 13 can produce software-source and test evidence only. Show the report's
 
 Optional lockdown/enforcement remains **NO-GO**. Do not install a helper, create a pipe/service/task, inspect or change firewall state, or connect detections to enforcement during the judge demonstration.
 
+## Phase 9 deployment verification
+
+The deployment stack and exact environment requirements are documented in [Phase 9 deployment readiness](SIH26145-phase9-deployment-readiness.md). Compose startup has not been verified on a running Docker daemon or against disposable PostgreSQL in this review. Do not present Compose syntax validation as a deployed application demo.
+
+Before a deployment demonstration, an authorized operator must provision secret files, choose a non-overlapping container subnet and HTTPS origin, build the images, apply the explicit migration service to a disposable/approved database, and verify `/livez`, `/readyz`, browser login and authorization. Keep PostgreSQL unexposed, retain persistent volumes, and use the same-origin Nginx API/WebSocket proxy. Run direct navigation, refresh, Back/Forward, role-appropriate feature access, selected sidebar state, scroll restoration and WebSocket reconnect in a real browser. Record actual test IDs and results. No live capture, database migration, public deployment, or enforcement should be started as part of the judge demonstration without separate authorization.
+

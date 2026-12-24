@@ -16,6 +16,7 @@ from typing import Any
 from pydantic import ValidationError
 from sqlalchemy import desc
 
+from app.core.config import settings
 from app.db.session import SessionLocal
 from app.models.ai_ml import (
     AiMlAssessment, AiMlConfiguration, AiMlDatasetRegistry, AiMlLabelledRecord,
@@ -49,7 +50,7 @@ def _parse_time(value: Any) -> datetime | None:
 
 class HybridAiMlEngine:
     def __init__(self, *, artifact_root: str | Path | None = None) -> None:
-        self.artifact_root = Path(artifact_root) if artifact_root else Path(__file__).resolve().parents[3] / "data" / "sih26145_ai_ml" / "models"
+        self.artifact_root = Path(artifact_root) if artifact_root else Path(settings.data_directory) / "sih26145_ai_ml" / "models"
         self._loop: asyncio.AbstractEventLoop | None = None
         self._queue: asyncio.Queue[dict[str, Any]] | None = None
         self._worker_task: asyncio.Task | None = None

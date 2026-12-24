@@ -13,7 +13,15 @@ if settings.environment == "development" and "@db:" in database_url:
     database_url = "sqlite:///./dev.db"
 
 is_sqlite = database_url.startswith("sqlite")
-engine_kwargs = {"connect_args": {"check_same_thread": False}} if is_sqlite else {}
+engine_kwargs = (
+    {"connect_args": {"check_same_thread": False, "timeout": settings.database_pool_timeout_seconds}}
+    if is_sqlite else {
+        "pool_size": settings.database_pool_size,
+        "max_overflow": settings.database_max_overflow,
+        "pool_timeout": settings.database_pool_timeout_seconds,
+        "pool_recycle": settings.database_pool_recycle_seconds,
+    }
+)
 
 
 engine = create_engine(database_url, pool_pre_ping=True, **engine_kwargs)

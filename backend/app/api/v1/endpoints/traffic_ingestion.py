@@ -180,9 +180,9 @@ async def create_capture(
     if not ingestion.is_supported_pcap_signature(signature):
         raise HTTPException(status_code=415, detail="File signature is not PCAP or PCAPNG")
 
-    ingestion.CAPTURE_STORAGE_DIR.mkdir(parents=True, exist_ok=True)
+    upload_directory = ingestion.upload_storage_dir()
     capture_id = str(uuid4())
-    upload_path = ingestion.CAPTURE_STORAGE_DIR / f"{capture_id}.upload"
+    upload_path = upload_directory / f"{capture_id}.upload"
     file_size = 0
     try:
         with upload_path.open("xb") as output:
