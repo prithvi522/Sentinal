@@ -70,6 +70,15 @@
 
 See [Phase 9 deployment readiness](SIH26145-phase9-deployment-readiness.md) for exact scope, commands and acceptance gates.
 
+### Phase 9.1 runtime integration update — 2026-12-24
+
+- Docker CLI 29.7.2 and Compose 5.5.1 are available, but the Docker Engine named pipe is absent. No Docker service was started or enabled, and no image, container, network or volume was created or removed.
+- No local `psql` client or PostgreSQL Windows service was found. Compose files passed static configuration validation using disposable placeholder env/secret files; this does not verify an image or service.
+- PostgreSQL, container, database migration, database concurrency, persistence-after-restart, authentication/API, Nginx/WebSocket, browser navigation and deployed PCAPNG E2E remain unverified. The Phase 9.1 task stopped at the required Engine preflight.
+- Existing Docker images/containers/volumes could not be listed without Engine access. Do not infer the host has no resources or run broad cleanup commands.
+
+See [Phase 9.1 runtime integration validation](SIH26145-phase9.1-runtime-integration-validation.md) for exact preflight results and the next safe validation gate.
+
 ## Immediate verification needed before claiming judge readiness
 
 1. Re-run current backend/frontend tests and production build in the exact deployment environment.

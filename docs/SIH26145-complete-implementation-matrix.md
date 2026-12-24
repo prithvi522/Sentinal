@@ -129,3 +129,7 @@ No genuine authorized capture was found in the repository. Genuine-PCAP validati
 
 See [Phase 9 deployment readiness](SIH26145-phase9-deployment-readiness.md) for migration, configuration, storage, backup/recovery and acceptance procedures. This status is not a claim of deployed production readiness.
 
+## Phase 9.1 runtime integration preflight — 2026-12-24
+
+The Docker CLI and Compose client are installed, but Docker Engine is unavailable because the `docker_engine` named pipe is missing. No PostgreSQL client/service is available. Production and test Compose configurations pass static validation with an isolated temporary env file. No image was built, container or database started, API/WS/browser test run, migration applied, or synthetic PCAPNG uploaded. Detailed evidence is in [Phase 9.1 runtime integration validation](SIH26145-phase9.1-runtime-integration-validation.md). Deployment status remains `BLOCKED`, not integration-verified.
+
