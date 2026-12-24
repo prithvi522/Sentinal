@@ -60,6 +60,14 @@ def test_upgrade_preserves_existing_user_data_and_supported_downgrade_is_one_ste
         previous = MIGRATIONS[-2].revision_id
         removed = downgrade_database(database, previous)
         assert removed == [MIGRATIONS[-1].revision_id]
+        assert "enforcement_operations" in set(inspect(database).get_table_names())
+        previous = MIGRATIONS[-3].revision_id
+        removed = downgrade_database(database, previous)
+        assert removed == [MIGRATIONS[-2].revision_id]
+        assert "enforcement_operations" in set(inspect(database).get_table_names())
+        previous = MIGRATIONS[-4].revision_id
+        removed = downgrade_database(database, previous)
+        assert removed == [MIGRATIONS[-3].revision_id]
         assert "enforcement_operations" not in set(inspect(database).get_table_names())
         assert migration_status(database)["current_revision"] == previous
         with factory() as session:

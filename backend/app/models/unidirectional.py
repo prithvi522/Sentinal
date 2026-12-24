@@ -7,14 +7,14 @@ from app.db.session import Base
 class UnidirectionalFlow(Base):
     __tablename__ = "unidirectional_flows"
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    flow_id: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    flow_id: Mapped[str] = mapped_column(String(128), unique=True, index=True)
     timestamp: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, index=True)
     source_ip: Mapped[str] = mapped_column(String(64), index=True)
     destination_ip: Mapped[str] = mapped_column(String(64), index=True)
     protocol: Mapped[str] = mapped_column(String(16), index=True)
     packet_count: Mapped[int] = mapped_column(Integer)
     byte_count: Mapped[int] = mapped_column(Integer)
-    duration_seconds: Mapped[float] = mapped_column(Float)
+    duration_seconds: Mapped[float | None] = mapped_column(Float, nullable=True)
     features: Mapped[dict] = mapped_column(JSON, default=dict)
 
 class UnidirectionalAlert(Base):
@@ -22,7 +22,7 @@ class UnidirectionalAlert(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     alert_id: Mapped[str] = mapped_column(String(64), unique=True, index=True)
     timestamp: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, index=True)
-    flow_id: Mapped[str] = mapped_column(String(64), index=True)
+    flow_id: Mapped[str] = mapped_column(String(128), index=True)
     threat_class: Mapped[str] = mapped_column(String(64), index=True)
     severity: Mapped[str] = mapped_column(String(16), index=True)
     confidence: Mapped[float] = mapped_column(Float)

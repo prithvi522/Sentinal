@@ -1,7 +1,7 @@
 """Small additive schema upgrades required by existing installations."""
 import time
 
-from sqlalchemy import CheckConstraint, UniqueConstraint, event, func, inspect, select
+from sqlalchemy import CheckConstraint, MetaData, String, UniqueConstraint, event, func, inspect, select
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -224,6 +224,357 @@ def ensure_vulnerability_scan_owner_nullable(engine: Engine) -> None:
 
     if not inspect(engine).get_columns(table_name):
         raise RuntimeError("Vulnerability scan migration did not recreate the table.")
+
+
+def ensure_unidirectional_flow_duration_nullable(engine: Engine) -> None:
+    """Allow unavailable flow duration without changing existing measurements."""
+    table_name = "unidirectional_flows"
+    column_name = "duration_seconds"
+    inspector = inspect(engine)
+    if not inspector.has_table(table_name):
+        return
+    duration = next(
+        (column for column in inspector.get_columns(table_name) if column["name"] == column_name),
+        None,
+    )
+    if duration is None:
+        raise RuntimeError("Cannot migrate unidirectional_flows without duration_seconds.")
+    if duration["nullable"]:
+        return
+
+    if engine.dialect.name == "postgresql":
+        with engine.begin() as connection:
+            connection.exec_driver_sql(
+                "ALTER TABLE unidirectional_flows ALTER COLUMN duration_seconds DROP NOT NULL"
+            )
+    elif engine.dialect.name == "sqlite":
+        from app.db.session import Base
+
+        source_table = Base.metadata.tables.get(table_name)
+        if source_table is None or source_table.c.duration_seconds.nullable is not True:
+            raise RuntimeError(
+                "UnidirectionalFlow metadata must declare duration_seconds nullable before migration."
+            )
+        existing_columns = {column["name"] for column in inspector.get_columns(table_name)}
+        model_columns = {column.name for column in source_table.columns}
+        if existing_columns != model_columns:
+            raise RuntimeError(
+                "Cannot safely migrate unidirectional_flows because database columns differ from the model."
+            )
+
+        backup_name = "_unidirectional_flows_before_nullable_migration"
+        if inspector.has_table(backup_name):
+            raise RuntimeError(f"Refusing migration because temporary table {backup_name} already exists.")
+
+        preparer = engine.dialect.identifier_preparer
+        quoted_table = preparer.quote(table_name)
+        quoted_backup = preparer.quote(backup_name)
+        index_names = [item["name"] for item in inspector.get_indexes(table_name) if item.get("name")]
+        column_names = [column.name for column in source_table.columns]
+        quoted_columns = ", ".join(preparer.quote(name) for name in column_names)
+
+        with engine.connect() as connection:
+            connection.exec_driver_sql("PRAGMA foreign_keys=OFF")
+            connection.commit()
+            try:
+                triggers = connection.exec_driver_sql(
+                    "SELECT name FROM sqlite_master WHERE type='trigger' AND tbl_name = ?",
+                    (table_name,),
+                ).fetchall()
+                connection.commit()
+                if triggers:
+                    raise RuntimeError(
+                        "Cannot safely migrate unidirectional_flows because table triggers exist."
+                    )
+                with connection.begin():
+                    connection.exec_driver_sql(f"ALTER TABLE {quoted_table} RENAME TO {quoted_backup}")
+                    for index_name in index_names:
+                        connection.exec_driver_sql(f"DROP INDEX {preparer.quote(index_name)}")
+                    source_table.create(connection, checkfirst=False)
+                    connection.exec_driver_sql(
+                        f"INSERT INTO {quoted_table} ({quoted_columns}) "
+                        f"SELECT {quoted_columns} FROM {quoted_backup}"
+                    )
+                    connection.exec_driver_sql(f"DROP TABLE {quoted_backup}")
+            finally:
+                connection.exec_driver_sql("PRAGMA foreign_keys=ON")
+                connection.commit()
+    else:
+        raise RuntimeError(
+            f"Cannot safely migrate {table_name}.{column_name} for database dialect {engine.dialect.name}."
+        )
+
+    migrated = next(
+        (column for column in inspect(engine).get_columns(table_name) if column["name"] == column_name),
+        None,
+    )
+    if migrated is None or not migrated["nullable"]:
+        raise RuntimeError("Unidirectional flow duration migration did not make the field nullable.")
+
+
+def downgrade_unidirectional_flow_duration_nullable(engine: Engine) -> None:
+    """Restore the old constraint only when no unavailable values would be lost."""
+    table_name = "unidirectional_flows"
+    column_name = "duration_seconds"
+    inspector = inspect(engine)
+    if not inspector.has_table(table_name):
+        return
+    duration = next(
+        (column for column in inspector.get_columns(table_name) if column["name"] == column_name),
+        None,
+    )
+    if duration is None:
+        raise RuntimeError("Cannot downgrade unidirectional_flows without duration_seconds.")
+    if not duration["nullable"]:
+        return
+    with engine.connect() as connection:
+        unavailable_count = connection.exec_driver_sql(
+            "SELECT COUNT(*) FROM unidirectional_flows WHERE duration_seconds IS NULL"
+        ).scalar_one()
+    if unavailable_count:
+        raise RuntimeError(
+            "Cannot restore NOT NULL while unidirectional flow rows contain unavailable duration measurements."
+        )
+
+    if engine.dialect.name == "postgresql":
+        with engine.begin() as connection:
+            connection.exec_driver_sql(
+                "ALTER TABLE unidirectional_flows ALTER COLUMN duration_seconds SET NOT NULL"
+            )
+        return
+    if engine.dialect.name != "sqlite":
+        raise RuntimeError(
+            f"Cannot safely downgrade unidirectional_flows.duration_seconds for database dialect {engine.dialect.name}."
+        )
+
+    from app.db.session import Base
+
+    source_table = Base.metadata.tables.get(table_name)
+    if source_table is None:
+        raise RuntimeError("UnidirectionalFlow metadata is unavailable for the guarded downgrade.")
+    backup_name = "_unidirectional_flows_before_not_null_downgrade"
+    if inspector.has_table(backup_name):
+        raise RuntimeError(f"Refusing downgrade because temporary table {backup_name} already exists.")
+
+    preparer = engine.dialect.identifier_preparer
+    quoted_table = preparer.quote(table_name)
+    quoted_backup = preparer.quote(backup_name)
+    index_names = [item["name"] for item in inspector.get_indexes(table_name) if item.get("name")]
+    column_names = [column.name for column in source_table.columns]
+    quoted_columns = ", ".join(preparer.quote(name) for name in column_names)
+    legacy_table = source_table.to_metadata(MetaData())
+    legacy_table.c.duration_seconds.nullable = False
+
+    with engine.connect() as connection:
+        connection.exec_driver_sql("PRAGMA foreign_keys=OFF")
+        connection.commit()
+        try:
+            triggers = connection.exec_driver_sql(
+                "SELECT name FROM sqlite_master WHERE type='trigger' AND tbl_name = ?",
+                (table_name,),
+            ).fetchall()
+            connection.commit()
+            if triggers:
+                raise RuntimeError(
+                    "Cannot safely downgrade unidirectional_flows because table triggers exist."
+                )
+            with connection.begin():
+                connection.exec_driver_sql(f"ALTER TABLE {quoted_table} RENAME TO {quoted_backup}")
+                for index_name in index_names:
+                    connection.exec_driver_sql(f"DROP INDEX {preparer.quote(index_name)}")
+                legacy_table.create(connection, checkfirst=False)
+                connection.exec_driver_sql(
+                    f"INSERT INTO {quoted_table} ({quoted_columns}) "
+                    f"SELECT {quoted_columns} FROM {quoted_backup}"
+                )
+                connection.exec_driver_sql(f"DROP TABLE {quoted_backup}")
+        finally:
+            connection.exec_driver_sql("PRAGMA foreign_keys=ON")
+            connection.commit()
+
+    migrated = next(
+        (column for column in inspect(engine).get_columns(table_name) if column["name"] == column_name),
+        None,
+    )
+    if migrated is None or migrated["nullable"]:
+        raise RuntimeError("Unidirectional flow duration downgrade did not restore NOT NULL.")
+
+
+def ensure_unidirectional_flow_id_width(engine: Engine) -> None:
+    """Widen stored flow references so replay window suffixes fit in PostgreSQL."""
+    from app.db.session import Base
+
+    table_names = ("unidirectional_flows", "unidirectional_alerts")
+    inspector = inspect(engine)
+    pending: list[str] = []
+    for table_name in table_names:
+        if not inspector.has_table(table_name):
+            continue
+        column = next(
+            (item for item in inspector.get_columns(table_name) if item["name"] == "flow_id"),
+            None,
+        )
+        if column is None:
+            raise RuntimeError(f"Cannot migrate {table_name} without flow_id.")
+        if (getattr(column["type"], "length", None) or 0) < 128:
+            pending.append(table_name)
+    if not pending:
+        return
+
+    if engine.dialect.name == "postgresql":
+        preparer = engine.dialect.identifier_preparer
+        with engine.begin() as connection:
+            for table_name in pending:
+                connection.exec_driver_sql(
+                    f"ALTER TABLE {preparer.quote(table_name)} "
+                    f"ALTER COLUMN {preparer.quote('flow_id')} TYPE VARCHAR(128)"
+                )
+    elif engine.dialect.name == "sqlite":
+        preparer = engine.dialect.identifier_preparer
+        for table_name in pending:
+            source_table = Base.metadata.tables.get(table_name)
+            if source_table is None or getattr(source_table.c.flow_id.type, "length", None) != 128:
+                raise RuntimeError(f"Model metadata must declare {table_name}.flow_id as VARCHAR(128).")
+            existing_columns = {column["name"] for column in inspect(engine).get_columns(table_name)}
+            model_columns = {column.name for column in source_table.columns}
+            if existing_columns != model_columns:
+                raise RuntimeError(f"Cannot safely migrate {table_name} because its columns differ from the model.")
+            backup_name = f"_{table_name}_before_flow_id_width_migration"
+            if inspect(engine).has_table(backup_name):
+                raise RuntimeError(f"Refusing migration because temporary table {backup_name} already exists.")
+            quoted_table = preparer.quote(table_name)
+            quoted_backup = preparer.quote(backup_name)
+            indexes = [item["name"] for item in inspect(engine).get_indexes(table_name) if item.get("name")]
+            column_names = [column.name for column in source_table.columns]
+            quoted_columns = ", ".join(preparer.quote(name) for name in column_names)
+
+            with engine.connect() as connection:
+                connection.exec_driver_sql("PRAGMA foreign_keys=OFF")
+                connection.commit()
+                try:
+                    triggers = connection.exec_driver_sql(
+                        "SELECT name FROM sqlite_master WHERE type='trigger' AND tbl_name = ?",
+                        (table_name,),
+                    ).fetchall()
+                    connection.commit()
+                    if triggers:
+                        raise RuntimeError(f"Cannot safely migrate {table_name} because table triggers exist.")
+                    with connection.begin():
+                        connection.exec_driver_sql(f"ALTER TABLE {quoted_table} RENAME TO {quoted_backup}")
+                        for index_name in indexes:
+                            connection.exec_driver_sql(f"DROP INDEX {preparer.quote(index_name)}")
+                        source_table.create(connection, checkfirst=False)
+                        connection.exec_driver_sql(
+                            f"INSERT INTO {quoted_table} ({quoted_columns}) "
+                            f"SELECT {quoted_columns} FROM {quoted_backup}"
+                        )
+                        connection.exec_driver_sql(f"DROP TABLE {quoted_backup}")
+                finally:
+                    connection.exec_driver_sql("PRAGMA foreign_keys=ON")
+                    connection.commit()
+    else:
+        raise RuntimeError(f"Flow ID width migration is unsupported for database dialect {engine.dialect.name}.")
+
+    refreshed = inspect(engine)
+    for table_name in pending:
+        column = next(
+            (item for item in refreshed.get_columns(table_name) if item["name"] == "flow_id"),
+            None,
+        )
+        if column is None or (getattr(column["type"], "length", None) or 0) < 128:
+            raise RuntimeError(f"Flow ID width migration did not widen {table_name}.flow_id.")
+
+
+def downgrade_unidirectional_flow_id_width(engine: Engine) -> None:
+    """Restore 64-character columns only when no stored flow ID would be truncated."""
+    from app.db.session import Base
+
+    table_names = ("unidirectional_flows", "unidirectional_alerts")
+    inspector = inspect(engine)
+    pending: list[str] = []
+    for table_name in table_names:
+        if not inspector.has_table(table_name):
+            continue
+        column = next(
+            (item for item in inspector.get_columns(table_name) if item["name"] == "flow_id"),
+            None,
+        )
+        if column is None:
+            raise RuntimeError(f"Cannot downgrade {table_name} without flow_id.")
+        if (getattr(column["type"], "length", None) or 0) > 64:
+            pending.append(table_name)
+    if not pending:
+        return
+
+    with engine.connect() as connection:
+        for table_name in pending:
+            too_long = connection.exec_driver_sql(
+                f"SELECT COUNT(*) FROM {engine.dialect.identifier_preparer.quote(table_name)} "
+                "WHERE LENGTH(flow_id) > 64"
+            ).scalar_one()
+            if too_long:
+                raise RuntimeError(
+                    f"Cannot restore VARCHAR(64) while {table_name} contains flow IDs longer than 64 characters."
+                )
+
+    if engine.dialect.name == "postgresql":
+        preparer = engine.dialect.identifier_preparer
+        with engine.begin() as connection:
+            for table_name in pending:
+                connection.exec_driver_sql(
+                    f"ALTER TABLE {preparer.quote(table_name)} "
+                    f"ALTER COLUMN {preparer.quote('flow_id')} TYPE VARCHAR(64)"
+                )
+        return
+    if engine.dialect.name != "sqlite":
+        raise RuntimeError(f"Flow ID width downgrade is unsupported for database dialect {engine.dialect.name}.")
+
+    preparer = engine.dialect.identifier_preparer
+    for table_name in pending:
+        source_table = Base.metadata.tables.get(table_name)
+        if source_table is None:
+            raise RuntimeError(f"Model metadata is unavailable for {table_name} flow ID downgrade.")
+        backup_name = f"_{table_name}_before_flow_id_width_downgrade"
+        if inspect(engine).has_table(backup_name):
+            raise RuntimeError(f"Refusing downgrade because temporary table {backup_name} already exists.")
+        legacy_table = source_table.to_metadata(MetaData())
+        legacy_table.c.flow_id.type = String(64)
+        quoted_table = preparer.quote(table_name)
+        quoted_backup = preparer.quote(backup_name)
+        indexes = [item["name"] for item in inspect(engine).get_indexes(table_name) if item.get("name")]
+        column_names = [column.name for column in source_table.columns]
+        quoted_columns = ", ".join(preparer.quote(name) for name in column_names)
+
+        with engine.connect() as connection:
+            connection.exec_driver_sql("PRAGMA foreign_keys=OFF")
+            connection.commit()
+            try:
+                triggers = connection.exec_driver_sql(
+                    "SELECT name FROM sqlite_master WHERE type='trigger' AND tbl_name = ?",
+                    (table_name,),
+                ).fetchall()
+                connection.commit()
+                if triggers:
+                    raise RuntimeError(f"Cannot safely downgrade {table_name} because table triggers exist.")
+                with connection.begin():
+                    connection.exec_driver_sql(f"ALTER TABLE {quoted_table} RENAME TO {quoted_backup}")
+                    for index_name in indexes:
+                        connection.exec_driver_sql(f"DROP INDEX {preparer.quote(index_name)}")
+                    legacy_table.create(connection, checkfirst=False)
+                    connection.exec_driver_sql(
+                        f"INSERT INTO {quoted_table} ({quoted_columns}) "
+                        f"SELECT {quoted_columns} FROM {quoted_backup}"
+                    )
+                    connection.exec_driver_sql(f"DROP TABLE {quoted_backup}")
+            finally:
+                connection.exec_driver_sql("PRAGMA foreign_keys=ON")
+                connection.commit()
+
+    refreshed = inspect(engine)
+    for table_name in pending:
+        column = next(item for item in refreshed.get_columns(table_name) if item["name"] == "flow_id")
+        if (getattr(column["type"], "length", None) or 0) > 64:
+            raise RuntimeError(f"Flow ID width downgrade did not restore {table_name}.flow_id.")
 
 
 def _threat_intelligence_reliability_tables():

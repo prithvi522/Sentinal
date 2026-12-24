@@ -68,6 +68,26 @@ def _enforcement_persistence(engine: Engine) -> None:
     ensure_local_enforcement_persistence(engine)
 
 
+def _unidirectional_flow_duration_nullable(engine: Engine) -> None:
+    from app.db.migrations import ensure_unidirectional_flow_duration_nullable
+    ensure_unidirectional_flow_duration_nullable(engine)
+
+
+def _drop_unidirectional_flow_duration_nullable(engine: Engine) -> None:
+    from app.db.migrations import downgrade_unidirectional_flow_duration_nullable
+    downgrade_unidirectional_flow_duration_nullable(engine)
+
+
+def _unidirectional_flow_id_width(engine: Engine) -> None:
+    from app.db.migrations import ensure_unidirectional_flow_id_width
+    ensure_unidirectional_flow_id_width(engine)
+
+
+def _drop_unidirectional_flow_id_width(engine: Engine) -> None:
+    from app.db.migrations import downgrade_unidirectional_flow_id_width
+    downgrade_unidirectional_flow_id_width(engine)
+
+
 def _drop_feature10_reliability(engine: Engine) -> None:
     from app.db.migrations import downgrade_threat_intelligence_reliability_persistence
     downgrade_threat_intelligence_reliability_persistence(engine)
@@ -86,6 +106,10 @@ MIGRATIONS = (
               _feature10_reliability, _drop_feature10_reliability),
     Migration("20261223_0005_enforcement_persistence", "20261223_0004_feature10_reliability",
               _enforcement_persistence, _drop_enforcement_persistence),
+    Migration("20261224_0006_unidirectional_flow_duration_nullable", "20261223_0005_enforcement_persistence",
+              _unidirectional_flow_duration_nullable, _drop_unidirectional_flow_duration_nullable),
+    Migration("20261224_0007_unidirectional_flow_id_width", "20261224_0006_unidirectional_flow_duration_nullable",
+              _unidirectional_flow_id_width, _drop_unidirectional_flow_id_width),
 )
 LATEST_REVISION = MIGRATIONS[-1].revision_id
 _REVISION_INDEX = {item.revision_id: index for index, item in enumerate(MIGRATIONS)}

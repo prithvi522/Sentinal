@@ -133,6 +133,9 @@ services:
       DATABASE_NAME: ${SENTINEL_POSTGRES_DB:?Set SENTINEL_POSTGRES_DB}
       DATABASE_USER: ${SENTINEL_POSTGRES_USER:?Set SENTINEL_POSTGRES_USER}
       DATABASE_PASSWORD_FILE: /run/secrets/database_password
+      DATA_DIRECTORY: /tmp/sentinelai-migration-data
+      REPORT_DIRECTORY: /tmp/sentinelai-migration-reports
+      PCAP_UPLOAD_TEMP_DIR: /tmp/sentinelai-migration-uploads
     secrets:
       - database_password
     depends_on:
@@ -143,6 +146,8 @@ services:
     profiles: ["migration"]
     restart: "no"
     read_only: true
+    tmpfs:
+      - /tmp:rw,size=33554432,mode=1777
     security_opt:
       - no-new-privileges:true
     cap_drop:

@@ -1,6 +1,6 @@
 # SIH26145 known limitations and external verification
 
-**Updated:** 2026-12-23. These limits are evidence boundaries, not claims of completion. Check the live deployment before a demonstration because database records and host availability can change.
+**Updated:** 2026-12-24. These limits are evidence boundaries, not claims of completion. Check the live deployment before a demonstration because database records and host availability can change.
 
 ## Live capture and passive hardware
 
@@ -26,7 +26,7 @@
 
 - Local import, exact/CIDR correlation, explicit replay/historical jobs and a guarded `LIVE_SENSOR` subscriber are implemented. The subscriber requires the authorized active capture ID and `LIVE_CAPTURE` source markers; a genuine live interface was not available for end-to-end validation in this work.
 - VirusTotal, ThreatFox, AbuseIPDB and Shodan lookups require saved administrator policy, an exact provider and IOC allowlist, server-side credentials, an approved/enabled/unexpired source, a public eligible indicator, and an explicit administrator click. No real provider request was made. Mocked provider tests do not verify credentials, quotas, account permission or provider availability.
-- Provider request limits now use one atomic database bucket per provider account, shared across backend workers. Circuit-breaker state remains process-local. Tests establish SQLite behavior only; PostgreSQL locking semantics still need a disposable PostgreSQL concurrency test. The administrator configuration currently supplies a single requests-per-minute cap applied separately to each provider. Actual provider-specific contractual quotas and external provider access were not verified.
+- Provider request limits now use one atomic database bucket per provider account, shared across backend workers. Circuit-breaker state remains process-local. A disposable PostgreSQL test verified 10 concurrent claims across two service objects with exactly 5 granted and 5 rate-limited. The administrator configuration currently supplies a single requests-per-minute cap applied separately to each provider. Actual provider-specific contractual quotas and external provider access were not verified.
 - Correlation jobs created after the additive Phase 8.1 migration persist source mode, capture reference, configuration version, processing progress, result state and lifecycle events independently of result rows. Startup marks queued/running jobs `INTERRUPTED` without restarting them or repeating provider requests. Legacy jobs predating the migration remain `LEGACY_UNKNOWN` when no source evidence was retained; their original mode cannot be reconstructed.
 - A local IOC equality match is not proof of compromise or an independent reputation verdict. Provider and source confidence is only available when supplied by that source.
 - Protected IP/domain indicators must not be transmitted externally without explicit authorization and a data-disclosure review.
@@ -61,23 +61,25 @@
 
 - The backend supports SQLAlchemy/PostgreSQL code paths, and migrations/tests exist, but this work did not connect to the configured non-local database or run any migration there.
 - The Phase 9 migration runner now makes schema changes explicit and ordinary API startup no longer runs `create_all` or migration helpers. A pending/unknown revision leaves readiness degraded and skips database-backed startup recovery.
-- No disposable PostgreSQL instance, Docker image build, container startup or in-container health check was run during Phase 9 because the local Docker daemon was unavailable. SQLite tests are not proof of PostgreSQL concurrency, migration, durability or deployment behavior.
-- A revision ledger and migration sequence are implemented and tested on isolated SQLite. PostgreSQL advisory-lock behavior, driver connectivity, transactional DDL, existing-schema migration, conditional approval claims and shared provider-rate limits still require disposable PostgreSQL integration tests.
+- Phase 9.1 built and started the actual frontend/backend/PostgreSQL images in a unique local Compose project. PostgreSQL 17 connectivity, migration, health, auth, API, WebSocket, persistence, and synthetic replay were exercised. This evidence applies only to the disposable test stack and does not verify the configured application database or target production host.
+- PostgreSQL migration revisions through `20261224_0007_unidirectional_flow_id_width` applied; an idempotent repeat applied zero migrations. Conditional approval claims, shared provider rate limits, stale Feature 10 job recovery, and duplicate-job protection passed the scoped disposable PostgreSQL checks.
+- Runtime testing found and fixed two deployment filesystem issues, two PostgreSQL Feature 1/2 schema mismatches, and PostgreSQL enforcement audit insert ordering/timezone comparison. Details and exact evidence are in the Phase 9.1 report.
 - The Compose topology uses one API process. WebSocket tickets, live capture/replay and other job managers are process-local; multiple API replicas/workers are not supported. Feature 10 database-coordinated status/rate limits do not make every background task multi-process safe.
 - Capture sidecars, AI/ML artifacts and reports use configured persistent application storage in Compose. Uploads use bounded temporary storage, terminal workers remove their temporary files, and startup removes stale UUID upload files after 24 hours. Cleanup of files held by a dead process is age-based and not cross-instance coordinated.
-- `docker compose config --quiet` passed offline. Compose parsing does not verify image build, named-volume ownership, runtime secret mounts, proxy behavior, PostgreSQL persistence, browser login, WebSockets or direct-route navigation.
-- User accounts, saved configurations, model registry, IOC feeds, incidents, captures and operational metrics in a real database remain unverified.
+- Backend and frontend containers ran non-root with read-only root filesystems and healthy checks; the DB had no published host port. Nginx was verified only as a loopback HTTP proxy. Host-facing HTTPS/HSTS and production proxy trust remain untested.
+- Disposable admin/analyst roles, saved DDoS configuration, completed captures, Feature 10 correlation metadata, and Feature 11 incident/evidence persisted across backend recreation. Feature 12 run history and Feature 9 dataset/model tables were empty, so persistence for those record types was not claimed; no report files were present.
+- Static SPA paths returned HTTP 200 and a ticketed WebSocket upgraded to 101. No usable browser driver/runtime was available, so route rendering, role redirects, Back/Forward, nested scroll behavior, and reconnect UI were not browser-verified. No SSE endpoint was found.
+- Successful and rejected uploads left the temporary upload directory empty. Cleanup after interruption of an in-flight upload was not exercised.
 
 See [Phase 9 deployment readiness](SIH26145-phase9-deployment-readiness.md) for exact scope, commands and acceptance gates.
 
 ### Phase 9.1 runtime integration update — 2026-12-24
 
-- Docker CLI 29.7.2 and Compose 5.5.1 are available, but the Docker Engine named pipe is absent. No Docker service was started or enabled, and no image, container, network or volume was created or removed.
-- No local `psql` client or PostgreSQL Windows service was found. Compose files passed static configuration validation using disposable placeholder env/secret files; this does not verify an image or service.
-- PostgreSQL, container, database migration, database concurrency, persistence-after-restart, authentication/API, Nginx/WebSocket, browser navigation and deployed PCAPNG E2E remain unverified. The Phase 9.1 task stopped at the required Engine preflight.
-- Existing Docker images/containers/volumes could not be listed without Engine access. Do not infer the host has no resources or run broad cleanup commands.
+- Full backend regression: 520 passed, 240 warnings; frontend: 91 passed; production build passed with 2,973 modules transformed. Existing deprecation and stale Browserslist warnings remain.
+- Synthetic PCAPNG replay through deployed Nginx/API completed: five packets/270 bytes yielded one Feature 2 flow and one configured Feature 3 alert, zero processing errors; one packet/54 bytes yielded a flow with duration/rate unavailable and zero alerts.
+- Status remains short of production verification: browser automation, host TLS, genuine passive capture, real threat-intelligence providers, Feature 9 model readiness, representative Feature 12 capacity, physical data diode, and enforcement activation were not verified.
 
-See [Phase 9.1 runtime integration validation](SIH26145-phase9.1-runtime-integration-validation.md) for exact preflight results and the next safe validation gate.
+See [Phase 9.1 runtime integration validation](SIH26145-phase9.1-runtime-integration-validation.md) for detailed evidence and limits.
 
 ## Immediate verification needed before claiming judge readiness
 

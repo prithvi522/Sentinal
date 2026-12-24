@@ -7,7 +7,7 @@ from uuid import UUID, uuid4
 import pytest
 from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, inspect
+from sqlalchemy import create_engine, event, inspect
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import NullPool
@@ -243,6 +243,43 @@ def test_preview_and_approval_are_bound_to_exact_data_and_current_admin(tmp_path
     assert not outcome.claimed
     assert outcome.approval_status == "REJECTED"
     assert "preview binding" in outcome.reason.lower()
+
+
+def test_preview_audit_event_persists_with_autoflush_disabled_and_foreign_keys_enabled(tmp_path):
+    engine, _ = _db(tmp_path)
+
+    @event.listens_for(engine, "connect")
+    def _enable_sqlite_foreign_keys(connection, _record):
+        cursor = connection.cursor()
+        cursor.execute("PRAGMA foreign_keys=ON")
+        cursor.close()
+
+    factory = sessionmaker(bind=engine, expire_on_commit=False, autoflush=False)
+    preview = _preview()
+    with factory() as db:
+        store = SQLAlchemyEnforcementAuditStore(db)
+        store.save_preview(
+            preview.preview_id, 1, "127.0.0.1", preview.model_dump(mode="json"),
+        )
+        approval = store.create_approval(
+            preview.preview_id, uuid4(), uuid4(), 1,
+            client_ip="127.0.0.1", confirmation_reference="TEST ONLY",
+        )
+
+    with factory() as db:
+        assert db.get(EnforcementPreviewRecord, str(preview.preview_id)) is not None
+        preview_event = db.query(EnforcementAuditEvent).filter_by(
+            event_type="PREVIEW_CREATED", preview_id=str(preview.preview_id),
+        ).one()
+        approval_event = db.query(EnforcementAuditEvent).filter_by(
+            event_type="APPROVAL_CREATED", approval_id=approval["approval_id"],
+        ).one()
+        operation_event = db.query(EnforcementAuditEvent).filter_by(
+            event_type="OPERATION_CREATED", operation_id=approval["operation_id"],
+        ).one()
+        assert preview_event.actor_user_id == approval_event.actor_user_id == operation_event.actor_user_id == 1
+
+    engine.dispose()
 
 
 def test_preview_policy_digest_and_target_mismatches_are_rejected_before_persist(tmp_path):

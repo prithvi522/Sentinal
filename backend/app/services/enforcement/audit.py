@@ -303,6 +303,9 @@ class SQLAlchemyEnforcementAuditStore:
                     status="PREVIEW_READY",
                     preview_json=preview,
                 ))
+                # SessionLocal disables autoflush. Persist the parent row before
+                # adding its audit event, whose preview_id has an immediate FK.
+                self.db.flush()
                 _event_row(
                     self.db, "PREVIEW_CREATED", administrator_user_id, client_ip,
                     {"operation_id": str(operation_id), "policy_digest_sha256": policy_digest,
@@ -371,7 +374,9 @@ class SQLAlchemyEnforcementAuditStore:
                     raise ApprovalRejected("Only the administrator who created the preview may approve it.")
                 if preview.status != "PREVIEW_READY":
                     raise ApprovalRejected("Preview is invalidated or already expired.")
-                if preview.expires_at <= instant:
+                # PostgreSQL returns DateTime(timezone=True) values as aware,
+                # while the store normalizes its comparison instant to UTC-naive.
+                if utc_naive(preview.expires_at) <= instant:
                     preview.status = "EXPIRED"
                     _event_row(
                         self.db, "PREVIEW_EXPIRED", administrator_user_id, client_ip,
@@ -422,6 +427,9 @@ class SQLAlchemyEnforcementAuditStore:
                     intended_expiry=intended_expiry,
                 )
                 self.db.add_all((approval, operation))
+                # Audit events have immediate foreign keys to both rows and
+                # SessionLocal disables autoflush in the deployed API.
+                self.db.flush()
                 metadata = {
                     "request_id": str(request_id),
                     "policy_digest_sha256": preview.policy_digest_sha256,

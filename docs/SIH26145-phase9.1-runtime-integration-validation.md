@@ -1,70 +1,148 @@
-# SentinelAI Phase 9.1 — Runtime Integration Validation
+﻿# SentinelAI Phase 9.1 — Runtime Integration Validation
 
 **Review date:** 2026-12-24  
 **Repository:** `E:\sentinel`  
-**Decision:** runtime integration **BLOCKED** at Docker Engine preflight. No container build or startup was attempted.
+**Decision:** Isolated container, PostgreSQL, API, WebSocket, migration, and synthetic PCAPNG integration passed after targeted fixes. This is **not** a public deployment or production-readiness verification. Browser navigation and scroll behavior remain unverified.
 
 ## Scope and preservation
 
-The worktree preflight showed only the pre-existing untracked `backend/.test-cache/`; it was left untouched. The Phase 9 report, both Compose files, Dockerfiles, Nginx configuration, migration runner and container entrypoint were reviewed. No `.env` file or credential value was read. No configured database was contacted, no migration was run, no software was installed, no service was started, no host firewall was changed, and no file was staged or committed.
+The validation used the unique Compose project `sentinelai-phase91-validation` and a disposable PostgreSQL database, temporary credentials, and project-scoped storage. The configured application database and repository `.env` were not used or read. No real accounts were created or changed. The pre-existing untracked `backend/.test-cache/` and unrelated worktree changes were preserved. Existing SentinelAI containers were not used for this test and are checked separately before cleanup.
 
-## Docker and host preflight
+No live interface capture, external threat-intelligence request, packet transmission, privileged helper, firewall operation, public deployment, or physical one-way hardware check was performed.
+
+## Cleanup
+
+After collecting results, the unique Phase 9.1 Compose containers, project volumes, project networks, and locally built project images were removed. The task-created temporary secrets, fixture captures, tokens, scripts, and browser profiles under the unique system-temp directory were removed. The pre-existing `sentinelai-os-frontend-1`, `sentinelai-os-backend-1`, and `sentinelai-os-db-1` containers remained running. No global prune or cleanup command was used.
+
+## Docker preflight and isolated resources
 
 | Check | Result | Evidence |
 |---|---|---|
-| Docker CLI | Available | `Docker version 29.7.2, build a7dcaa6`. |
-| Docker Compose | Available | `Docker Compose version v5.5.1`. |
-| Docker Engine | **UNAVAILABLE** | `docker info` failed: could not connect to `npipe:////./pipe/docker_engine`; Windows reported that the system could not find the file. No service was started or enabled. |
-| Native PostgreSQL client/service | **UNAVAILABLE** | `psql` was not found and no PostgreSQL Windows service was found. |
-| Disk space | Measured, not a blocker decision | `DriveInfo`: C: 9,241,624,576 bytes free; E: 141,671,698,432 bytes free. |
-| Test ports | Available at check time | No listener was found on loopback deployment port 8080 or disposable test port 55432. Production Compose does not publish PostgreSQL. |
-| Existing Docker images, containers, networks and volumes | **NOT INSPECTABLE** | These require Engine access. No Docker resource listing or cleanup command was attempted. |
+| Docker CLI / Engine | Available | Docker CLI 29.7.2; Desktop Linux context responded. |
+| Compose | Available | Docker Compose 5.5.1. |
+| Existing-resource isolation | Passed | Unique project prefix `sentinelai-phase91-validation`; app ports were bound to loopback; PostgreSQL had no published host port and remained on the project database network. |
+| Compose configuration | `CONFIGURATION_VALIDATED` | Final `docker compose ... config --quiet` passed with the task's temporary env file. |
+| Backend/frontend image build | `IMAGE_BUILT` | Both actual images were built from repository Dockerfiles. Backend was rebuilt for the final PostgreSQL fixes. |
+| Container startup | `CONTAINER_STARTED` | PostgreSQL, backend, and Nginx frontend started and became healthy. |
+| Container identity | Verified | Backend `10001:10001`, frontend `101:101`; both root filesystems read-only. |
+| Resource snapshot | Measured, not benchmarked | Backend 0.21% CPU / 210.8 MiB; frontend 0.00% / 4.1 MiB; PostgreSQL 0.01% / 60.1 MiB at one sample. |
 
-Docker CLI emitted a warning that it could not read the user's Docker client configuration at `C:\Users\prith\.docker\config.json`. Its contents were not read or displayed. This warning did not prevent offline Compose validation.
+Two deployment-only startup failures were found and fixed:
 
-## Static validation completed
+1. The read-only migration container had no writable `/tmp`, while migration/report imports create temporary directories. The migration service now uses explicit temporary data/report/upload paths and a bounded 32 MiB `/tmp` tmpfs.
+2. Nginx's default FastCGI temporary path was under read-only `/var/cache/nginx`. Temporary proxy paths now use the already writable `/tmp` mount. The frontend then became healthy.
 
-Both production and test Compose configurations passed `docker compose config --quiet`. Validation used an explicitly supplied temporary environment file and placeholder secret files under the system temp directory. Those files were removed after validation. The repository `.env` was not used by Compose.
+## PostgreSQL integration and migrations
 
-Source inspection confirms:
+The explicit migration service applied revisions `0001` through `20261224_0007_unidirectional_flow_id_width` to the disposable PostgreSQL database. A subsequent upgrade reported **Applied 0 migration(s)**; status reported `schema_ready=true`, current and latest revision `20261224_0007_unidirectional_flow_id_width`, and `pending_count=0`.
 
-- Production PostgreSQL has no published host port and is attached only to the internal database network.
-- The frontend host binding is loopback-only at port 8080.
-- Nginx proxies `/api/v1/`, includes WebSocket upgrade headers, disables proxy buffering, serves static assets and has an SPA fallback.
-- The API entrypoint explicitly runs one Uvicorn worker; the Compose design retains one API process because ticket and capture/job state is partly process-local.
-- Backend and frontend containers specify non-root users, read-only root filesystems, dropped capabilities and `no-new-privileges`.
-- Backend persistent data, temporary upload storage, health checks and explicit migration service are configured.
-- Production migration is not part of ordinary API startup.
+The database confirmed:
 
-Static configuration is not evidence that these container properties work at runtime.
+- `unidirectional_flows.duration_seconds` is nullable, preserving unavailable duration for one-packet flows.
+- `unidirectional_flows.flow_id` and `unidirectional_alerts.flow_id` are `varchar(128)`; replay-generated IDs reached 73 characters.
+- Configuration JSON, capture metadata, job metadata, incident/evidence records, and timezone-aware PostgreSQL timestamps were read through the deployed API/database.
+- The additive migrations preserved prior rows in the disposable database; no reset was used.
 
-## Verification status
+Actual Feature 1 PCAP replay first failed to persist a flow because PostgreSQL enforced the old non-null duration. After migration 0006, it exposed a second schema limit: the replay flow ID was 73 characters while the column allowed 64. Migration 0007 widened those columns. Both failures were reproduced using the deployed application and then passed after migration.
 
-| Capability | Phase 9.1 status | Evidence boundary |
-|---|---|---|
-| Compose configuration | `CONFIGURATION_VALIDATED` | Both files parse with controlled dummy inputs. |
-| Backend/frontend image builds | `BLOCKED` | No Docker Engine; no build command run. |
-| Container startup and health | `BLOCKED` | No container was started. |
-| PostgreSQL connectivity or schema operations | `BLOCKED` | No local PostgreSQL service; no connection or migration. |
-| PostgreSQL migration ordering/idempotency/concurrency | `NOT_TESTED` | Phase 9 SQLite migration tests are not PostgreSQL evidence. |
-| Persistent DB/application-volume restart behavior | `NOT_TESTED` | No containers or volumes were created. |
-| Deployed API/authentication/authorization | `NOT_TESTED` | No deployed services or disposable accounts. |
-| Nginx API/WebSocket/SSE behavior | `NOT_TESTED` | Source configuration only. |
-| Browser route/scroll verification | `NOT_TESTED` | No deployed browser session. |
-| Synthetic PCAPNG through deployed Feature 1/2/3/10/11 | `NOT_TESTED` | No deployment API was available; no test capture was uploaded. |
-| Upload cleanup, restart recovery and persistence | `NOT_TESTED` | No container runtime was available. |
-| Public deployment, live capture or enforcement | `NOT_PERFORMED` | Outside this isolated validation; enforcement remains NO-GO. |
+A PostgreSQL-only enforcement persistence defect was also found during the database-only approval-claim test. `SessionLocal` has `autoflush=False`, so parent preview/approval/operation rows were not flushed before immediate foreign-key-linked audit inserts. The store now flushes those parent rows inside the same transaction. PostgreSQL also returns timezone-aware values for `DateTime(timezone=True)`; preview expiry comparisons now normalize both operands to UTC-naive before comparing. No helper or OS provider was invoked. A regression test exercises preview and approval audit persistence with autoflush disabled and SQLite foreign keys enforced.
 
-The previous Phase 9 localhost health check used a running backend with temporary SQLite. It is not Docker, PostgreSQL or deployed API integration evidence and is not counted as a Phase 9.1 pass.
+### PostgreSQL concurrency and recovery
 
-## TLS and proxy boundary review
+- Shared Feature 10 provider limiter: 10 concurrent claims across two service objects; exactly 5 granted and 5 rate-limited. No provider HTTP request occurred.
+- Durable enforcement approval claim: two simultaneous database claims; exactly one claim succeeded. No enforcement helper, firewall, or OS operation ran.
+- Feature 10 duplicate job guard: two concurrent replay-job creation attempts in the supported single API process; one was accepted and one rejected as already active. The job processed only local replay records.
+- Restart recovery: a stale Feature 10 heartbeat was reconciled to `INTERRUPTED` with one durable lifecycle event.
+- The supported deployment remains one API process. This test does not establish multi-replica safety.
 
-The frontend Nginx listens on container port 8080 and Compose publishes it only on `127.0.0.1`. It is an internal HTTP proxy, not an internet-facing TLS endpoint. The external host proxy must terminate HTTPS and apply browser-facing HSTS. `TRUSTED_PROXY_IPS` is an explicit required deployment setting; it must name only the controlled Nginx peer and trusted upstream proxy hops. Uvicorn proxy-header processing is disabled, and client-address forwarding is resolved by application code only against the configured trusted proxy set.
+## HTTP health, authentication, and API proxy
 
-No traffic was sent through this path, so spoof resistance, CORS, cookies/tokens, host-header rejection, HSTS and client-IP handling remain source-reviewed, not runtime-verified.
+Direct HTTP requests to the running backend returned:
 
-## Stop reason and next validation gate
+- `/livez`: **200**, `alive`.
+- `/readyz`: **200**, `ready`; database, schema, parser, persistent storage, temporary upload storage, and configuration checks were present.
+- `/health`: **200**, `ready`.
 
-The Phase 9.1 prompt requires stopping if Docker Engine is unavailable and forbids installing or enabling it. That condition is met. Resume only when an operator has started an authorized local Docker Engine and the named pipe is accessible. Then use a unique Compose project, fresh disposable secrets, a new PostgreSQL test volume and loopback-only ports. First inspect existing project-scoped resources, then build and run the integration matrix in the Phase 9.1 prompt. Do not reuse the configured application database, real credentials or persistent project volumes.
+The Nginx proxy health URL `/healthz` returned **200**.
 
-No PostgreSQL, container, browser, authentication, WebSocket, persistence, concurrency or PCAPNG deployment result is claimed by this report.
+Disposable account and authorization checks through Nginx:
+
+- Administrator `/auth/me`: **200**, database role `admin`.
+- Analyst `/auth/me`: **200**, database role `analyst`.
+- Invalid disposable login: **401**.
+- Administrator DDoS configuration GET: **200**, actual saved configuration returned.
+- Analyst DDoS administrator-configuration GET: **403**.
+- Feature 1 capture history: **200**.
+- Feature 10 status: **200**.
+- Feature 11 incident list: **200**.
+- Feature 12 benchmark status: **200**.
+- Feature 13 safety overview: **200**.
+- Unsupported text upload: **415**.
+
+Static SPA requests to `/`, `/admin/login`, `/analyst/login`, `/admin/dashboard`, `/dashboard`, traffic-ingestion, network-features, DDoS, and reconnaissance paths returned **200 HTML** from Nginx. This verifies fallback delivery only, not that a browser rendered the routes or enforced UI redirects.
+
+## Nginx WebSocket and streaming
+
+An administrator ticketed WebSocket handshake through Nginx returned **101 Switching Protocols**. Earlier in this same isolated deployment run, an authenticated socket delivered a `traffic_update` event with the actual stopped capture state. Ticket issuance and acceptance used the configured test Origin and current database role.
+
+No Server-Sent Events endpoint was found in the backend routes; SSE is not claimed as supported. Browser reconnect, Back/Forward, nested scroll restoration, and sidebar state were not verified in a browser.
+
+## Synthetic PCAPNG end-to-end result
+
+The deployed Nginx/API accepted the generated, explicitly synthetic PCAPNG fixtures. These are replay results, not live-sensor detections.
+
+| Fixture | Feature 1 | Feature 2 | Feature 3 | Processing |
+|---|---|---|---|---|
+| Five packets | `COMPLETED`, 5 packets, 270 bytes, `OFFLINE_REPLAY` | 1 persisted flow | 1 evidence-backed DDoS alert for the configured test rule | 0 processing errors |
+| One packet | `COMPLETED`, 1 packet, 54 bytes, `OFFLINE_REPLAY` | 1 flow; duration and rate unavailable as expected | 0 alerts | 0 processing errors |
+
+Feature 2 used the explicit test-only CIDR `192.0.2.0/24`. The five-packet replay's rate used packet capture timestamps; replay processing throughput remained a separate metric. No generated alert was represented as live traffic.
+
+After rebuilding/restarting the backend, the database still returned the earlier completed capture, the saved DDoS configuration, a completed Feature 10 `PCAP_REPLAY` job, and the Feature 11 incident with 13 evidence entries. This verifies persistence for those exercised records.
+
+Successful and rejected uploads left **0 files / 0 bytes** in the backend temporary upload directory. Persistent Feature 1 packet sidecars remained under the isolated app-data volume. Interruption cleanup after killing an in-flight upload was not exercised.
+
+Feature 12 performance-run tables and Feature 9 AI/ML dataset/model tables were empty in this disposable database, so persistence of those record types was not claimed. No generated report files were present.
+
+## Browser, TLS, and one-way boundaries
+
+No browser automation driver was installed. The available Edge headless attempt previously exited with a GPU-runtime failure; the working run used HTTP requests and a raw WebSocket handshake, not browser automation. Therefore the status is **not** `BROWSER_VERIFIED`. Browser Back/Forward, scroll reset/restoration, visible role redirects, and browser console behavior remain open checks.
+
+Nginx is an internal HTTP proxy on a loopback-published port. This does not provide internet-facing TLS. A real host-facing HTTPS terminator, HSTS boundary, trusted proxy chain, and externally observable forwarded-header behavior were not tested.
+
+No genuine Npcap/live-interface input or physical data diode was exercised. Software one-way properties cannot establish physical isolation. Enforcement remains inactive and NO-GO.
+
+## Regression results
+
+| Check | Result |
+|---|---|
+| Focused enforcement persistence tests | **15 passed**, 1 warning. Includes autoflush-disabled and foreign-key-enabled preview/approval audit regression. |
+| Focused migration tests | **5 passed**, 8 warnings. Includes nullable duration and flow-ID width migration checks. |
+| Full backend suite | **520 passed**, 240 warnings, 441.85 seconds. The first collection attempt hit a protected `C:\Users\prith\.config` path through Scapy; the successful full run redirected XDG config/cache to the task's temporary folder and left the user profile and repository test cache untouched. |
+| Frontend tests | **91 passed**, 0 failed. |
+| Frontend production build | Passed; Vite transformed 2,973 modules. Existing stale Browserslist data warning remains. |
+| Docker Compose configuration | Passed. |
+| PostgreSQL migration, concurrency, API, and PCAPNG integration | Passed for the scoped checks described above. |
+| Browser navigation/scroll automation | **Not verified**; no usable browser driver/runtime. |
+| `git diff --check` | Passed after the final documentation update. |
+
+## Status boundary and remaining blockers
+
+- `CONFIGURATION_VALIDATED`: achieved.
+- `IMAGE_BUILT`: achieved.
+- `CONTAINER_STARTED`: achieved.
+- `DATABASE_INTEGRATION_TESTED`: achieved for isolated PostgreSQL migrations, schema, persistence, approval/provider/job concurrency, and recovery checks.
+- `API_INTEGRATION_TESTED`: achieved for deployed health/auth/role checks, Feature 1/2/3 replay path, Feature 10/11 reads, Feature 12/13 status, and WebSocket upgrade.
+- `BROWSER_VERIFIED`: **not achieved**.
+- `DEPLOYMENT_VERIFIED`: **not claimed**. This was an isolated local validation, not a production host or public deployment.
+
+Remaining checks before production or judge claims:
+
+1. Run route, role redirect, Back/Forward, nested scroll, and reconnect checks in a supported real browser.
+2. Configure and test host-facing HTTPS, HSTS, trusted proxy hops, secret rotation, backups, restore, and monitored storage capacity in the target environment.
+3. Exercise failed-parser and interrupted-upload cleanup in the deployed container.
+4. Verify Feature 12 and Feature 9 persistence only when actual test records are intentionally created; no values or model records were fabricated here.
+5. Verify a genuine approved passive interface only when authorized; no live capture was started in this validation.
+6. Keep physical one-way evidence `NOT_VERIFIED` and local enforcement NO-GO until independently assessed.
+
+This result does not claim full SIH26145 compliance or production readiness.
