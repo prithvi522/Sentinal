@@ -81,6 +81,17 @@ See [Phase 9 deployment readiness](SIH26145-phase9-deployment-readiness.md) for 
 
 See [Phase 9.1 runtime integration validation](SIH26145-phase9.1-runtime-integration-validation.md) for detailed evidence and limits.
 
+### Phase 9.2 deployed browser update — 2026-12-24
+
+- Installed Edge 159.0.4402.78 was driven against the isolated local Compose deployment. All 13 feature URLs, Feature Demo Center, Threat Map, Command Center, and Copilot rendered their expected headings. Feature Demo Center highlights its parent navigation group rather than a separate leaf item. Unknown routes redirect through `/` to the authenticated role dashboard; there is no dedicated not-found page. `/security-center` is not a registered route; `/command-center` is the Security Operations Overview.
+- Admin and Analyst portal logins, wrong-portal denial, role-specific logout, Admin configuration GET (200, `UNCONFIGURED`), and Analyst restricted GET (403) passed. Analyst direct entry to `/admin/users` redirected to `/dashboard` without exposing the Admin page.
+- Admin in-app links opened User Management, Capture & Network Management, and Detection Management. However, hard reload/direct address-bar entry to the Admin-only routes tested redirected even the actual Admin role to `/admin/dashboard`. The result is consistent with the startup state race in `ProtectedRoute.jsx`: the guard clears its role-check loading flag before the initial AuthContext user/role lookup is ready, then redirects before role verification completes. Fix and re-test this before claiming Admin route refresh works.
+- Browser Back/Forward restored the main Feature 3/Feature 10 scroll offsets (260/190 px). Feature 10 refresh stayed on the correct page with its heading below the sticky header, but its pre-refresh manual offset was not retained. At a short viewport the sidebar had a separate scroll range; its offset reset after route navigation and Back.
+- Nginx health/static/API proxy and authenticated ticketed WebSocket status delivery/reconnect passed. The WebSocket message was a service status payload; no traffic was generated. No SSE endpoint was found. The repository Nginx listener is HTTP-only. A temporary loopback TLS edge was used for browser testing and emitted no HSTS header; host-facing HTTPS/HSTS remains unverified.
+- Frontend tests passed 91/91 and the production build transformed 2,973 modules. No backend tests were rerun in Phase 9.2. Browser/deployment evidence is local and partial; no live NIC capture, production host, external TLS proxy, physical one-way path, or enforcement operation was tested.
+
+See [Phase 9.2 deployed browser validation](SIH26145-phase9.2-browser-validation.md) for route-level evidence and the exact isolation boundary.
+
 ## Immediate verification needed before claiming judge readiness
 
 1. Re-run current backend/frontend tests and production build in the exact deployment environment.
