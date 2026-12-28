@@ -1,12 +1,16 @@
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
+
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from jose import jwt
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
 from app.api.v1.endpoints import auth as auth_endpoint
+from app.core.config import settings
 from app.db.session import Base, get_db
 from app.models.user import User
 from app.utils.security import hash_password
@@ -106,3 +110,37 @@ def test_existing_token_uses_current_database_role_and_public_registration_stays
     profile = client.get("/api/v1/auth/me", headers={"Authorization": f"Bearer {registered.json()['access_token']}"})
     assert profile.status_code == 200
     assert profile.json()["role"] == "analyst"
+
+
+def test_disabled_account_is_denied_without_issuing_a_token(portal_client):
+    client, factory = portal_client
+    with factory() as db:
+        account = db.query(User).filter_by(email="portal-admin@example.com").one()
+        account.is_active = False
+        db.commit()
+
+    response = client.post("/api/v1/auth/login", json={
+        "email": "portal-admin@example.com", "password": "admin-pass", "portal": "admin",
+    })
+
+    assert response.status_code == 401
+    assert response.json() == {"detail": "Invalid credentials or portal access denied"}
+    assert "access_token" not in response.json()
+
+
+def test_missing_invalid_and_expired_bearer_tokens_keep_authentication_required(portal_client):
+    client, _factory = portal_client
+    missing = client.get("/api/v1/auth/me")
+    invalid = client.get("/api/v1/auth/me", headers={"Authorization": "Bearer invalid-token"})
+    expired_token = jwt.encode({
+        "sub": "1",
+        "role": "admin",
+        "exp": datetime.now(timezone.utc) - timedelta(minutes=1),
+    }, settings.jwt_secret, algorithm=settings.jwt_algorithm)
+    expired = client.get("/api/v1/auth/me", headers={"Authorization": f"Bearer {expired_token}"})
+
+    # HTTPBearer rejects a missing credential with 403; supplied invalid or
+    # expired bearer tokens are rejected by the JWT verifier with 401.
+    assert missing.status_code == 403
+    assert invalid.status_code == 401
+    assert expired.status_code == 401

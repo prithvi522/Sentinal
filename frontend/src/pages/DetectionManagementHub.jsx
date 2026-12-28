@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react';
 import AppShell from '../components/AppShell';
 import { DashboardLink, DashboardPanel } from '../components/RoleDashboardComponents';
 import { api } from '../lib/api';
+import { classifyApiFailure } from '../lib/apiFailure';
 import { ROUTES } from '../lib/routes';
 
 const detectors = [
@@ -16,14 +17,16 @@ const detectors = [
 export default function DetectionManagementHub() {
   const [status, setStatus] = useState({});
   const [operationsStatus, setOperationsStatus] = useState(null);
+  const [operationsFailure, setOperationsFailure] = useState(null);
   const [loading, setLoading] = useState(true);
   const load = useCallback(async () => {
     const [responses, operations] = await Promise.all([Promise.all(detectors.map(async ([label, endpoint, page]) => {
       try { const { data } = await api.get(endpoint); return { label, page, available: true, data }; }
-      catch (error) { return { label, page, available: false, error: error?.response?.status || 'UNAVAILABLE' }; }
-    })), api.get('/unidirectional/live/operations/status').catch(() => null)]);
+      catch (error) { return { label, page, available: false, failure: classifyApiFailure(error) }; }
+    })), api.get('/unidirectional/live/operations/status').then((response) => ({ data: response.data })).catch((error) => ({ failure: classifyApiFailure(error) }))]);
     setStatus(Object.fromEntries(responses.map((item) => [item.label, item])));
-    setOperationsStatus(operations?.data || null);
+    setOperationsStatus(operations.data || null);
+    setOperationsFailure(operations.failure || null);
     setLoading(false);
   }, []);
   useEffect(() => { void load(); const timer = window.setInterval(() => void load(), 20000); return () => window.clearInterval(timer); }, [load]);
@@ -32,7 +35,7 @@ export default function DetectionManagementHub() {
     <header className="rounded-2xl border border-amber-300/20 bg-amber-300/5 p-5"><p className="text-[10px] uppercase tracking-[.24em] text-amber-100/65">Administrator workspace · Features 3–8</p><h1 className="mt-2 font-display text-3xl text-amber-100">Detection Engine Management</h1><p className="mt-2 text-sm text-white/60">Readiness is loaded from each detector status endpoint. Open a feature page to inspect and save its existing administrator-controlled configuration.</p></header>
     {loading && <p role="status" className="text-sm text-white/50">Checking detector endpoints…</p>}
     <section className="rounded-2xl border border-cyan/20 bg-cyan/[.03] p-5" aria-label="Features 3 to 8 live configuration readiness">
-      <div className="flex flex-wrap items-start justify-between gap-2"><div><h2 className="font-display text-xl text-cyan">LIVE_SENSOR Configuration Readiness</h2><p className="mt-1 text-xs text-white/50">Admin-only status from the live operations API. Configuration eligibility does not start capture or a worker.</p></div><span className="text-xs text-white/45">{operationsStatus ? 'API RESPONDING' : 'STATUS UNAVAILABLE'}</span></div>
+      <div className="flex flex-wrap items-start justify-between gap-2"><div><h2 className="font-display text-xl text-cyan">LIVE_SENSOR Configuration Readiness</h2><p className="mt-1 text-xs text-white/50">Admin-only status from the live operations API. Configuration eligibility does not start capture or a worker.</p></div><span className="text-xs text-white/45">{operationsStatus ? 'API RESPONDING' : loading ? 'CHECKING' : operationsFailure?.state || 'STATUS UNAVAILABLE'}</span></div>
       <div className="mt-4 grid gap-3 lg:grid-cols-2">
         {[3, 4, 5, 6, 7, 8].map((number) => {
           const component = operationsStatus?.components?.[`feature_${number}`];
@@ -56,8 +59,8 @@ export default function DetectionManagementHub() {
           </article>;
         })}
       </div>
-      {!operationsStatus && <p className="mt-3 text-xs text-amber-100/70">The admin-only readiness request did not succeed. Check the backend connection and administrator session.</p>}
+      {!operationsStatus && operationsFailure && <p role="alert" className="mt-3 text-xs text-amber-100/70">{operationsFailure.message}</p>}
     </section>
-    <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">{detectors.map(([label, , page]) => { const item = status[label]; const state = item?.available ? item.data.readiness || item.data.configuration_state || item.data.state || item.data.status || 'AVAILABLE' : 'UNAVAILABLE'; return <DashboardPanel key={label} title={label} subtitle={item?.available ? `Configuration: ${item.data.configuration_state || item.data.configuration?.state || 'status returned'}` : 'Status endpoint did not respond.'}><p className="text-lg font-semibold text-amber-100">{String(state).toUpperCase()}</p>{item?.available && item.data.configuration_errors?.length > 0 && <ul className="mt-2 list-disc pl-5 text-xs text-amber-100/70">{item.data.configuration_errors.map((error) => <li key={error}>{error}</li>)}</ul>}<div className="mt-4"><DashboardLink to={page} tone="amber">Open configuration and detector history</DashboardLink></div></DashboardPanel>; })}</div>
+    <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">{detectors.map(([label, , page]) => { const item = status[label]; const state = item?.available ? item.data.readiness || item.data.configuration_state || item.data.state || item.data.status || 'AVAILABLE' : item?.failure?.state || (loading ? 'CHECKING' : 'STATUS_UNAVAILABLE'); return <DashboardPanel key={label} title={label} subtitle={item?.available ? `Configuration: ${item.data.configuration_state || item.data.configuration?.state || 'status returned'}` : item?.failure?.message || 'Waiting for the status endpoint.'}><p className="text-lg font-semibold text-amber-100">{String(state).toUpperCase()}</p>{item?.available && item.data.configuration_errors?.length > 0 && <ul className="mt-2 list-disc pl-5 text-xs text-amber-100/70">{item.data.configuration_errors.map((error) => <li key={error}>{error}</li>)}</ul>}<div className="mt-4"><DashboardLink to={page} tone="amber">Open configuration and detector history</DashboardLink></div></DashboardPanel>; })}</div>
   </div></AppShell>;
 }
