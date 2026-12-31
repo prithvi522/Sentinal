@@ -92,9 +92,9 @@ export default function SihThreatIntelligence() {
         api.get(`${PREFIX}/feeds`, { params: { limit: 50, offset: 0 } }),
         api.get(`${PREFIX}/iocs`, { params: { limit: 50, offset: iocOffset, ...(iocType ? { ioc_type: iocType } : {}), ...(iocSearch.trim() ? { search: iocSearch.trim() } : {}) } }),
         api.get(`${PREFIX}/correlations`, { params: { limit: 50, offset: corrOffset } }),
+        api.get(`${PREFIX}/configuration`),
       ];
       if (admin) requests.push(
-        api.get(`${PREFIX}/configuration`),
         api.get(`${PREFIX}/imports/history`, { params: { limit: 50, offset: 0 } }),
         api.get(`${PREFIX}/correlations/jobs`, { params: { limit: 50, offset: 0 } }),
         api.get('/unidirectional/captures', { params: { limit: 100 } }),
@@ -106,9 +106,9 @@ export default function SihThreatIntelligence() {
       setFeeds(results[1].data.items || []);
       setIocs(results[2].data);
       setCorrelations(results[3].data);
+      const configResponse = results[4].data;
+      setConfiguration(configResponse);
       if (admin) {
-        const configResponse = results[4].data;
-        setConfiguration(configResponse);
         setImports(results[5].data.items || []);
         setJobs(results[6].data.items || []);
         setCaptures((results[7].data.items || []).filter((item) => item.status === 'COMPLETED'));
@@ -350,8 +350,11 @@ export default function SihThreatIntelligence() {
         <div className="flex items-center justify-between text-xs text-white/50"><span>{iocs.total || 0} indicators · page offset {iocOffset}</span><div className="flex gap-2"><button className={button} disabled={iocOffset === 0} onClick={() => setIocOffset(Math.max(0, iocOffset - 50))}>Previous</button><button className={button} disabled={iocOffset + 50 >= (iocs.total || 0)} onClick={() => setIocOffset(iocOffset + 50)}>Next</button></div></div>
       </Section>
 
-      {admin && <Section title="5. Configuration">
-        <p className="text-xs text-white/50">{configuration?.state || 'UNCONFIGURED'} · limits and any external sharing policy are administrator supplied. No feed schedule is created.</p>
+      <Section title="5. Configuration">
+        <p className="text-xs text-white/50">{configuration?.configuration_reason || configuration?.state || 'UNAVAILABLE'} · saved version {configuration?.configuration_version ?? 'Unavailable'} · updated {configuration?.configuration_updated_at || 'Unavailable'}. No feed schedule is created.</p>
+        {configuration?.errors?.length > 0 && <ul className="list-disc pl-5 text-xs text-amber-100/70">{configuration.errors.map((error) => <li key={error}>{error}</li>)}</ul>}
+        {!admin && configuration?.configuration && <pre className="max-h-72 overflow-auto whitespace-pre-wrap break-all rounded border border-white/10 bg-black/20 p-3 text-[10px] text-white/55">{JSON.stringify(configuration.configuration, null, 2)}</pre>}
+        {admin && <>
         <form onSubmit={updateConfig} className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
           {CONFIG_FIELDS.map(([key, label]) => <label key={key} className="space-y-1 text-xs text-white/60">{label}<input className={`${input} block w-full`} type="number" min="1" step="1" required value={draft[key]} onChange={(event) => setDraft((current) => ({ ...current, [key]: event.target.value }))} /></label>)}
           <fieldset className="space-y-2 rounded border border-amber-300/20 p-3 sm:col-span-2 lg:col-span-4"><legend className="px-1 text-xs text-amber-100">Optional external enrichment policy · disabled by default</legend>
@@ -362,7 +365,8 @@ export default function SihThreatIntelligence() {
           </fieldset>
           <button className={button} disabled={busy}>Save limits</button>
         </form>
-      </Section>}
+        </>}
+      </Section>
 
       {admin && <Section title="6. Correlation Execution">
         <p className="text-xs text-white/50">Correlation runs only after an explicit administrator action against retained capture metadata. It does not make network connections or read packet payloads.</p>

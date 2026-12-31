@@ -104,6 +104,8 @@ test('administrator-only operations and analyst-only pages retain role protectio
     assert.match(shell, new RegExp(`to: '${path.replaceAll('/', '\\/')}'.*analystOnly: true`));
     assert.match(app, new RegExp(`path: '${path.replaceAll('/', '\\/')}'[^\\n]*requiredRole="analyst"`));
   }
+  assert.match(shell, /to: ROUTES\.analystDetectionManagement, label: 'Detector Readiness'.*analystOnly: true/);
+  assert.match(app, /path: ROUTES\.analystDetectionManagement, element: <ProtectedRoute requiredRole="analyst"><DetectionManagementHub \/><\/ProtectedRoute>/);
   assert.match(shell, /\(!item\.adminOnly \|\| isAdmin\)/);
   assert.match(shell, /\(!item\.analystOnly \|\| user\?\.role === 'analyst'\)/);
   assert.match(shell, /\{isAdmin && \(/, 'lockdown action remains hidden from analysts');

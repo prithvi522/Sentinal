@@ -111,10 +111,26 @@ def ingestion_health(
 
 @router.get("/configuration")
 def protected_network_configuration(
-    _: User = Depends(require_protected_network_admin),
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
 ):
-    """Return CIDR values only to administrators; analysts see status via health."""
-    return get_protected_network_configuration().public_payload()
+    """Return configuration values only to administrators and readiness to readers."""
+    configuration = get_protected_network_configuration()
+    payload = configuration.public_payload()
+    setting = db.get(ProtectedNetworkSetting, 1)
+    if user.role != "admin":
+        payload.pop("configured_cidrs", None)
+        if configuration.errors:
+            safe_error = "One or more protected-network entries are invalid; administrator review is required."
+            payload["configuration_errors"] = [safe_error]
+            payload["errors"] = [safe_error]
+    payload["configuration_saved"] = setting is not None
+    payload["configuration_updated_at"] = (
+        setting.updated_at.isoformat() if setting is not None and setting.updated_at else None
+    )
+    if user.role == "admin":
+        payload["configuration_updated_by"] = setting.updated_by if setting is not None else None
+    return payload
 
 
 @router.put("/configuration")

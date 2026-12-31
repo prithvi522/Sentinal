@@ -5,7 +5,7 @@ from sqlalchemy.orm import Session
 from app.api.deps import get_current_user, require_role
 from app.db.session import get_db
 from app.models.threat_intelligence_ioc import (
-    ThreatIntelCorrelation, ThreatIntelCorrelationJob, ThreatIntelFeed,
+    ThreatIntelConfiguration, ThreatIntelCorrelation, ThreatIntelCorrelationJob, ThreatIntelFeed,
     ThreatIntelIoc, ThreatIntelIocProvenance,
 )
 from app.models.traffic_capture import TrafficCapture
@@ -17,6 +17,12 @@ from app.schemas.threat_intelligence_ioc import (
 from app.services.sih_threat_intelligence import SihThreatIntelligence, sih_threat_intelligence
 from app.services.threat_intel_ioc_parsing import ThreatIntelImportError
 from app.services.threat_intel_providers import threat_intel_providers
+from app.services.detector_configuration import (
+    configuration_reason,
+    configuration_state,
+    saved_configuration_metadata,
+    visible_configuration_errors,
+)
 
 
 router = APIRouter()
@@ -60,13 +66,20 @@ def status(_: User = Depends(get_current_user)):
 
 
 @router.get("/configuration")
-def get_configuration(_: User = Depends(require_admin)):
+def get_configuration(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     payload, version, errors = sih_threat_intelligence.load_configuration()
     state = "CONFIGURED" if payload else "UNCONFIGURED" if version is None else "INVALID"
     if any("storage is unavailable" in item.lower() for item in errors):
         state = "UNAVAILABLE"
-    return {"state": state, "configuration_version": version,
-            "configuration": payload.model_dump(mode="json") if payload else None, "errors": errors}
+    normalized = configuration_state(payload, version, errors)
+    errors = visible_configuration_errors(errors, normalized)
+    metadata = saved_configuration_metadata(db, ThreatIntelConfiguration, version, user.role == "admin")
+    return {"state": state, "configuration_state": normalized,
+            "configuration_saved": version is not None, "configuration_reason": configuration_reason(normalized),
+            "configuration_valid": payload is not None and not errors,
+            "configuration_version": version,
+            "configuration": payload.model_dump(mode="json") if payload else None, "errors": errors,
+            **metadata}
 
 
 @router.get("/providers/status")

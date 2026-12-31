@@ -7,6 +7,7 @@ export const ROUTES = Object.freeze({
   adminIncidentManagement: '/admin/incident-management',
   adminPerformance: '/admin/performance',
   adminSafetyVerification: '/admin/safety-verification',
+  analystDetectionManagement: '/analyst/detection-management',
   unidirectionalConsole: '/unidirectional-defense',
   feature1: '/unidirectional-defense/traffic-ingestion',
   feature2: '/unidirectional-defense/network-features',

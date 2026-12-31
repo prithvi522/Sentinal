@@ -91,6 +91,7 @@ export default function App() {
       { path: '/admin/users', element: <ProtectedRoute requiredRole="admin"><AdminUsers /></ProtectedRoute>, errorElement: <RouteError /> },
       { path: '/admin/network-management', element: <ProtectedRoute requiredRole="admin"><AdminNetworkManagement /></ProtectedRoute>, errorElement: <RouteError /> },
       { path: '/admin/detection-management', element: <ProtectedRoute requiredRole="admin"><DetectionManagementHub /></ProtectedRoute>, errorElement: <RouteError /> },
+      { path: ROUTES.analystDetectionManagement, element: <ProtectedRoute requiredRole="analyst"><DetectionManagementHub /></ProtectedRoute>, errorElement: <RouteError /> },
       { path: ROUTES.adminAiMl, element: <ProtectedRoute requiredRole="admin"><AiMlEngine /></ProtectedRoute>, errorElement: <RouteError /> },
       { path: ROUTES.adminThreatIntelligence, element: <ProtectedRoute requiredRole="admin"><SihThreatIntelligence /></ProtectedRoute>, errorElement: <RouteError /> },
       { path: ROUTES.adminIncidentManagement, element: <ProtectedRoute requiredRole="admin"><IncidentManagement /></ProtectedRoute>, errorElement: <RouteError /> },

@@ -198,7 +198,9 @@ def test_admin_api_import_review_analyst_read_and_write_denial(ti_db):
     assert client.get("/api/v1/unidirectional/threat-intelligence/configuration").json()["state"] == "UNCONFIGURED"
     current["user"] = User(id=2, email="analyst@example.test", full_name="Analyst", password_hash="unused", role="analyst", is_active=True)
     assert client.get("/api/v1/unidirectional/threat-intelligence/status").status_code == 200
-    assert client.get("/api/v1/unidirectional/threat-intelligence/configuration").status_code == 403
+    analyst_config = client.get("/api/v1/unidirectional/threat-intelligence/configuration")
+    assert analyst_config.status_code == 200
+    assert analyst_config.json()["configuration"] is None
     assert client.put("/api/v1/unidirectional/threat-intelligence/configuration", json=_config()).status_code == 403
     denied = client.post("/api/v1/unidirectional/threat-intelligence/imports", files={"file": ("ioc.json", b"[]", "application/json")}, data={"source_name": "fixture"})
     assert denied.status_code == 403

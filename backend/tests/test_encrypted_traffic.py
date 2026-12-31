@@ -17,7 +17,7 @@ from scapy.utils import PcapReader
 from app.api.deps import get_current_user
 from app.api.v1.endpoints import encrypted_traffic as encrypted_endpoint
 from app.api.v1.endpoints import websocket as websocket_endpoint
-from app.db.session import Base
+from app.db.session import Base, get_db
 from app.models.encrypted_traffic import EncryptedTrafficObservation
 from app.models.user import User
 from app.schemas.encrypted_traffic import EncryptedTrafficConfiguration
@@ -265,6 +265,13 @@ def test_admin_configuration_api_persists_and_analyst_is_forbidden(encrypted_sto
     app = FastAPI()
     app.include_router(encrypted_endpoint.router, prefix="/api/v1/unidirectional/encrypted")
     app.dependency_overrides[get_current_user] = lambda: current["user"]
+    def override_db():
+        db = encrypted_store()
+        try:
+            yield db
+        finally:
+            db.close()
+    app.dependency_overrides[get_db] = override_db
     client = TestClient(app)
     try:
         path = "/api/v1/unidirectional/encrypted/configuration"
@@ -289,7 +296,9 @@ def test_admin_configuration_api_persists_and_analyst_is_forbidden(encrypted_sto
         loaded, version, errors = restarted.load_configuration()
         assert errors == [] and loaded is not None and version == 1
         current["user"] = analyst
-        assert client.get(path).status_code == 403
+        analyst_config = client.get(path)
+        assert analyst_config.status_code == 200
+        assert analyst_config.json()["configuration"] == configuration
         assert client.put(path, json=configuration).status_code == 403
     finally:
         client.close()

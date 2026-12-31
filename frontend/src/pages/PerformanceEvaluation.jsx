@@ -52,6 +52,7 @@ export default function PerformanceEvaluation() {
   const [status, setStatus] = useState(null);
   const [configuration, setConfiguration] = useState(blankConfig);
   const [configState, setConfigState] = useState('UNCONFIGURED');
+  const [configUpdatedAt, setConfigUpdatedAt] = useState(null);
   const [captures, setCaptures] = useState([]);
   const [history, setHistory] = useState([]);
   const [totalRuns, setTotalRuns] = useState(0);
@@ -78,18 +79,19 @@ export default function PerformanceEvaluation() {
       setTotalRuns(historyResult.value.data.total || 0);
     }
     if (captureResult.status === 'fulfilled') setCaptures(captureResult.value.data.items || []);
-    if (isAdmin && loadConfiguration) {
+    if (loadConfiguration) {
       try {
         const { data } = await api.get('/unidirectional/performance/configuration');
-        setConfigState(data.state);
+        setConfigState(data.configuration_state || data.state);
+        setConfigUpdatedAt(data.configuration_updated_at || null);
         setConfiguration(data.configuration ? Object.fromEntries(fieldNames.map((key) => [key, String(data.configuration[key])])) : blankConfig);
       } catch (error) {
-        setConfigState(error?.response?.status === 403 ? 'FORBIDDEN' : 'UNAVAILABLE');
+        setConfigState(error?.response?.status === 401 ? 'SESSION_EXPIRED' : 'UNAVAILABLE');
         if (!notice) setNotice(getDetail(error));
       }
     }
     setLoading(false);
-  }, [isAdmin]);
+  }, [notice]);
 
   useEffect(() => {
     loadData(true);
@@ -287,9 +289,11 @@ export default function PerformanceEvaluation() {
 
         {status?.history?.state === 'NO_PERFORMANCE_DATA' && <div className="rounded-xl border border-cyan/20 bg-cyan/5 p-4 text-sm text-cyan-50">NO_PERFORMANCE_DATA — no benchmark runs are stored yet. Save explicit administrator limits and start a run to create measurements.</div>}
 
-        {isAdmin && <section className="rounded-xl border border-white/10 bg-slate-950/60 p-4">
+        <section className="rounded-xl border border-white/10 bg-slate-950/60 p-4">
           <h2 className="flex items-center gap-2 text-lg font-semibold"><Gauge size={18} className="text-cyan" /> Administrator benchmark limits</h2>
-          <p className="mt-1 text-xs text-white/45">State: {configState}. All values are required; no operating limits are prefilled when configuration is missing.</p>
+          <p className="mt-1 text-xs text-white/45">State: {configState} · saved version {status?.configuration?.version ?? 'Unavailable'} · updated {configUpdatedAt || 'Unavailable'}.</p>
+          {isAdmin ? <>
+          <p className="mt-1 text-xs text-white/45">All values are required; no operating limits are prefilled when configuration is missing.</p>
           <form onSubmit={saveConfiguration} className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
             {fieldNames.map((key) => <label key={key} className="text-xs text-white/60">{key.replaceAll('_', ' ')}
               <input type="number" min="1" step="1" required value={configuration[key] || ''} onChange={(event) => setConfiguration({ ...configuration, [key]: event.target.value })}
@@ -298,7 +302,9 @@ export default function PerformanceEvaluation() {
             <div className="flex items-end"><button disabled={busy} className="rounded-lg bg-cyan px-4 py-2 text-sm font-semibold text-black disabled:opacity-50">Save limits</button></div>
           </form>
           {status?.configuration?.errors?.map((error) => <p key={error} className="mt-2 text-xs text-amber-200">{error}</p>)}
-        </section>}
+          </> : configuration !== blankConfig && <pre className="mt-3 max-h-72 overflow-auto whitespace-pre-wrap break-all rounded border border-white/10 bg-black/20 p-3 text-[10px] text-white/55">{JSON.stringify(Object.fromEntries(fieldNames.map((key) => [key, configuration[key]])), null, 2)}</pre>}
+          {!isAdmin && status?.configuration?.errors?.map((error) => <p key={error} className="mt-2 text-xs text-amber-200">{error}</p>)}
+        </section>
 
         <section className="grid gap-4 xl:grid-cols-[minmax(0,1.1fr)_minmax(350px,.9fr)]">
           <form onSubmit={startBenchmark} className="rounded-xl border border-white/10 bg-slate-950/60 p-4">

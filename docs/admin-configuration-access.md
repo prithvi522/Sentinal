@@ -1,22 +1,20 @@
 # Administrator access for detection configuration
 
-## Diagnosis
+## Access and status
 
-`GET` and `PUT /api/v1/unidirectional/ddos/configuration` and `GET` and `PUT /api/v1/unidirectional/configuration` require the database role `admin`. The backend returns HTTP 403 with `Insufficient role permissions` when the signed-in account's current database role is not exactly `admin`. `get_current_user` verifies the JWT subject and reloads the active user from the database; it does not authorize from a client-supplied role claim. `/api/v1/auth/me` returns that same database role. The frontend sends its stored bearer token on API calls.
+Configuration reads require an authenticated active account. The backend reloads the active account and its role from the database; it does not authorize from a client-supplied role claim. Administrators can read and write settings. Analysts can read settings and readiness but cannot write privileged configuration. Protected CIDR values remain redacted from Analyst responses.
 
-Registration intentionally assigns `analyst`. At diagnosis time, the configured database had six analyst accounts and no administrator; this explains the permission message without changing CORS, JWT verification, registration defaults, or authorization rules. The operator later selected one existing account for promotion. The account role is read from the database, so old role claims do not grant or revoke API permissions; the audit middleware now records the current database role as well.
+Registration intentionally assigns `analyst`. Missing configuration and insufficient write permissions are distinct states: an empty configuration is reported as `NOT_CONFIGURED`, while Admin-only writes attempted by Analysts remain HTTP 403. No current administrator inventory is asserted because this guide does not inspect a live database.
 
-The inspected protected-network setting was empty, and no DDoS threshold row existed. Those are separate configuration states, not consequences of the 403.
+## Provisioning a new administrator
 
-## Granting one administrator
-
-An operator with backend/database access can promote one existing active account. From `backend/`, run:
+An operator with backend/database access may explicitly create a new Admin account using the interactive CLI. From `backend/`, run:
 
 ```powershell
-python scripts/promote_user_to_admin.py existing-account@example.invalid
+python -m scripts.provision_admin administrator@example.invalid
 ```
 
-The command asks for the exact email a second time, updates only that existing account, and does not create an account or issue a token. It rejects inactive or unknown accounts. Registration remains analyst-only; there is no HTTP role-grant endpoint. Refresh the browser session after promotion so the profile reflects the current database role.
+The CLI asks for a full name, exact email confirmation, and a password entered without echo. It hashes the password with the application's scrypt helper, creates only a new account, and refuses to modify any existing account. It does not issue a token. Registration remains Analyst-only; there is no public Admin registration or HTTP role-grant endpoint. Provisioning has not been run as part of this code change.
 
 For operator-requested account removal, the cleanup retains audit and vulnerability-scan records and clears their user references. The SQLite migration that makes vulnerability-scan ownership nullable preserves scan contents and indexes.
 
@@ -26,4 +24,4 @@ An administrator can view and save the protected CIDR list from Network Features
 
 Before the first administrator save, `PROTECTED_NETWORK_CIDRS` remains the environment fallback (with the deprecated `UNIDIRECTIONAL_PROTECTED_CIDRS` fallback retained by the existing settings service). A persisted administrator setting takes precedence. Administrator writes are rejected while live capture, PCAP replay, Feature 1 ingestion, or DDoS sources are active.
 
-Thresholds remain in the admin-only DDoS configuration API. Analysts can read authenticated detection status and alert history but cannot read or write protected CIDRs or DDoS thresholds.
+Thresholds remain protected from Analyst writes. Analysts can read validated detector settings and status; protected-network responses omit CIDR values and sanitize validation messages that could disclose them. No network range is supplied by the UI or source code.

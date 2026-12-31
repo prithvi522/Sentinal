@@ -554,7 +554,9 @@ def test_config_api_admin_validation_analyst_denial_and_persistence(ai_db):
     current_user["value"] = User(id=2, email="analyst@example.test", full_name="Analyst",
                                  password_hash="unused", role="analyst", is_active=True)
     assert client.get("/api/v1/unidirectional/ai-ml/status").status_code == 200
-    assert client.get("/api/v1/unidirectional/ai-ml/configuration").status_code == 403
+    analyst_configuration = client.get("/api/v1/unidirectional/ai-ml/configuration")
+    assert analyst_configuration.status_code == 200
+    assert analyst_configuration.json()["configuration"]["maximum_queue_size"] == 8
     assert client.put("/api/v1/unidirectional/ai-ml/configuration", json=_configuration()).status_code == 403
 
     db = factory()

@@ -41,6 +41,7 @@ const navItems = [
   { to: '/terminal-console', label: 'Terminal Console', icon: ScanLine, adminOnly: true },
   { to: '/analyst/live-monitoring', label: 'Live Monitoring', icon: Activity, analystOnly: true },
   { to: '/analyst/security-alerts', label: 'Security Alerts', icon: Bell, analystOnly: true },
+  { to: ROUTES.analystDetectionManagement, label: 'Detector Readiness', icon: ShieldAlert, analystOnly: true },
   { to: '/phishing-detector', label: 'Phishing', icon: ShieldAlert },
   { to: '/log-analyzer', label: 'Log Analyzer', icon: ScrollText },
   { to: '/malware-analyzer', label: 'Malware', icon: Biohazard },

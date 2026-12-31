@@ -492,6 +492,13 @@ def test_configuration_and_status_http_routes_require_auth_and_admin_for_thresho
     app.include_router(ddos_endpoint.router, prefix="/api/v1/unidirectional/ddos")
     admin = User(id=7, email="admin@test.invalid", full_name="Admin", password_hash="unused", role="admin", is_active=True)
     app.dependency_overrides[get_current_user] = lambda: admin
+    def override_db():
+        db = database()
+        try:
+            yield db
+        finally:
+            db.close()
+    app.dependency_overrides[get_db] = override_db
     client = TestClient(app)
     assert client.get("/api/v1/unidirectional/ddos/status").status_code == 200
     response = client.put("/api/v1/unidirectional/ddos/configuration", json={
@@ -511,7 +518,18 @@ def test_configuration_and_status_http_routes_require_auth_and_admin_for_thresho
     assert client.get("/api/v1/unidirectional/ddos/history").json() == {"items": []}
     analyst = User(id=9, email="analyst@test.invalid", full_name="Analyst", password_hash="unused", role="analyst", is_active=True)
     app.dependency_overrides[get_current_user] = lambda: analyst
-    assert client.get("/api/v1/unidirectional/ddos/configuration").status_code == 403
+    analyst_config = client.get("/api/v1/unidirectional/ddos/configuration")
+    assert analyst_config.status_code == 200
+    assert analyst_config.json()["configuration_version"] == 1
+    assert analyst_config.json()["configuration_updated_at"]
+    assert client.put("/api/v1/unidirectional/ddos/configuration", json={
+        "observation_windows_seconds": [1, 5, 10, 60],
+        "alert_cooldown_seconds": 5,
+        "deduplication_scope": "source_destination_category",
+        "metrics_publish_interval_packets": 100,
+        "volumetric": {"enabled": True, "minimum_packets": 2,
+                       "minimum_packets_per_second": 20, "severity": "HIGH"},
+    }).status_code == 403
     client.close()
 
 

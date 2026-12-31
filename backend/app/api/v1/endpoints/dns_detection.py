@@ -7,8 +7,17 @@ from app.db.session import get_db
 from app.models.traffic_capture import TrafficCapture
 from app.models.user import User
 from app.schemas.dns_detection import DnsDetectionConfiguration
+from app.models.dns_detection import DnsDetectionConfig
 from app.services.unidirectional import ingestion
 from app.services.unidirectional.dns_detection import dns_detection_engine
+from app.services.detector_configuration import (
+    configuration_reason,
+    configuration_state,
+    normalized_detector_status,
+    readiness_state,
+    saved_configuration_metadata,
+    visible_configuration_errors,
+)
 
 
 router = APIRouter()
@@ -17,12 +26,19 @@ require_admin = require_role({"admin"})
 
 @router.get("/status")
 def dns_status(_: User = Depends(get_current_user)):
-    return dns_detection_engine.status()
+    return normalized_detector_status(dns_detection_engine.status())
 
 
 @router.get("/configuration")
-def get_configuration(_: User = Depends(require_admin)):
+def get_configuration(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     configuration, version, errors = dns_detection_engine.load_configuration()
+    detector_status = normalized_detector_status(dns_detection_engine.status())
+    config_state = configuration_state(
+        configuration,
+        version,
+        errors,
+        enabled=configuration.enabled if configuration else None,
+    )
     if configuration is not None:
         state = "CONFIGURED" if configuration.enabled else "DISABLED"
     elif version is not None:
@@ -31,13 +47,19 @@ def get_configuration(_: User = Depends(require_admin)):
         state = "UNAVAILABLE"
     else:
         state = "UNCONFIGURED"
+    errors = visible_configuration_errors(errors, config_state)
     return {
         "state": state,
+        "configuration_state": config_state,
+        "readiness_state": readiness_state(detector_status, config_state),
+        "configuration_saved": version is not None,
+        "configuration_reason": configuration_reason(config_state),
         "configured": version is not None,
         "configuration_valid": configuration is not None,
         "configuration_version": version,
         "configuration": configuration.model_dump(mode="json") if configuration else None,
         "errors": errors,
+        **saved_configuration_metadata(db, DnsDetectionConfig, version, user.role == "admin"),
     }
 
 

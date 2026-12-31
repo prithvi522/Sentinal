@@ -7,8 +7,17 @@ from app.db.session import get_db
 from app.models.traffic_capture import TrafficCapture
 from app.models.user import User
 from app.schemas.exfiltration_detection import ExfiltrationDetectionConfiguration
+from app.models.exfiltration_detection import ExfiltrationDetectionConfig
 from app.services.unidirectional import ingestion
 from app.services.unidirectional.exfiltration_detection import exfiltration_detection_engine
+from app.services.detector_configuration import (
+    configuration_reason,
+    configuration_state,
+    normalized_detector_status,
+    readiness_state,
+    saved_configuration_metadata,
+    visible_configuration_errors,
+)
 
 
 router = APIRouter()
@@ -19,12 +28,19 @@ THREAT_PATTERN = "^(SUSPICIOUS_OUTBOUND_VOLUME_INDICATOR|UNUSUAL_OUTBOUND_BYTE_R
 
 @router.get("/status")
 def status(_: User = Depends(get_current_user)):
-    return exfiltration_detection_engine.status()
+    return normalized_detector_status(exfiltration_detection_engine.status())
 
 
 @router.get("/configuration")
-def get_configuration(_: User = Depends(require_admin)):
+def get_configuration(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     configuration, version, errors = exfiltration_detection_engine.load_configuration()
+    detector_status = normalized_detector_status(exfiltration_detection_engine.status())
+    config_state = configuration_state(
+        configuration,
+        version,
+        errors,
+        enabled=configuration.enabled if configuration else None,
+    )
     if configuration is not None:
         state = "CONFIGURED" if configuration.enabled else "DISABLED"
     elif version is not None:
@@ -33,9 +49,13 @@ def get_configuration(_: User = Depends(require_admin)):
         state = "UNAVAILABLE"
     else:
         state = "UNCONFIGURED"
-    return {"state": state, "configured": version is not None, "configuration_valid": configuration is not None,
+    errors = visible_configuration_errors(errors, config_state)
+    return {"state": state, "configuration_state": config_state,
+            "readiness_state": readiness_state(detector_status, config_state),
+            "configuration_saved": version is not None, "configuration_reason": configuration_reason(config_state),
+            "configured": version is not None, "configuration_valid": configuration is not None,
             "configuration_version": version, "configuration": configuration.model_dump(mode="json") if configuration else None,
-            "errors": errors}
+            "errors": errors, **saved_configuration_metadata(db, ExfiltrationDetectionConfig, version, user.role == "admin")}
 
 
 @router.put("/configuration")

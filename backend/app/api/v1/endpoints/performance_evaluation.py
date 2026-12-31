@@ -18,9 +18,9 @@ from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
-from app.api.deps import require_role
+from app.api.deps import get_current_user, require_role
 from app.db.session import get_db
-from app.models.performance_evaluation import PerformanceBenchmarkRun
+from app.models.performance_evaluation import PerformanceBenchmarkConfiguration, PerformanceBenchmarkRun
 from app.models.traffic_capture import TrafficCapture
 from app.models.user import User
 from app.schemas.performance_evaluation import (
@@ -32,6 +32,12 @@ from app.services.performance_evaluation import PerformanceCoordinator, capture_
 from app.services.realtime.manager import live_capture
 from app.services.unidirectional import ingestion
 from app.services.unidirectional.replay import pcap_replay
+from app.services.detector_configuration import (
+    configuration_reason,
+    configuration_state,
+    saved_configuration_metadata,
+    visible_configuration_errors,
+)
 
 
 router = APIRouter()
@@ -92,7 +98,7 @@ def performance_status(db: Session = Depends(get_db), user: User = Depends(reade
         "database": database,
         "configuration": {"state": "CONFIGURED" if config else "UNCONFIGURED",
                            "version": config_version,
-                           "values": config.model_dump(mode="json") if config and user.role == "admin" else None,
+                           "values": config.model_dump(mode="json") if config else None,
                            "errors": config_errors},
         "history": {"state": "AVAILABLE" if run_count else "NO_PERFORMANCE_DATA", "run_count": run_count},
         "active_run": PerformanceCoordinator.public_run(active) if active else None,
@@ -120,10 +126,17 @@ def performance_status(db: Session = Depends(get_db), user: User = Depends(reade
 
 
 @router.get("/configuration")
-def get_benchmark_configuration(db: Session = Depends(get_db), _: User = Depends(administrator)):
+def get_benchmark_configuration(db: Session = Depends(get_db), user: User = Depends(reader)):
     payload, version, errors = PerformanceCoordinator.get_configuration(db)
-    return {"state": "CONFIGURED" if payload else "UNCONFIGURED", "version": version,
-            "configuration": payload.model_dump(mode="json") if payload else None, "errors": errors}
+    state = configuration_state(payload, version, errors)
+    errors = visible_configuration_errors(errors, state)
+    legacy_state = "CONFIGURED" if payload else "INVALID" if version is not None else "UNCONFIGURED"
+    return {"state": legacy_state, "configuration_state": state,
+            "configuration_saved": version is not None, "configuration_reason": configuration_reason(state),
+            "configuration_valid": payload is not None and not errors,
+            "version": version, "configuration_version": version,
+            "configuration": payload.model_dump(mode="json") if payload else None, "errors": errors,
+            **saved_configuration_metadata(db, PerformanceBenchmarkConfiguration, version, user.role == "admin")}
 
 
 @router.put("/configuration")

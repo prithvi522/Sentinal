@@ -575,7 +575,9 @@ def test_admin_configuration_api_persists_complete_configuration_and_denies_anal
     analyst_status = client.get("/api/v1/unidirectional/botnet/status")
     assert analyst_status.status_code == 200
     assert "memory_limits" not in analyst_status.json()
-    assert client.get("/api/v1/unidirectional/botnet/configuration").status_code == 403
+    analyst_config = client.get("/api/v1/unidirectional/botnet/configuration")
+    assert analyst_config.status_code == 200
+    assert analyst_config.json()["configuration"] == body
     assert client.put("/api/v1/unidirectional/botnet/configuration", json=body).status_code == 403
     client.close()
 

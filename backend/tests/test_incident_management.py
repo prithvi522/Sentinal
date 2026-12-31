@@ -372,7 +372,8 @@ def test_admin_analyst_permissions_workflow_reopen_notes_assignment_and_audit(in
     current["user"] = current["user"].__class__(id=2, email="incident-analyst@example.test", full_name="Analyst",
                                                    password_hash="unused", role="analyst", is_active=True)
     assert client.get("/api/v1/unidirectional/incidents/dashboard").status_code == 200
-    assert client.get("/api/v1/unidirectional/incidents/correlation-policy").status_code == 403
+    assert client.get("/api/v1/unidirectional/incidents/correlation-policy").status_code == 200
+    assert client.put("/api/v1/unidirectional/incidents/correlation-policy", json=_policy()).status_code == 403
     assert client.post("/api/v1/unidirectional/incidents/correlation/run", json={"reason": "not allowed"}).status_code == 403
     assert client.patch(f"/api/v1/unidirectional/incidents/{incident_id}/assignment",
                         json={"analyst_id": 2, "reason": "assign the case"}).status_code == 403

@@ -14,6 +14,12 @@ from app.schemas.incident_management import (
 )
 from app.services.incident_management import IncidentService
 from app.services.websocket_manager import ws_manager
+from app.services.detector_configuration import (
+    configuration_reason,
+    configuration_state,
+    saved_configuration_metadata,
+    visible_configuration_errors,
+)
 
 
 router = APIRouter()
@@ -43,10 +49,17 @@ def dashboard(user: User = Depends(require_incident_user), db: Session = Depends
 
 
 @router.get("/correlation-policy")
-def get_policy(_: User = Depends(require_admin), db: Session = Depends(get_db)):
+def get_policy(user: User = Depends(require_incident_user), db: Session = Depends(get_db)):
     payload, version, errors = IncidentService.get_policy(db)
     state = "CONFIGURED" if payload else "INVALID" if version is not None else "UNCONFIGURED"
-    return {"state": state, "policy_version": version,
+    normalized = configuration_state(payload, version, errors)
+    errors = visible_configuration_errors(errors, normalized)
+    metadata = saved_configuration_metadata(db, IncidentCorrelationPolicy, version, user.role == "admin")
+    return {"state": state, "configuration_state": normalized,
+            "configuration_saved": version is not None, "configuration_reason": configuration_reason(normalized),
+            "configuration_valid": payload is not None and not errors,
+            "policy_version": version, "policy_updated_at": metadata["configuration_updated_at"],
+            **({"policy_updated_by": metadata["configuration_updated_by"]} if user.role == "admin" else {}),
             "policy": payload.model_dump(mode="json") if payload else None, "errors": errors}
 
 

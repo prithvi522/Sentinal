@@ -389,8 +389,10 @@ def test_upload_persists_actual_ipv4_ipv6_directional_totals_and_admin_config(ca
     assert features.status_code == 200
     assert features.json()["directional_statistics"]["cumulative"] == expected
 
-    # CIDRs are restricted to admins even though analysts can view safe totals.
-    assert client.get("/api/v1/unidirectional/configuration").status_code == 403
+    analyst_configuration = client.get("/api/v1/unidirectional/configuration")
+    assert analyst_configuration.status_code == 200
+    assert "configured_cidrs" not in analyst_configuration.json()
+    assert analyst_configuration.json()["configuration_saved"] is False
     client.app.dependency_overrides[get_current_user] = lambda: User(
         id=2, email="admin@example.test", full_name="Test Admin", password_hash="not-used", role="admin",
     )

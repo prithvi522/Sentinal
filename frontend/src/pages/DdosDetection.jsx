@@ -86,7 +86,9 @@ function Evidence({ alert }) {
 
 export default function DdosDetection() {
   const { user } = useAuth();
+  const isAdmin = user?.role === 'admin';
   const [status, setStatus] = useState(null);
+  const [configurationEnvelope, setConfigurationEnvelope] = useState(null);
   const [configurationText, setConfigurationText] = useState('');
   const [metricsIntervalPackets, setMetricsIntervalPackets] = useState('');
   const [configurationAccess, setConfigurationAccess] = useState('loading');
@@ -129,8 +131,9 @@ export default function DdosDetection() {
       try {
         const { data } = await api.get('/unidirectional/ddos/configuration');
         if (!disposed) {
-          setConfigurationAccess('admin');
-          setConfigurationState(data.state || (data.configuration ? 'CONFIGURED' : data.configured ? 'INVALID' : 'UNCONFIGURED'));
+          setConfigurationAccess(isAdmin ? 'admin' : 'analyst');
+          setConfigurationEnvelope(data);
+          setConfigurationState(data.configuration_state || data.state || (data.configuration ? 'CONFIGURED' : data.configured ? 'INVALID' : 'UNCONFIGURED'));
           setConfigurationValidationErrors(storedConfigurationIssues(data.errors));
           setMetricsIntervalPackets(data.configuration?.metrics_publish_interval_packets === undefined
             ? ''
@@ -154,7 +157,7 @@ export default function DdosDetection() {
     void refresh();
     const timer = window.setInterval(() => { void refresh(); }, 3000);
     return () => { disposed = true; window.clearInterval(timer); };
-  }, [refresh]);
+  }, [isAdmin, refresh]);
 
   const selectedObservation = status?.latest_observations?.[sourceType];
   const selectedWindow = selectedObservation?.windows?.[`${windowSeconds}s`];
@@ -195,7 +198,8 @@ export default function DdosDetection() {
       setNotice(`Configuration version ${data.configuration_version} saved. Detection remains idle until an explicit live capture or replay starts.`);
       try {
         const { data: persisted } = await api.get('/unidirectional/ddos/configuration');
-        setConfigurationState(persisted.state || 'CONFIGURED');
+        setConfigurationEnvelope(persisted);
+        setConfigurationState(persisted.configuration_state || persisted.state || 'CONFIGURED');
         setMetricsIntervalPackets(persisted.configuration?.metrics_publish_interval_packets === undefined
           ? ''
           : String(persisted.configuration.metrics_publish_interval_packets));
@@ -213,7 +217,7 @@ export default function DdosDetection() {
         setConfigurationValidationErrors(validationIssues(detail));
         setError('');
       } else setError(statusCode === 403
-        ? `HTTP 403 Forbidden: the authenticated role (${user?.role || 'unknown'}) cannot update DDoS thresholds.`
+        ? 'Read-only access. Contact your SentinelAI administrator to modify detector settings.'
         : statusCode === 404
           ? 'HTTP 404: the DDoS configuration endpoint was not found in this backend version.'
           : statusCode === 401
@@ -310,15 +314,19 @@ export default function DdosDetection() {
 
       <section className="glass-card space-y-3 border border-white/10 p-4">
         <div className="flex items-center gap-2"><Clock3 size={17} className="text-cyan" /><h2 className="font-display text-xl text-white">Detection configuration</h2></div>
-        <Metric label="Administrator access" value={configurationAccess === 'admin' ? 'GRANTED' : configurationAccess === 'forbidden' ? 'DENIED (403)' : configurationAccess === 'unauthenticated' ? 'SIGN IN REQUIRED' : configurationAccess === 'not_found' ? 'ENDPOINT NOT FOUND' : configurationAccess.toUpperCase()} detail={`Authenticated role: ${user?.role || 'unavailable'}`} />
-        {configurationAccess === 'forbidden' && <p role="alert" className="text-xs text-amber-200">HTTP 403 Forbidden: the current account role is <strong>{user?.role || 'unknown'}</strong>. An operator must grant administrator access to the intended account. Detection status and alerts remain available.</p>}
-        {configurationAccess === 'unauthenticated' && <p role="alert" className="text-xs text-warning">HTTP 401 Unauthorized: sign in again to view administrator configuration.</p>}
+        <Metric label="Configuration access" value={configurationAccess === 'admin' ? 'ADMIN EDIT' : configurationAccess === 'analyst' ? 'VIEW ONLY' : configurationAccess === 'forbidden' ? 'DENIED (403)' : configurationAccess === 'unauthenticated' ? 'SIGN IN REQUIRED' : configurationAccess === 'not_found' ? 'ENDPOINT NOT FOUND' : configurationAccess.toUpperCase()} detail={`Authenticated role: ${user?.role || 'unavailable'}`} />
+        {!isAdmin && <p className="text-xs text-amber-200">Read-only access. Contact your SentinelAI administrator to modify detector settings.</p>}
+        {configurationAccess === 'forbidden' && <p role="alert" className="text-xs text-amber-200">This operation requires administrator permissions. Detector status and saved settings remain read-only.</p>}
+        {configurationAccess === 'unauthenticated' && <p role="alert" className="text-xs text-warning">Session expired. Please sign in again.</p>}
         {configurationAccess === 'not_found' && <p role="alert" className="text-xs text-warning">HTTP 404: the DDoS configuration endpoint is missing from the backend deployment. This is not an authorization denial.</p>}
-        {configurationAccess === 'unavailable' && <p role="alert" className="text-xs text-warning">DDoS configuration could not be loaded. Check backend availability and the returned API error.</p>}
-        {configurationAccess === 'admin' && <form noValidate onSubmit={saveConfiguration} className="space-y-3">
+        {configurationAccess === 'unavailable' && <p role="alert" className="text-xs text-warning">Cannot retrieve detector status. Check backend connectivity.</p>}
+        <p className="text-xs text-white/45">Saved: {configurationEnvelope?.configuration_saved == null ? 'Unavailable' : configurationEnvelope.configuration_saved ? 'Yes' : 'No'} · version {configurationEnvelope?.configuration_version ?? 'Unavailable'} · updated {configurationEnvelope?.configuration_updated_at || 'Unavailable'}</p>
+        {configurationState === 'NOT_CONFIGURED' && <p className="text-xs text-amber-200">Not configured. An administrator must save this detector's settings.</p>}
+        {configurationEnvelope?.errors?.length > 0 && <ul className="list-disc pl-5 text-xs text-rose-200">{configurationEnvelope.errors.map((item) => <li key={item}>{item}</li>)}</ul>}
+        {!isAdmin && configurationEnvelope?.configuration && <pre className="max-h-72 overflow-auto whitespace-pre-wrap break-all rounded border border-white/10 bg-black/20 p-3 text-[10px] text-white/55">{JSON.stringify(configurationEnvelope.configuration, null, 2)}</pre>}
+        {isAdmin && configurationAccess === 'admin' && <form noValidate onSubmit={saveConfiguration} className="space-y-3">
           <DetectorThresholdGuide feature="ddos" />
-          {configurationState === 'UNCONFIGURED' && <p className="text-xs text-amber-200">Threshold configuration is UNCONFIGURED. No detector thresholds are stored.</p>}
-          {configurationState === 'INVALID' && <p role="alert" className="text-xs text-rose-200">A stored configuration failed validation. Enter a valid configuration and save it to replace that record.</p>}
+          {['INVALID', 'INVALID_CONFIGURATION'].includes(configurationState) && <p role="alert" className="text-xs text-rose-200">Configuration validation failed. Review the highlighted fields.</p>}
           <p className="text-xs text-white/50">Use the API field names: <code>observation_windows_seconds</code> (array), <code>alert_cooldown_seconds</code>, and <code>deduplication_scope</code>. Detector sections such as <code>volumetric</code> are top-level. Earlier editor names for observation window, cooldown, and nested detectors are normalized on save. All enabled detector thresholds and severity levels must be supplied. Supported windows: 1, 5, 10, and 60 seconds. No operational threshold defaults are supplied.</p>
           <label htmlFor="metrics-publish-interval-packets" className="block max-w-sm text-xs text-white/65">Metrics Publishing Interval (Packets)
             <div className="mt-1 flex items-center gap-2">

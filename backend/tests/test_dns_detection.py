@@ -172,7 +172,13 @@ def test_configuration_persists_and_admin_api_keeps_analyst_restriction(dns_db, 
     app = FastAPI()
     app.include_router(dns_endpoint.router, prefix="/api/v1/unidirectional/dns")
     app.dependency_overrides[get_current_user] = lambda: current["user"]
-    app.dependency_overrides[get_db] = lambda: iter([dns_db()])
+    def override_db():
+        db = dns_db()
+        try:
+            yield db
+        finally:
+            db.close()
+    app.dependency_overrides[get_db] = override_db
     client = TestClient(app)
     try:
         assert client.get("/api/v1/unidirectional/dns/configuration").json()["state"] == "UNCONFIGURED"
@@ -182,7 +188,9 @@ def test_configuration_persists_and_admin_api_keeps_analyst_restriction(dns_db, 
         assert client.get("/api/v1/unidirectional/dns/configuration").json()["configuration"] == _configuration()
         assert client.get("/api/v1/unidirectional/dns/status").status_code == 200
         current["user"] = analyst
-        assert client.get("/api/v1/unidirectional/dns/configuration").status_code == 403
+        analyst_config = client.get("/api/v1/unidirectional/dns/configuration")
+        assert analyst_config.status_code == 200
+        assert analyst_config.json()["configuration"] == _configuration()
         assert client.put("/api/v1/unidirectional/dns/configuration", json=_configuration()).status_code == 403
         current["user"] = admin
         invalid = client.put("/api/v1/unidirectional/dns/configuration", json={**_configuration(), "metrics_publish_interval_packets": 0})

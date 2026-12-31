@@ -7,9 +7,18 @@ from app.db.session import get_db
 from app.models.traffic_capture import TrafficCapture
 from app.models.user import User
 from app.schemas.recon_detection import ReconConfigurationPayload
+from app.models.recon_detection import ReconDetectionConfig
 from app.services.realtime.manager import live_capture
 from app.services.unidirectional import ingestion
 from app.services.unidirectional.recon_detection import recon_detection_engine
+from app.services.detector_configuration import (
+    configuration_reason,
+    configuration_state,
+    normalized_detector_status,
+    readiness_state,
+    saved_configuration_metadata,
+    visible_configuration_errors,
+)
 
 
 router = APIRouter()
@@ -20,12 +29,19 @@ require_admin = require_role({"admin"})
 def recon_status(_: User = Depends(get_current_user)):
     result = recon_detection_engine.status()
     result["live_sensor"] = live_capture.overview()
-    return result
+    return normalized_detector_status(result)
 
 
 @router.get("/configuration")
-def get_configuration(_: User = Depends(require_admin)):
+def get_configuration(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     configuration, version, errors = recon_detection_engine.load_configuration()
+    detector_status = normalized_detector_status(recon_detection_engine.status())
+    config_state = configuration_state(
+        configuration,
+        version,
+        errors,
+        enabled=bool(detector_status.get("enabled_detectors")) if configuration else None,
+    )
     if configuration is not None:
         state = "CONFIGURED"
     elif version is not None:
@@ -34,13 +50,19 @@ def get_configuration(_: User = Depends(require_admin)):
         state = "UNAVAILABLE"
     else:
         state = "UNCONFIGURED"
+    errors = visible_configuration_errors(errors, config_state)
     return {
         "state": state,
+        "configuration_state": config_state,
+        "readiness_state": readiness_state(detector_status, config_state),
+        "configuration_saved": version is not None,
+        "configuration_reason": configuration_reason(config_state),
         "configured": version is not None,
         "configuration_valid": configuration is not None,
         "configuration_version": version,
         "configuration": configuration.model_dump(mode="json") if configuration else None,
         "errors": errors,
+        **saved_configuration_metadata(db, ReconDetectionConfig, version, user.role == "admin"),
     }
 
 

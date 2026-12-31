@@ -11,7 +11,7 @@ from sqlalchemy.orm import sessionmaker
 
 from app.api.deps import get_current_user
 from app.api.v1.endpoints import exfiltration_detection as endpoint, websocket as websocket_endpoint
-from app.db.session import Base
+from app.db.session import Base, get_db
 from app.models.exfiltration_detection import (
     ExfiltrationDetectionAlert,
     ExfiltrationDetectionRun,
@@ -431,6 +431,13 @@ def test_admin_configuration_api_and_analyst_restrictions(exfiltration_store):
     app = FastAPI()
     app.include_router(endpoint.router, prefix="/api/v1/unidirectional/exfiltration")
     app.dependency_overrides[get_current_user] = lambda: active["user"]
+    def override_db():
+        db = exfiltration_store()
+        try:
+            yield db
+        finally:
+            db.close()
+    app.dependency_overrides[get_db] = override_db
     with TestClient(app) as client:
         initial = client.get("/api/v1/unidirectional/exfiltration/configuration")
         assert initial.status_code == 200 and initial.json()["state"] == "UNCONFIGURED"
@@ -441,7 +448,9 @@ def test_admin_configuration_api_and_analyst_restrictions(exfiltration_store):
         service_status = client.get("/api/v1/unidirectional/exfiltration/status").json()
         assert service_status["retention_limits"] == {"flow_observations": 100, "alerts": 100, "source_runs": 100}
         active["user"] = analyst
-        assert client.get("/api/v1/unidirectional/exfiltration/configuration").status_code == 403
+        analyst_config = client.get("/api/v1/unidirectional/exfiltration/configuration")
+        assert analyst_config.status_code == 200
+        assert analyst_config.json()["configuration"] == saved.json()["configuration"]
         assert client.put("/api/v1/unidirectional/exfiltration/configuration", json=config().model_dump()).status_code == 403
         active["user"] = admin
         invalid = config().model_dump()

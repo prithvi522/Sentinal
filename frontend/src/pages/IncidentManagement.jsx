@@ -98,15 +98,16 @@ export default function IncidentManagement() {
         ...(filters.end_time ? { end_time: new Date(filters.end_time).toISOString() } : {}),
       };
       const requests = [api.get(`${PREFIX}/dashboard`), api.get(PREFIX, { params })];
-      if (admin) requests.push(api.get(`${PREFIX}/correlation-policy`), api.get(`${PREFIX}/analysts`));
+      requests.push(api.get(`${PREFIX}/correlation-policy`));
+      if (admin) requests.push(api.get(`${PREFIX}/analysts`));
       const [dash, incidents, config, analystsResponse] = await Promise.all([
         ...requests,
         ...(admin ? [] : [Promise.resolve({ data: null }), Promise.resolve({ data: { items: [] } })]),
       ]);
       setDashboard(dash.data);
       setPage(incidents.data);
+      setPolicy(config.data);
       if (admin) {
-        setPolicy(config.data);
         setAnalysts(analystsResponse.data.items || []);
         if (!draftReady) {
           const saved = config.data.policy;
@@ -307,6 +308,12 @@ export default function IncidentManagement() {
         <form className="grid gap-2 md:grid-cols-4" onSubmit={linkEvidence}><label className="text-xs text-white/50">Original module<select className={`${input} mt-1 block w-full`} value={evidenceRef.source_module} onChange={(event) => setEvidenceRef({ ...evidenceRef, source_module: event.target.value })}>{MODULES.map((module) => <option key={module}>{module}</option>)}</select></label><label className="text-xs text-white/50">Source record ID<input className={`${input} mt-1 block w-full`} required maxLength={255} value={evidenceRef.source_record_id} onChange={(event) => setEvidenceRef({ ...evidenceRef, source_record_id: event.target.value })} /></label><label className="text-xs text-white/50">Capture ID {['FEATURE1', 'FEATURE2'].includes(evidenceRef.source_module) ? '(required)' : '(if needed)'}<input className={`${input} mt-1 block w-full`} required={['FEATURE1', 'FEATURE2'].includes(evidenceRef.source_module)} maxLength={64} value={evidenceRef.capture_id} onChange={(event) => setEvidenceRef({ ...evidenceRef, capture_id: event.target.value })} /></label><label className="text-xs text-white/50">Reason<input className={`${input} mt-1 block w-full`} required minLength={3} value={evidenceRef.reason} onChange={(event) => setEvidenceRef({ ...evidenceRef, reason: event.target.value })} /></label><button className={`${button} md:col-span-4`} disabled={busy}>Link verified original evidence</button></form>
         <details><summary className="cursor-pointer text-xs text-cyan">Related evidence by type</summary><pre className="mt-2 max-h-64 overflow-auto text-[10px] text-white/50">{JSON.stringify({ alerts: detail.related_alerts?.length, flows: detail.related_flows?.length, captures: detail.related_captures?.length, ioc_matches: detail.related_iocs?.length }, null, 2)}</pre></details>
         <p className="text-[10px] text-white/40">CONTAINMENT_RECOMMENDED is a case label only. This module does not execute response, mitigation, scanning, or network actions. Source snapshots are append-only and retain their provenance.</p>
+      </Panel>}
+
+      {!admin && <Panel title="Read-only Correlation Policy">
+        <p className="text-xs text-white/50">{policy?.configuration_reason || policy?.state || 'UNAVAILABLE'} · saved version {value(policy?.policy_version)} · updated {shownTime(policy?.policy_updated_at)}</p>
+        {policy?.errors?.length > 0 && <ul className="mt-2 list-disc pl-5 text-xs text-amber-100/70">{policy.errors.map((error) => <li key={error}>{error}</li>)}</ul>}
+        {policy?.policy && <pre className="mt-3 max-h-72 overflow-auto whitespace-pre-wrap break-all rounded border border-white/10 bg-black/20 p-3 text-[10px] text-white/55">{JSON.stringify(policy.policy, null, 2)}</pre>}
       </Panel>}
 
       {admin && <Panel title="Administrator Correlation Policy">

@@ -5,7 +5,7 @@ import uuid
 
 from app.api.deps import get_current_user, require_role
 from app.db.session import get_db
-from app.models.ai_ml import AiMlDatasetRegistry, AiMlLabelledRecord, AiMlModelRegistry
+from app.models.ai_ml import AiMlConfiguration, AiMlDatasetRegistry, AiMlLabelledRecord, AiMlModelRegistry
 from app.models.traffic_capture import TrafficCapture
 from app.models.user import User
 from app.schemas.ai_ml import (
@@ -17,6 +17,12 @@ from app.services.unidirectional.ai_ml_engine import hybrid_ai_ml_engine
 from app.services.unidirectional.feature_vectors import FeatureVectorError, build_feature_vector
 from app.services.unidirectional.model_training import (
     ALLOWED_LABELS, TrainingError, canonical_dataset_sha256, validate_training_rows,
+)
+from app.services.detector_configuration import (
+    configuration_reason,
+    configuration_state,
+    saved_configuration_metadata,
+    visible_configuration_errors,
 )
 
 
@@ -30,15 +36,26 @@ def status(_: User = Depends(get_current_user)):
 
 
 @router.get("/configuration")
-def get_configuration(_: User = Depends(require_admin)):
+def get_configuration(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     configuration, version, errors = hybrid_ai_ml_engine.load_configuration()
+    state = configuration_state(
+        configuration,
+        version,
+        errors,
+        enabled=configuration.inference_enabled if configuration else None,
+    )
+    errors = visible_configuration_errors(errors, state)
     return {
         "state": "CONFIGURED" if configuration else "INVALID" if version is not None else "UNCONFIGURED",
+        "configuration_state": state,
+        "configuration_saved": version is not None,
+        "configuration_reason": configuration_reason(state),
         "configured": version is not None,
         "configuration_valid": configuration is not None,
         "configuration_version": version,
         "configuration": configuration.model_dump(mode="json") if configuration else None,
         "errors": errors,
+        **saved_configuration_metadata(db, AiMlConfiguration, version, user.role == "admin"),
     }
 
 

@@ -3,15 +3,22 @@ export function classifyApiFailure(error) {
 
   if (status === 401) {
     return {
-      state: 'AUTHENTICATION_REQUIRED',
-      message: 'The backend rejected the session (HTTP 401). Sign in again.',
+      state: 'SESSION_EXPIRED',
+      message: 'Session expired. Please sign in again.',
       httpStatus: status,
     };
   }
   if (status === 403) {
     return {
-      state: 'ACCESS_DENIED',
-      message: 'The backend denied this request (HTTP 403). Check the signed-in role and permissions.',
+      state: 'READ_ONLY',
+      message: 'Read-only access. Contact your SentinelAI administrator to modify detector settings.',
+      httpStatus: status,
+    };
+  }
+  if (status === 422) {
+    return {
+      state: 'INVALID_CONFIGURATION',
+      message: 'Configuration validation failed. Review the highlighted fields.',
       httpStatus: status,
     };
   }
@@ -22,10 +29,10 @@ export function classifyApiFailure(error) {
       httpStatus: status,
     };
   }
-  if (status >= 500) {
+  if (status && status >= 500) {
     return {
-      state: 'BACKEND_ERROR',
-      message: `The backend returned HTTP ${status}. Check its safe service logs.`,
+      state: 'BACKEND_UNAVAILABLE',
+      message: 'Cannot retrieve detector status. Check backend connectivity.',
       httpStatus: status,
     };
   }
@@ -39,7 +46,7 @@ export function classifyApiFailure(error) {
 
   return {
     state: 'BACKEND_UNREACHABLE',
-    message: 'No HTTP response was received. Check the Vite API proxy and backend availability.',
+    message: 'Cannot retrieve detector status. Check backend connectivity.',
     httpStatus: null,
   };
 }

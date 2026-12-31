@@ -572,7 +572,9 @@ def test_admin_configuration_api_persistence_and_analyst_denial(recon_db):
 
     current["user"] = analyst
     assert client.get("/api/v1/unidirectional/recon/status").status_code == 200
-    assert client.get("/api/v1/unidirectional/recon/configuration").status_code == 403
+    analyst_config = client.get("/api/v1/unidirectional/recon/configuration")
+    assert analyst_config.status_code == 200
+    assert analyst_config.json()["configuration"] == expected
     assert client.put("/api/v1/unidirectional/recon/configuration", json=body).status_code == 403
     client.close()
 

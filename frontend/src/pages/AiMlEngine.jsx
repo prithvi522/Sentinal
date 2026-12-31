@@ -109,9 +109,9 @@ export default function AiMlEngine() {
         api.get('/unidirectional/ai-ml/models?limit=100'),
         api.get('/unidirectional/ai-ml/assessments?limit=100'),
         api.get('/unidirectional/captures?limit=100'),
+        api.get('/unidirectional/ai-ml/configuration'),
       ];
       if (admin) {
-        tasks.push(api.get('/unidirectional/ai-ml/configuration'));
         tasks.push(api.get('/unidirectional/ai-ml/jobs?limit=100'));
         tasks.push(api.get('/unidirectional/ai-ml/datasets?limit=100'));
       }
@@ -120,8 +120,8 @@ export default function AiMlEngine() {
       setModels(data[1].data.items || []);
       setAssessments(data[2].data.items || []);
       setCaptures((data[3].data.items || []).filter((item) => item.status === 'COMPLETED'));
+      setConfiguration(data[4].data);
       if (admin) {
-        setConfiguration(data[4].data);
         setJobs(data[5].data.items || []);
         setDatasets(data[6].data.items || []);
         if (!draftReady) {
@@ -404,7 +404,8 @@ export default function AiMlEngine() {
       </section>
 
       {admin && <section className={panel}>
-        <div className="mb-3 flex items-center gap-2"><Save size={17} className="text-cyan" /><h2 className="font-semibold">Administrator-controlled configuration</h2><Badge>{configuration?.state || 'UNCONFIGURED'}</Badge></div>
+        <div className="mb-3 flex items-center gap-2"><Save size={17} className="text-cyan" /><h2 className="font-semibold">Administrator-controlled configuration</h2><Badge>{configuration?.configuration_state || configuration?.state || 'UNCONFIGURED'}</Badge></div>
+        <p className="mb-3 text-xs text-white/45">Saved version {configuration?.configuration_version ?? 'Unavailable'} · updated {configuration?.configuration_updated_at || 'Unavailable'}</p>
         {!configuration?.configuration && <p className="mb-3 text-xs text-amber-100">UNCONFIGURED — enter every required operational value; no thresholds or queue limits are prefilled.</p>}
         <form onSubmit={save} className="space-y-4">
           <label className="flex items-center gap-2 text-sm"><input type="checkbox" checked={Boolean(draft.inference_enabled)} onChange={(event) => setField('inference_enabled', event.target.checked)} />Enable inference after model promotion</label>
@@ -418,6 +419,12 @@ export default function AiMlEngine() {
           </div>
           <div className="flex flex-wrap items-center justify-between gap-2"><p className="text-[10px] text-white/40">Explicit save only. Source workers must stop before configuration can change.</p><button disabled={busy} className="inline-flex items-center gap-2 rounded bg-cyan px-4 py-2 text-sm font-semibold text-slate-950"><Save size={15} />Save configuration</button></div>
         </form>
+      </section>}
+      {!admin && <section className={panel}>
+        <h2 className="font-semibold">Read-only Feature 9 configuration</h2>
+        <p className="mt-1 text-xs text-white/45">{configuration?.configuration_reason || configuration?.state || 'Configuration status unavailable'} · saved version {configuration?.configuration_version ?? 'Unavailable'} · updated {configuration?.configuration_updated_at || 'Unavailable'}</p>
+        {configuration?.errors?.length > 0 && <ul className="mt-2 list-disc pl-5 text-xs text-amber-100/70">{configuration.errors.map((error) => <li key={error}>{error}</li>)}</ul>}
+        {configuration?.configuration && <pre className="mt-3 max-h-72 overflow-auto whitespace-pre-wrap break-all rounded border border-white/10 bg-black/20 p-3 text-[10px] text-white/60">{JSON.stringify(configuration.configuration, null, 2)}</pre>}
       </section>}
 
       {admin && <section className="grid gap-4 lg:grid-cols-2">

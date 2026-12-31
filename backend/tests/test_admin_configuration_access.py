@@ -19,8 +19,8 @@ from app.middleware import security as security_middleware
 from app.services.unidirectional import ddos_detection as ddos_service
 from app.services.unidirectional import ingestion, protected_networks, replay
 from app.services.realtime import manager as realtime_manager
-from scripts import promote_user_to_admin
-from app.utils.security import create_access_token
+from scripts import provision_admin
+from app.utils.security import create_access_token, verify_password
 
 
 def _thresholds():
@@ -138,7 +138,7 @@ def config_client(tmp_path, monkeypatch):
 
 
 def test_admin_reads_and_saves_protected_cidrs_and_ddos_thresholds(config_client, monkeypatch):
-    client, factory, _ = config_client
+    client, factory, current_user = config_client
     monkeypatch.setattr(ddos_detection.ddos_detection_engine, "status", lambda: {"active_sources": []})
 
     cidr_get = client.get("/api/v1/unidirectional/configuration")
@@ -162,6 +162,14 @@ def test_admin_reads_and_saves_protected_cidrs_and_ddos_thresholds(config_client
         assert saved_networks.cidrs == ["192.0.2.0/24", "2001:db8::/32"]
     finally:
         db.close()
+
+    current_user["value"].role = "analyst"
+    analyst_networks = client.get("/api/v1/unidirectional/configuration")
+    assert analyst_networks.status_code == 200
+    assert "configured_cidrs" not in analyst_networks.json()
+    assert analyst_networks.json()["configuration_saved"] is True
+    assert "192.0.2.0/24" not in str(analyst_networks.json())
+    current_user["value"].role = "admin"
 
     thresholds_get = client.get("/api/v1/unidirectional/ddos/configuration")
     assert thresholds_get.status_code == 200
@@ -223,9 +231,14 @@ def test_analyst_can_view_status_and_alerts_but_cannot_read_or_change_admin_conf
 
     assert client.get("/api/v1/unidirectional/ddos/status").status_code == 200
     assert client.get("/api/v1/unidirectional/ddos/history").status_code == 200
-    assert client.get("/api/v1/unidirectional/ddos/configuration").status_code == 403
+    config = client.get("/api/v1/unidirectional/ddos/configuration")
+    assert config.status_code == 200
+    assert config.json()["configuration_state"] == "NOT_CONFIGURED"
+    assert config.json()["configuration_saved"] is False
     assert client.put("/api/v1/unidirectional/ddos/configuration", json=_thresholds()).status_code == 403
-    assert client.get("/api/v1/unidirectional/configuration").status_code == 403
+    cidrs = client.get("/api/v1/unidirectional/configuration")
+    assert cidrs.status_code == 200
+    assert "configured_cidrs" not in cidrs.json()
     assert client.put("/api/v1/unidirectional/configuration", json={"cidrs": ["192.0.2.0/24"]}).status_code == 403
 
 
@@ -350,32 +363,47 @@ def test_admin_get_invalid_persisted_configuration_returns_200_with_invalid_stat
     assert response.json()["errors"]
 
 
-def test_operator_promotion_changes_only_the_explicit_active_account(tmp_path, monkeypatch):
+def test_admin_provisioning_never_overwrites_accounts_and_hashes_new_password(tmp_path, monkeypatch):
     database_engine = create_engine(
         f"sqlite:///{tmp_path / 'role-promotion.sqlite'}",
         connect_args={"check_same_thread": False},
     )
     Base.metadata.create_all(database_engine)
     factory = sessionmaker(autocommit=False, autoflush=False, bind=database_engine)
-    monkeypatch.setattr(promote_user_to_admin, "SessionLocal", factory)
+    monkeypatch.setattr(provision_admin, "SessionLocal", factory)
     db = factory()
     db.add_all([
-        User(id=1, email="selected@example.test", full_name="Selected", password_hash="unused", role="analyst", is_active=True),
+        User(id=1, email="selected@example.com", full_name="Selected", password_hash="unused", role="analyst", is_active=True),
         User(id=2, email="other@example.test", full_name="Other", password_hash="unused", role="analyst", is_active=True),
     ])
     db.commit()
     db.close()
 
     with pytest.raises(ValueError, match="Confirmation"):
-        promote_user_to_admin.promote_user_to_admin("selected@example.test", confirmation="other@example.test")
-    assert promote_user_to_admin.promote_user_to_admin(
-        "selected@example.test", confirmation="selected@example.test",
+        provision_admin.provision_admin(
+            "new-admin@example.com", "New Admin", "a-secure-test-password",
+            confirmation="other@example.test",
+        )
+    with pytest.raises(ValueError, match="already exists"):
+        provision_admin.provision_admin(
+            "selected@example.com", "Replacement", "a-secure-test-password",
+            confirmation="selected@example.com",
+        )
+    assert provision_admin.provision_admin(
+        "new-admin@example.com", "New Admin", "a-secure-test-password",
+        confirmation="new-admin@example.com",
     ) is True
 
     db = factory()
     try:
-        assert db.get(User, 1).role == "admin"
+        selected = db.get(User, 1)
+        assert selected.role == "analyst"
+        assert selected.full_name == "Selected"
         assert db.get(User, 2).role == "analyst"
+        provisioned = db.query(User).filter(User.email == "new-admin@example.com").one()
+        assert provisioned.role == "admin"
+        assert provisioned.password_hash != "a-secure-test-password"
+        assert verify_password("a-secure-test-password", provisioned.password_hash)
     finally:
         db.close()
         database_engine.dispose()

@@ -199,7 +199,9 @@ def test_configuration_permissions_additive_schema_and_deterministic_synthetic_b
     assert client.get(f"{PREFIX}/status").json()["history"]["state"] == "NO_PERFORMANCE_DATA"
 
     current["value"].role = "analyst"
-    assert client.get(f"{PREFIX}/configuration").status_code == 403
+    analyst_config = client.get(f"{PREFIX}/configuration")
+    assert analyst_config.status_code == 200
+    assert analyst_config.json()["configuration"] is None
     assert client.put(f"{PREFIX}/configuration", json=CONFIG).status_code == 403
     assert client.post(f"{PREFIX}/benchmarks", json={}).status_code == 403
     current["value"].role = "admin"
@@ -210,7 +212,7 @@ def test_configuration_permissions_additive_schema_and_deterministic_synthetic_b
     saved = client.get(f"{PREFIX}/configuration").json()
     assert saved["configuration"] == CONFIG
     current["value"].role = "analyst"
-    assert client.get(f"{PREFIX}/status").json()["configuration"]["values"] is None
+    assert client.get(f"{PREFIX}/status").json()["configuration"]["values"] == CONFIG
     current["value"].role = "admin"
     db = factory()
     try:
