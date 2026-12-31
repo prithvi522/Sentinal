@@ -10,7 +10,19 @@ export default function ProtectedRoute({ children, requiredRole }) {
 
   useEffect(() => {
     let active = true;
-    if (!requiredRole || loading || !user) {
+    if (!requiredRole) {
+      setRoleCheckLoading(false);
+      setRoleVerifiedUser(null);
+      return () => { active = false; };
+    }
+
+    if (loading) {
+      setRoleCheckLoading(true);
+      setRoleVerifiedUser(null);
+      return () => { active = false; };
+    }
+
+    if (!user) {
       setRoleCheckLoading(false);
       setRoleVerifiedUser(null);
       return () => { active = false; };

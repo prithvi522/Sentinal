@@ -56,6 +56,12 @@ test('router keeps separate login portals and role-guards the restored original 
   }
 });
 
+test('role-protected routes stay in the auth loading state until initial user hydration finishes', async () => {
+  const source = await readFile(new URL('../src/components/ProtectedRoute.jsx', import.meta.url), 'utf8');
+  assert.match(source, /if \(loading\) \{\s*setRoleCheckLoading\(true\);\s*setRoleVerifiedUser\(null\);/);
+  assert.match(source, /if \(!user\) \{\s*setRoleCheckLoading\(false\);\s*setRoleVerifiedUser\(null\);/);
+});
+
 test('role dashboards use the original page and the original flat SentinelAI shell', async () => {
   const shell = await readFile(new URL('../src/components/AppShell.jsx', import.meta.url), 'utf8');
   const dashboard = await readFile(new URL('../src/pages/Dashboard.jsx', import.meta.url), 'utf8');

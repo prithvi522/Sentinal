@@ -98,6 +98,12 @@ The main content is a nested `overflow:auto` element. The browser navigated by t
 | Frontend tests | **91 passed, 0 failed.** |
 | Frontend production build | Passed; **2,973 modules transformed**. Existing Browserslist database age warning remains. |
 | Backend regression suite | Not rerun in Phase 9.2; no backend files changed. Phase 9.1 results remain in the prior report. |
-| `git diff --check` | Run after documentation changes; result recorded in the final report. |
+| `git diff --check` | Passed in the 2026-12-31 follow-up after the code and documentation changes. |
 
-This is isolated local integration evidence only. It does not verify a production proxy, public deployment, live sensor input, physical one-way isolation, or deployment acceptance. Resolve the Admin direct-entry guard race and decide/document sidebar refresh semantics before treating Admin browser navigation as verified.
+This is isolated local integration evidence only. It does not verify a production proxy, public deployment, live sensor input, physical one-way isolation, or deployment acceptance. Admin route coverage remains partial after the narrow `/admin/users` follow-up; sidebar refresh semantics still need review.
+
+## Follow-up after Phase 9.2 — 2026-12-31
+
+The initial-auth loading race described above was fixed in `frontend/src/components/ProtectedRoute.jsx`: role-protected routes now keep the verification loading state active until AuthContext finishes its initial user lookup. The focused auth portal tests passed **7/7** and the full frontend suite passed **98/98**. A separate isolated Vite browser check using a mocked Admin profile passed direct navigation to `/admin/users` and hard reload at that same route. This check did not repeat the deployed Compose authentication flow and did not verify every Admin-only path.
+
+The production frontend build passed with **2,934 modules transformed**. A full backend test attempt stopped at collection with two missing-import errors: `test_admin_configuration_access.py` could not import `promote_user_to_admin` from `scripts`, and `test_botnet_replay_integration.py` could not import `scripts.benchmark_botnet_detection`. No backend files changed. The sidebar scroll offset issue, host-facing TLS/HSTS, live capture, production database, physical isolation, and enforcement status remain as described above; this follow-up does not change the overall **PARTIAL** deployment assessment.
