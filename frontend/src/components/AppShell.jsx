@@ -308,7 +308,7 @@ export default function AppShell({ children }) {
   return (
     <div className={`h-screen overflow-hidden flex app-shell mode-${String(securityMode || 'monitoring').toLowerCase()}`}>
       <AnimatedDataBackground />
-      <div className="fixed bottom-3 left-3 right-3 z-50 overflow-x-auto lg:hidden glass-card p-2 overscroll-contain">
+      <div className="app-shell-mobile-nav fixed bottom-3 left-3 right-3 z-50 overflow-x-auto lg:hidden glass-card p-2 overscroll-contain">
         <nav aria-label="Module navigation" className="flex min-w-max items-center gap-1">
         {visibleNavItems.map((item) => (
           <NavLink
@@ -386,41 +386,41 @@ export default function AppShell({ children }) {
             </motion.div>
           ))}
         </div>
-        <div ref={mainHeaderRef} className="sticky top-0 z-30 mb-4 glass-card border border-cyan/15 px-4 py-3 backdrop-blur-2xl">
-          <div className="flex flex-col xl:flex-row xl:items-center xl:justify-between gap-3">
-            <div className="flex flex-wrap items-center gap-3">
-              <div className={`inline-flex items-center gap-2 rounded-full border px-3 py-1 text-xs uppercase tracking-[0.24em] ${securityMode === 'LOCKDOWN' ? 'border-rose-500/40 bg-rose-500/15 text-rose-100' : securityMode === 'DEFENSE' ? 'border-orange-500/40 bg-orange-500/15 text-orange-100' : 'border-cyan/25 bg-cyan/10 text-cyan'}`}>
+        <div ref={mainHeaderRef} className="sticky top-0 app-shell-sticky-header z-30 mb-4 glass-card border border-cyan/15 px-3 py-2 md:px-4 md:py-3 backdrop-blur-2xl">
+          <div className="flex flex-col gap-2 xl:flex-row xl:items-center xl:justify-between xl:gap-3">
+            <div className="flex flex-wrap items-center gap-1.5 xl:gap-3">
+              <div className={`inline-flex items-center gap-1.5 rounded-full border px-2 py-1 text-[11px] uppercase tracking-[0.04em] xl:gap-2 xl:px-3 xl:text-xs xl:tracking-[0.24em] ${securityMode === 'LOCKDOWN' ? 'border-rose-500/40 bg-rose-500/15 text-rose-100' : securityMode === 'DEFENSE' ? 'border-orange-500/40 bg-orange-500/15 text-orange-100' : 'border-cyan/25 bg-cyan/10 text-cyan'}`}>
                 <span className={`h-2 w-2 rounded-full ${securityMode === 'LOCKDOWN' ? 'bg-rose-400 animate-pulse' : 'bg-emerald-400 animate-pulse'}`} />
                 Live system status
               </div>
-              <div className={`inline-flex items-center gap-2 rounded-full border px-3 py-1 text-xs uppercase tracking-[0.24em] ${modeTone} border-white/10 bg-black/25`}>
+              <div className={`inline-flex items-center gap-1.5 rounded-full border px-2 py-1 text-[11px] uppercase tracking-[0.04em] xl:gap-2 xl:px-3 xl:text-xs xl:tracking-[0.24em] ${modeTone} border-white/10 bg-black/25`}>
                 <span className="radar-dot" />
                 Security mode {securityMode}
               </div>
-              <div className="inline-flex items-center gap-2 rounded-full border border-white/10 bg-black/25 px-3 py-1 text-xs uppercase tracking-[0.24em] text-white/70">
+              <div className="inline-flex items-center gap-1.5 rounded-full border border-white/10 bg-black/25 px-2 py-1 text-[11px] uppercase tracking-[0.04em] xl:gap-2 xl:px-3 xl:text-xs xl:tracking-[0.24em] text-white/70">
                 <Bell size={12} className="text-cyan" />
                 {activeAlertCount} active alerts
               </div>
-              <div className="inline-flex items-center gap-2 rounded-full border border-white/10 bg-black/25 px-3 py-1 text-xs uppercase tracking-[0.24em] text-white/70" aria-live="polite" aria-label={`Alert WebSocket ${alertsSocketStatus}`}>
+              <div className="inline-flex items-center gap-1.5 rounded-full border border-white/10 bg-black/25 px-2 py-1 text-[11px] uppercase tracking-[0.04em] xl:gap-2 xl:px-3 xl:text-xs xl:tracking-[0.24em] text-white/70" aria-live="polite" aria-label={`Alert WebSocket ${alertsSocketStatus}`}>
                 <span className={`h-2 w-2 rounded-full ${alertsSocketStatus === 'CONNECTED' ? 'bg-emerald-400 animate-pulse' : alertsSocketStatus === 'CONNECTING' || alertsSocketStatus === 'RECONNECTING' ? 'bg-amber-300 animate-pulse' : alertsSocketStatus === 'AUTHENTICATION_REQUIRED' || alertsSocketStatus === 'ERROR' ? 'bg-rose-400' : 'bg-white/35'}`} />
                 Alerts {alertsSocketStatus}
               </div>
             </div>
-            <div className="flex flex-wrap items-center gap-3 justify-end">
-              <div className="rounded-full border border-white/10 bg-black/25 px-3 py-1 text-xs uppercase tracking-[0.2em] text-white/70">
+            <div className="flex flex-wrap items-center gap-2 justify-end xl:gap-3">
+              <div className="rounded-full border border-white/10 bg-black/25 px-2 py-1 text-[11px] uppercase tracking-[0.1em] text-white/70 xl:px-3 xl:text-xs xl:tracking-[0.2em]">
                 {clock.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })}
               </div>
-              <button onClick={handleMicClick} className="inline-flex items-center gap-2 rounded-full border border-cyan/25 bg-cyan/10 px-3 py-2 text-cyan hover:bg-cyan/20 transition">
+              <button onClick={handleMicClick} className="inline-flex items-center gap-2 rounded-full border border-cyan/25 bg-cyan/10 px-2 py-1.5 text-xs text-cyan hover:bg-cyan/20 transition xl:px-3 xl:py-2">
                 <Mic size={16} />
                 Voice
               </button>
               {isAdmin && (
-                <button onClick={() => navigate('/lockdown-mode')} className="inline-flex items-center gap-2 rounded-full border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-rose-100 hover:bg-rose-500/20 transition">
+                <button onClick={() => navigate('/lockdown-mode')} className="inline-flex items-center gap-2 rounded-full border border-rose-500/40 bg-rose-500/10 px-2 py-1.5 text-xs text-rose-100 hover:bg-rose-500/20 transition xl:px-3 xl:py-2">
                   <Radio size={16} className="animate-pulse" />
                   Emergency Lockdown
                 </button>
               )}
-              <div className="rounded-full border border-white/10 bg-black/25 px-3 py-1 text-xs uppercase tracking-[0.2em] text-white/70">
+              <div className="rounded-full border border-white/10 bg-black/25 px-2 py-1 text-[11px] uppercase tracking-[0.1em] text-white/70 xl:px-3 xl:text-xs xl:tracking-[0.2em]">
                 {user?.full_name || 'Operator'}
               </div>
             </div>

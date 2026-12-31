@@ -128,6 +128,10 @@ body[data-security-mode='lockdown']::before {
   contain: layout paint style;
 }
 
+.app-shell-sticky-header {
+  background-color: #070b16;
+}
+
 .terminal-box {
   @apply bg-black/50 border border-lime/30 rounded-lg p-3 font-mono text-sm;
   transform: translateZ(0);
@@ -139,6 +143,14 @@ body[data-security-mode='lockdown']::before {
   content-visibility: auto;
   contain-intrinsic-size: 360px;
   contain: layout paint style;
+}
+
+.app-shell-mobile-nav {
+  scrollbar-width: none;
+}
+
+.app-shell-mobile-nav::-webkit-scrollbar {
+  display: none;
 }
 
 body[data-security-mode='lockdown'] .glass-card {

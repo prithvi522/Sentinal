@@ -58,9 +58,9 @@ function editableConfiguration(configuration) {
 
 function Metric({ label, value, detail }) {
   return <div className="rounded-lg border border-white/10 bg-black/20 p-3">
-    <p className="text-[10px] uppercase tracking-wider text-white/45">{label}</p>
-    <p className="mt-1 break-words text-sm font-semibold text-cyan">{value}</p>
-    {detail && <p className="mt-1 break-words text-[10px] text-white/40">{detail}</p>}
+    <p className="text-[11px] uppercase tracking-wider text-white/55">{label}</p>
+    <p className="mt-1 break-words text-base font-semibold text-cyan">{value}</p>
+    {detail && <p className="mt-1 break-words text-xs text-white/50">{detail}</p>}
   </div>;
 }
 
