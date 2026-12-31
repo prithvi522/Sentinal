@@ -75,7 +75,7 @@ See [Phase 9 deployment readiness](SIH26145-phase9-deployment-readiness.md) for 
 
 ### Phase 9.1 runtime integration update — 2026-12-24
 
-- Full backend regression: 520 passed, 240 warnings; frontend: 91 passed; production build passed with 2,973 modules transformed. Existing deprecation and stale Browserslist warnings remain.
+- Rebuild validation: backend 522 passed, 244 warnings; frontend 93 passed; Vite 8.4.6 production build passed with 2,930 modules transformed. Pydantic, SQLAlchemy, python-jose, reportlab, Scapy, FastAPI lifespan, and pytest cache warnings remain.
 - Synthetic PCAPNG replay through deployed Nginx/API completed: five packets/270 bytes yielded one Feature 2 flow and one configured Feature 3 alert, zero processing errors; one packet/54 bytes yielded a flow with duration/rate unavailable and zero alerts.
 - Status remains short of production verification: browser automation, host TLS, genuine passive capture, real threat-intelligence providers, Feature 9 model readiness, representative Feature 12 capacity, physical data diode, and enforcement activation were not verified.
 

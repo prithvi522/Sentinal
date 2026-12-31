@@ -1,9 +1,8 @@
 {
-  "name": "sentinelai-os-backend-shim",
+  "name": "sentinelai-os-backend",
   "private": true,
   "scripts": {
     "dev": "npm --prefix ../frontend run dev",
-    "build": "npm --prefix ../frontend run build",
-    "preview": "npm --prefix ../frontend run preview"
+    "dev:api": "node scripts/dev.mjs"
   }
 }

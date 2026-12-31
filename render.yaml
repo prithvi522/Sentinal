@@ -5,6 +5,7 @@ services:
     # Persistent disks require a paid Render web-service plan.
     plan: 0.5c-512mb
     healthCheckPath: /health
+    preDeployCommand: python -m app.container_start migrate upgrade
     disk:
       name: sentinelai-data
       mountPath: /var/data
@@ -13,8 +14,25 @@ services:
       - key: ENVIRONMENT
         value: production
       - key: DATABASE_URL
-        value: sqlite:////var/data/sentinelai.db
+        fromDatabase:
+          name: sentinelai-db
+          property: connectionString
       - key: JWT_SECRET
         generateValue: true
+      - key: FRONTEND_ORIGIN
+        value: https://sentinelai-os.onrender.com
+      - key: TRUSTED_HOSTS
+        value: sentinelai-os.onrender.com
       - key: WEB_DIST_DIR
         value: /app/static
+      - key: DATA_DIRECTORY
+        value: /var/data
+      - key: REPORT_DIRECTORY
+        value: /var/data/generated_reports
+      - key: PCAP_UPLOAD_TEMP_DIR
+        value: /tmp/sentinelai-pcap-uploads
+
+databases:
+  - name: sentinelai-db
+    databaseName: sentinelai
+    plan: free

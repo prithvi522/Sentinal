@@ -17,4 +17,11 @@
 backend/data
 backend/generated_reports
 frontend/coverage
+docs/
+scripts/
+**/scripts/
+**/tests/
+backend/data/
+backend/dev.db
+backend/dummy_installer.msi
 *.log

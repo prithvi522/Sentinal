@@ -15,6 +15,7 @@ from sqlalchemy.orm import sessionmaker
 from app.api.deps import get_current_user
 from app.api.v1.endpoints import performance_evaluation as performance_api
 from app.api.v1.endpoints import traffic_ingestion
+from app.core.config import settings
 from app.db.session import Base, contextual_session_factory, get_db
 from app.models.performance_evaluation import PerformanceBenchmarkRun
 from app.models.ddos_detection import DdosDetectionConfig, DdosDetectionAlert
@@ -49,6 +50,7 @@ def performance_client(tmp_path, monkeypatch):
     )
     Base.metadata.create_all(database_engine)
     factory = sessionmaker(autocommit=False, autoflush=False, bind=database_engine)
+    monkeypatch.setattr(settings, "pcap_upload_temp_dir", str(tmp_path / "pcap-uploads"))
     monkeypatch.setattr(performance_service, "SessionLocal", factory)
     monkeypatch.setattr(ingestion, "SessionLocal", contextual_session_factory(factory))
     monkeypatch.setattr(ingestion, "CAPTURE_STORAGE_DIR", tmp_path / "capture-metadata")

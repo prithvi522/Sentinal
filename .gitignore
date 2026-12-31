@@ -84,3 +84,10 @@ pnpm-debug.log*
 gen_result.json
 hunt_result.json
 scan_result.json
+
+# Editor and test cache artifacts
+.codex/
+.vscode/
+.pytest-tmp/
+.vite/
+.test-cache/

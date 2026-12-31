@@ -19,7 +19,7 @@ Only commit files you recognize. If a key was ever committed, revoke it at its p
 ## Requirements
 
 - Git
-- Node.js 20 LTS (Node.js 18+ also works)
+- Node.js 20.19+ or 22.12+ (Node.js 24 LTS is also supported)
 - Python 3.11 or 3.12
 
 ## Run locally on Windows
@@ -115,13 +115,15 @@ README_RUN.md            Short local-run reference
 | Port 5173 or 8000 is busy | Stop the existing local server, then run `npm run dev` again. |
 | The dashboard has no external AI results | This is expected without optional API keys; demo and local rule-based features still work. |
 
-## Optional Docker usage
+## Deploy to Render
 
-Docker is not needed for normal sharing or local development. If you use it, first create `backend/.env` from `backend/.env.example`, then run:
+Render builds the repository root [Dockerfile](Dockerfile) and uses [render.yaml](render.yaml).
 
-```powershell
-docker compose up --build
-```
+1. Push this repository to GitHub.
+2. In Render, select **New > Blueprint** and connect the repository.
+3. Keep a paid plan with a persistent disk if you need database, capture, report, or benchmark data to survive restarts.
+4. Use `/health` as the service health check.
+5. Configure optional provider API keys in Render environment settings. Never put real keys in `render.yaml` or source files.
 
 ## Share a browser-only demo with friends
 
