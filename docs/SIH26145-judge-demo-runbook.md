@@ -29,6 +29,8 @@ Use the source mode shown in each result:
 - **HISTORICAL_ANALYSIS:** select an already completed capture and show its historical observation time and capture ID.
 - **SYNTHETIC_DEMO:** use Feature Demo Center only as an isolated demonstration. Keep the `DEMONSTRATION MODE` / `SYNTHETIC_FIXTURE` label visible and do not use its outputs as operational security evidence, model training evidence, or live metrics.
 
+The PCAP replay controls offer capture-time playback at 1x, 5x, and 10x (plus the existing as-fast-as-possible and extended-rate options). The selected multiplier changes replay pacing only; it does not change provenance or make replay results live. Packet/flow updates and detector alerts retain their source mode and capture ID.
+
 ## 4. Demonstrate Feature 1 and Feature 2
 
 For PCAP replay, upload the capture through Traffic Ingestion and wait for the actual capture job to finish. Show:

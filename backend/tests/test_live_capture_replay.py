@@ -115,6 +115,40 @@ def test_pcap_replay_streams_observed_packets_and_preserves_capture_time(tmp_pat
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("speed", [1, 5, 10])
+def test_pcap_replay_speed_scales_capture_timestamp_delays(tmp_path, monkeypatch, speed):
+    capture_path = tmp_path / f"speed-{speed}.pcap"
+    _write_pcap(capture_path, count=3, interval=0.1)
+
+    async def run():
+        engine = PassiveTrafficEngine()
+        engine.persist_flow = lambda _flow: None
+        engine.persist = lambda _alert: None
+        manager = PcapReplayManager(engine)
+        observed_delays = []
+
+        async def record_delay(delay):
+            observed_delays.append(delay)
+
+        monkeypatch.setattr(manager, "_wait_for_replay_delay", record_delay)
+        await engine.start_workers("pcap_replay")
+        await manager.start(
+            capture_path,
+            file_name=capture_path.name,
+            file_sha256=hashlib.sha256(capture_path.read_bytes()).hexdigest(),
+            speed=speed,
+            owns_file=False,
+        )
+        task = manager.task
+        assert task is not None
+        await asyncio.wait_for(task, timeout=5)
+        assert manager.overview()["state"] == "COMPLETED"
+        assert observed_delays == pytest.approx([0.1 / speed, 0.1 / speed], abs=1e-6)
+        await engine.shutdown()
+
+    asyncio.run(run())
+
+
 def test_offline_replay_never_opens_or_sends_network_connections(tmp_path, monkeypatch):
     capture_path = tmp_path / "offline-boundary.pcap"
     _write_pcap(capture_path, count=2)

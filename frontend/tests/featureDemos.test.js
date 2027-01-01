@@ -25,3 +25,17 @@ test('Feature Demonstration Center route and portal navigation entries are addit
   assert.equal((nav.match(/to: ROUTES\.featureDemos/g) || []).length, 2,
     'Both administrator and analyst portals can navigate to the read-only/results page');
 });
+
+test('Unidirectional Defense keeps live capture separate and offers 1x, 5x, and 10x PCAP replay', async () => {
+  const source = await readFile(new URL('../src/pages/UnidirectionalTraffic.jsx', import.meta.url), 'utf8');
+  assert.match(source, /Administrator access is required to approve an interface and start or stop capture/);
+  assert.match(source, /PCAP replay · not a live sensor/);
+  assert.match(source, /\[0, 1, 2, 5, 10, 100\]\.map/);
+  assert.match(source, /form\.append\('speed', String\(pcapReplaySpeed\)\)/);
+  assert.match(source, /message\.type === 'pcap_replay_packet'/);
+  assert.match(source, /message\.type === 'pcap_replay_flow_update'/);
+  assert.match(source, /message\.channel === 'unidirectional_alert'/);
+  assert.match(source, /Feature 3–8 detector alerts · recent WebSocket events/);
+  assert.match(source, /alert\.capture_id/);
+  assert.match(source, /JSON\.stringify\(alert\.evidence \|\| alert, null, 2\)/);
+});

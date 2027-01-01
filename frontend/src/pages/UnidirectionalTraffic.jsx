@@ -27,6 +27,7 @@ export default function UnidirectionalTraffic() {
   const [pcapReplay, setPcapReplay] = useState(null);
   const [pcapReplayPackets, setPcapReplayPackets] = useState([]);
   const [pcapReplayFlows, setPcapReplayFlows] = useState([]);
+  const [detectorAlerts, setDetectorAlerts] = useState([]);
   const pcapReplayInput = useRef(null);
   const [error, setError] = useState('');
   const [interfaces, setInterfaces] = useState([]);
@@ -153,6 +154,24 @@ export default function UnidirectionalTraffic() {
           if (message.type === 'pcap_replay_packet') setPcapReplayPackets((items) => [message.payload, ...items].slice(0, 20));
           if (message.type === 'pcap_replay_flow_update') setPcapReplayFlows((items) => [message.payload, ...items].slice(0, 20));
           if (message.type === 'pcap_replay_state') setPcapReplay(message.payload);
+          if (message.channel === 'unidirectional_alert' && /(?:_alert|^alert(?:_update)?$|^incident_update$)/.test(message.type || '')) {
+            const alert = message.payload || message.data;
+            if (alert && typeof alert === 'object' && !Array.isArray(alert)) {
+              const eventKey = [
+                alert.source_type || alert.sensor_mode || '',
+                alert.capture_id || alert.source_run_id || '',
+                alert.alert_id || alert.incident_id || alert.flow_id || `${message.type}:${alert.timestamp || ''}`,
+              ].join(':');
+              setDetectorAlerts((items) => {
+                const index = items.findIndex((item) => item.event_key === eventKey);
+                const event = { ...alert, event_key: eventKey, event_type: message.type };
+                if (index < 0) return [event, ...items].slice(0, 30);
+                const updated = [...items];
+                updated[index] = event;
+                return updated;
+              });
+            }
+          }
         } catch { /* Ignore malformed telemetry messages. */ }
       };
       socket.onclose = () => { if (!disposed) retry = window.setTimeout(connect, 1500); };
@@ -386,7 +405,7 @@ export default function UnidirectionalTraffic() {
               </label>
               <span className="max-w-52 truncate text-xs text-white/60">{pcapReplayFile?.name || pcapReplay?.file_name || 'No file selected'}</span>
               <select value={pcapReplaySpeed} onChange={(event) => setPcapReplaySpeed(Number(event.target.value))} className="rounded border border-white/20 bg-black/30 px-2 py-2 text-sm text-white">
-                {[0, 1, 2, 10, 100].map((value) => <option key={value} value={value}>{value === 0 ? 'As fast as possible' : `${value}×`}</option>)}
+                {[0, 1, 2, 5, 10, 100].map((value) => <option key={value} value={value}>{value === 0 ? 'As fast as possible' : `${value}×`}</option>)}
               </select>
               <button disabled={pcapReplay?.running || !pcapReplayFile} onClick={() => controlPcapReplay('start')} className="rounded border border-lime/40 px-3 py-2 text-sm text-lime disabled:opacity-40">Start replay</button>
               {pcapReplay?.state === 'RUNNING' && <button onClick={() => controlPcapReplay('pause')} className="rounded border border-warning/40 px-3 py-2 text-sm text-warning">Pause</button>}
@@ -481,6 +500,22 @@ export default function UnidirectionalTraffic() {
               </div>
             ))}
             {!alerts.length && <p className="text-white/50 text-sm">No observed detections are available.</p>}
+          </div>
+          <div className="mt-5 border-t border-white/10 pt-4">
+            <h3 className="text-sm font-semibold text-cyan">Feature 3–8 detector alerts · recent WebSocket events</h3>
+            <div className="mt-3 space-y-3">
+              {detectorAlerts.map((alert) => (
+                <details key={alert.event_key} className="rounded-lg border border-white/10 bg-black/25 p-3">
+                  <summary className="flex cursor-pointer flex-wrap items-center justify-between gap-2 text-sm text-white/80">
+                    <span>{alert.threat_class || alert.detection_category || alert.alert_type || alert.event_type}</span>
+                    <span className="text-xs text-white/55">{alert.severity || 'Severity unavailable'} · {alert.source_type || alert.sensor_mode || 'Source unavailable'}</span>
+                  </summary>
+                  <p className="mt-2 break-all text-xs text-white/50">Capture: {alert.capture_id || 'Unavailable'} · Run: {alert.source_run_id || 'Unavailable'} · Observed: {alert.timestamp || alert.last_observation || 'Unavailable'}</p>
+                  <pre className="mt-2 max-h-64 overflow-auto whitespace-pre-wrap break-words text-[10px] text-cyan/80">{JSON.stringify(alert.evidence || alert, null, 2)}</pre>
+                </details>
+              ))}
+              {!detectorAlerts.length && <p className="text-xs text-white/45">No Feature 3–8 alert events received in this page session. This stream is not a backfill of stored history.</p>}
+            </div>
           </div>
         </div>
 
